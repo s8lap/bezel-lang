@@ -8,6 +8,7 @@
 #include "codegen/InterfaceVariance.hpp"
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
 #include "codegen/OwningReturnFaces.hpp"
+#include "codegen/PrimaryCtorSlots.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -15479,6 +15480,7 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
         ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
         [this](const sema::MethodSymbol* m) { return vtableSlot_.count(m) != 0; });
     owningReturns_ = std::make_unique<OwningReturnFaces>(ctx_);
+    primarySlots_ = std::make_unique<PrimaryCtorSlots>(*this);
     enumerators_ = std::make_unique<EnumeratorDispatch>(
         IrContext{llvm_, *module_, builder_, module_->getDataLayout()}, runtime_,
         *refs_, [this](const std::string& text) {

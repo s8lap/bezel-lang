@@ -524,6 +524,7 @@ add_library(bezel_core STATIC
     src/codegen/InterfaceVariance.cpp
     src/codegen/ManagedValueDefect.cpp
     src/codegen/OwningReturnFaces.cpp
+    src/codegen/PrimaryCtorSlots.cpp
     src/codegen/ErasedBodyUse.cpp
     src/codegen/RefCounting.cpp
     src/codegen/RuntimeFunctions.cpp

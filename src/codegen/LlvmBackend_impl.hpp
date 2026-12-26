@@ -1367,6 +1367,7 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
 
 class EnumeratorDispatch;
 class OwningReturnFaces;
+class PrimaryCtorSlots;
 class InterfaceVariance;
 class RefCounting;
 class TypeInstantiator;
@@ -12806,6 +12807,8 @@ private:
     // #9203: the bodies that return a record read out of a dictionary with
     // references of its own.
     std::unique_ptr<OwningReturnFaces> owningReturns_;
+    friend class PrimaryCtorSlots;
+    std::unique_ptr<PrimaryCtorSlots> primarySlots_;
     std::unique_ptr<InterfaceVariance> variance_;
     // Per-monomorphization vtable, keyed by the instance descriptor global so a
     // generic instantiation whose only per-instantiation need is its descriptor

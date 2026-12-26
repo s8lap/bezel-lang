@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
+#include "codegen/PrimaryCtorSlots.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_ChannelItem.hpp"  // channelCellBytes
@@ -10159,98 +10160,12 @@ void Emitter::storePrimaryCtorPositionalArgs(
                   } else {
                       v = defaultV;
                   }
-                  llvm::Type* fieldTy =
-                      st->getElementType(idxIt->second);
-                  // fix #4722 (a) (§9.1 / §23.1 / §22.8 step 0, v0.307): a
-                  // NULLABLE VALUE positional slot (`X: int?`) stores the
-                  // tagged `{i8 hasValue; T value}` struct, never a bare T —
-                  // the same wrap `buildRecordValue`'s positional path does.
-                  // Without it a bare `i32 5` was stored over the tag and the
-                  // field read back as `0` (measured for a record chain to
-                  // its primary, and for the class twin `new C(5, 3)` over
-                  // `class C(x: int?, y: long)`).
-                  //
-                  // The conversion to the slot is `convertToDeclaredType`'s
-                  // (§5.1).
-                  v = convertToDeclaredType(
-                      v, recordMemberTypeResolved(fs), argExpr);
-                  // fix #11458 (§22.10, §29.11, v0.377): the parameter's view.
-                  if (argExpr) {
-                      // In a chain call the object outlives the scope of the
-                      // arguments: its view gets no disposal there.
-                      std::vector<llvm::AllocaInst*> ownedWraps;
-                      std::vector<Disposal> kept;
-                      v = wrapEnumerableArg(
-                          v,
-                          types_->substitute(recordMemberTypeResolved(fs),
-                                             subst_.semaTypes()),
-                          fs->posParam ? fs->posParam->modifier : "", argExpr,
-                          ownedWraps, /*minted=*/nullptr,
-                          obj == thisForArgs ? &kept : nullptr);
-                      dischargeOwnedArgWraps(ownedWraps);
-                  }
-                  v = coerceNumericToType(
-                      v, fieldTy,
-                      argExpr ? isUnsignedTargetExpr(*argExpr) : false);
-                  // #1605 / §4.6 / §28.9: `fs` is a genuine class
-                  // FieldSymbol (disposed by the generated DisposeCore /
-                  // emitOwnedFieldDisposals like any other string field,
-                  // whether or not the parameter is also read from a body
-                  // position) — so a STRING positional-ctor-param field
-                  // needs its own independent +1 here, exactly like
-                  // lowerStringFieldStore / emitOwnFieldInit give any other
-                  // string field store. Without this, the field ALIASES
-                  // the caller's argument with no reference of its own: if
-                  // the caller later releases its local (e.g. `x += ...`'s
-                  // release-old, or scope-end), the field dangles and
-                  // Dispose() reads/frees already-freed memory (#1605). The
-                  // field is calloc-zeroed (null) before this — no old
-                  // value to release. A fresh +1 producer argument
-                  // (`new Box(a + b)`) is TRANSFERRED (no retain); anything
-                  // else (identifier / field / call) is RETAINED so the
-                  // field's count is independent of the source's.
-                  //
-                  // A default value is a fresh producer each call (§22.5
-                  // "Evaluation timing" / §22.5 "Permitted default-value
-                  // expressions"): the expression is re-evaluated at every
-                  // omission, so the slot holds an INDEPENDENT reference
-                  // (a literal `:= "x"` materializes a fresh string each
-                  // time). For a STRING default the +1 is therefore
-                  // correct via the same rule as a fresh `+1` producer
-                  // argument (`isPlusOneStringProducer` returns true for a
-                  // string literal — `lowerExpr` of a `string` literal
-                  // already returns a +1 reference). Passing
-                  // `argExpr=nullptr` here is exactly the "fresh default
-                  // producer" path, so `isPlusOneStringProducer(nullptr)`
-                  // is the right test — implemented inline as `!argExpr`
-                  // for the imported default arm and the local literal
-                  // path; the non-literal local-default arm (a default
-                  // expression that LOWERs to a non-+1 string, e.g. a
-                  // field read) retains the same rule by the same
-                  // expression-pointer identity, which is what
-                  // `isPlusOneStringProducer(*ne.args[argIdx].value)`
-                  // answered for the supplied arm just below (#3196:
-                  // `argIdx` is the §22.5 binding's bound argument index
-                  // for the slot, not the slot's positional index — the
-                  // caller may have bound a NAMED argument).
-                  // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): a positional
-                  // `(v: T)` field of the instantiation being constructed at
-                  // `T = string` (the new type's substitution is the active
-                  // one here) takes the same +1. `argExpr` is the CALL-SITE
-                  // expression, typed in the caller's terms, so the producer
-                  // test keeps its meaning: a `string`-typed producer argument
-                  // is transferred, a `U`-typed one from a generic caller is
-                  // never a recognised producer and is retained.
-                  if (v->getType()->isPointerTy() &&
-                      (isStringStorageMember(fs) ||
-                       isTypeParamStringStorageMember(fs)) &&
-                      !isPlusOneStringProducer(argExpr))
-                      refs_->emitStringRetain(v);
-                  forwardIntoHeapSlot(followManaged(ManagedValue{}, v),
-                                      argExpr);  // #9543: the field holds +1
-                  builder_.CreateStore(
-                      v, builder_.CreateStructGEP(
-                             st, obj, idxIt->second));
+                  // §22.5: the default is evaluated for this very call.
+                  const ast::Expr* src =
+                      argExpr ? argExpr : fs->posParam->defaultValue.get();
+                  primarySlots_->store(st, obj, fs, v, src,
+                                       {outerSubst, outerSemaTy},
+                                       /*outlived=*/obj == thisForArgs);
               }
           }
       }
@@ -10833,6 +10748,7 @@ void Emitter::prePopulateBasePositionalFields(
     // The bindings are those of the base's instantiation, never the base
     // clause's arguments as written: an argument that names a parameter of
     // this class (`C<T>: B<Two<T>>`) would be substituted a second time.
+    const TypeSubstitution::Bindings argScope = subst_.active();
     TypeSubstitution::Scope baseLayout(subst_, baseInst);
     llvm::StructType* baseSt = classStruct(baseTs);
     // The subst STAYS installed through the store loops and the recursion
@@ -10852,66 +10768,12 @@ void Emitter::prePopulateBasePositionalFields(
         if (idxIt == fieldIndex_.end()) continue;
         llvm::Value* v = baseArgVals[static_cast<std::size_t>(ai)];
         if (!v) continue;
-        // fix #4981 (§4.6 / §28.9 / §14.1, v0.307): the producer's #4965 fix
-        // retains in `storePrimaryCtorPositionalArgs`, which fires for `t`'s
-        // OWN positional fields. For a NON-GENERIC derived class over a
-        // GENERIC base (`class E: B<string> { ctor(s) base(s); }`, with
-        // `class B<T>(v: T)`), `t = E` has no positional fields, that helper
-        // returns early, and the actual write to `B.v` happens HERE — without
-        // a +1 of its own, the dispose-side release for
-        // `isTypeParamStringStorageMember` then over-releases the
-        // caller-owned string (the producer's intermediate crashed with the
-        // same heap-buffer-overflow class but in `bz_string_release`; once
-        // the layout fix above lands, the symptom becomes "refcount
-        // over-release"). The slot is `B`'s positional field `(v: T)`
-        // resolved through the active subst: when `T = string` the receiver
-        // owns the value, and the `isTypeParamStringStorageMember` predicate
-        // is the matching release side (#4965 / Setup.cpp / Disposal.cpp).
-        // Symmetric to that fix's ctor-body retain. The producer-check
-        // (`isPlusOneStringProducer` on the source expr) is conservatively
-        // omitted — the call-shape that reaches this site is a base call
-        // from a `ctor(s: string) base(s)` over a primary-ctor positional
-        // field, and a `+1` producer there is unusual; widening this gate is
-        // filed separately rather than guessed at here.
-        //
-        // fix-forward #4981 (§4.6 / §28.9, v0.307): that omission was wrong —
-        // the gate's plain leg caught it. A +1 producer (`$"v={a}"` in
-        // `class DInterp(a: int): BaseS($"v={a}")`) already hands the slot
-        // its one reference; retaining it again made it +2 against the single
-        // dispose-side release and leaked the string on every construction
-        // (row base_clause_new_argument_3742.control_value_shaped_base_clause_
-        // arguments_unchanged, LSan: 32 B direct + 4 B indirect). So the
-        // retain fires only for a BORROWED source — the same
-        // `isPlusOneStringProducer` gate the other string-slot stores use
-        // (e.g. LlvmBackend_Assign.cpp's field-assign path). An entry with no
-        // recorded expression keeps the unconditional retain.
         const ast::Expr* srcExpr =
             static_cast<std::size_t>(ai) < baseArgExprs.size()
                 ? baseArgExprs[static_cast<std::size_t>(ai)] : nullptr;
-        // fix #11458 (§22.10, §29.11, v0.377): the parameter's view, as in
-        // `storePrimaryCtorPositionalArgs`. The object keeps it, so it gets no
-        // disposal unless its source is fresh (`wrapChainEnumerableArg`).
-        if (srcExpr) {
-            std::vector<Disposal> kept;
-            std::vector<llvm::AllocaInst*> ownedWraps;
-            v = wrapEnumerableArg(
-                v,
-                types_->substitute(recordMemberTypeResolved(fs),
-                                   subst_.semaTypes()),
-                fs->posParam ? fs->posParam->modifier : "", srcExpr, ownedWraps,
-                /*minted=*/nullptr,
-                isFreshOwnedClassProducer(srcExpr) ? nullptr : &kept);
-            dischargeOwnedArgWraps(ownedWraps);
-            baseArgVals[static_cast<std::size_t>(ai)] = v;
-        }
-        if (v->getType()->isPointerTy() &&
-            (isStringStorageMember(fs) ||
-             isTypeParamStringStorageMember(fs)) &&
-            !(srcExpr && isPlusOneStringProducer(srcExpr)))
-            refs_->emitStringRetain(v);
-        llvm::Type* fieldTy = baseSt->getElementType(idxIt->second);
-        v = coerceNumericToType(v, fieldTy, /*srcUnsigned=*/false);
-        builder_.CreateStore(v, builder_.CreateStructGEP(baseSt, obj, idxIt->second));
+        baseArgVals[static_cast<std::size_t>(ai)] = primarySlots_->store(
+            baseSt, obj, fs, v, srcExpr, argScope,
+            /*outlived=*/!isFreshOwnedClassProducer(srcExpr));
     }
 
     // fix #3777 (§22.5 "Optional parameters and named arguments" / §22.10 /
@@ -10991,9 +10853,8 @@ void Emitter::prePopulateBasePositionalFields(
         llvm::Value* v = positionalParamDefaultValue(
             *fs, obj, subst_.llvmTypes(), subst_.semaTypes());
         if (!v) continue;
-        llvm::Type* fieldTy = baseSt->getElementType(idxIt->second);
-        v = coerceNumericToType(v, fieldTy, /*srcUnsigned=*/false);
-        builder_.CreateStore(v, builder_.CreateStructGEP(baseSt, obj, idxIt->second));
+        primarySlots_->store(baseSt, obj, fs, v, fs->posParam->defaultValue.get(),
+                             subst_.active(), /*outlived=*/true);
     }
 
     // A generic base at a settled instantiation stores its own base call's
