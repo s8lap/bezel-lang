@@ -4596,16 +4596,9 @@ static bool isOwnedRelevantLocal(sema::Symbol* sym) {
 // `var`/`const`, #4268), so its source root is recovered from the declaration.
 //
 // THE PIN'S SOURCE — a plain LOCAL read: `b` or `b!` (the §17.8
-// null-forgiving read peeled, and a §17.4 `as` cast with it). A MEMBER read
-// or a CALL is not admitted, and the reason is §28.2's own clause — the
-// error reaches a use of the holder only where the disposal is "on the same
-// variable": `using var v := h.Borrowed();` borrows the FIELD the call
-// returns, not the holder `h`, so `h.Dispose()` is not a disposal of the
-// pinned value and the runtime backstop (§28.2 checked mode) stands behind
-// the use — the shape the spec's own rule corpus pins (case `s28_10_0012`:
-// "an explicit `Dispose()` of a borrow-pin's source is permitted, and a read
-// through the pinned binding afterwards raises `DisposedAccessException` in
-// checked disposal mode").
+// null-forgiving read peeled, and a §17.4 `as` cast with it), or a MEMBER read
+// or a CALL, which borrows from the variable at its root "whether or not the
+// field is `owned`" (§39.3, #9404).
 //
 // THE OWNER. The pin's source is followed through the borrow chain to the
 // binding that still holds the value: a borrow-state local links to its
@@ -4674,6 +4667,13 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
                 : "is a closure that captures local borrows of those values "
                   "(§27.5), and every one of them is disposed on every path "
                   "to this use";
+        else if (heldBorrowMemberHolders_.count(sym))
+            msg += named.size() == 1
+                ? "borrows that value or was read through it (§36.4), before "
+                  "the disposal, and the disposal reaches this use on every "
+                  "path"
+                : "borrows one of those values or was read through one (§36.4), "
+                  "and every one of them is disposed on every path to this use";
         else
             msg += "is a local borrow of that value, taken before the "
                    "disposal, and the disposal reaches this use on every path";
@@ -4696,14 +4696,24 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
     // own local declaration; the const-local form of this walk is still to be
     // written, so the site is tracked as debt.
         pld = dynamic_cast<const ast::LocalDecl*>(ls->decl);
-    if (!pld) return;
-    if (!pld->isUsing || !pld->usingVarSourceIsBorrow ||
-        pld->initializerHasOwnedMarker || !pld->initializer)
-        return;
-    // The pin's source: a plain local read (`b`, `b!`). A member read or a
-    // call is not a local read and has no tracked owner to chain to.
-    const ast::Expr* srcExpr = peelTopCastBang(pld->initializer.get());
+    // Or a binding over a whole scrutinee, whose declaration is its pattern:
+    // §39.3's "a borrowing-match binding over `a.F`". #9404
+    const ast::Expr* held = nullptr;
+    if (pld) {
+        if (!pld->isUsing || !pld->usingVarSourceIsBorrow ||
+            pld->initializerHasOwnedMarker)
+            return;
+        held = pld->initializer.get();
+    } else if (auto bit = matchBindingScrutinee_.find(sym);
+               bit != matchBindingScrutinee_.end()) {
+        held = bit->second;
+    }
+    if (!held) return;
+    // The pin's source: a plain local read (`b`, `b!`), or the local that a
+    // member read or a call lends from.
+    const ast::Expr* srcExpr = peelTopCastBang(held);
     const auto* srcId = dynamic_cast<const ast::IdentifierExpr*>(srcExpr);
+    if (!srcId && srcExpr) srcId = receiverSourcedReadRoot(*srcExpr);
     if (!srcId) return;
     const sema::Symbol* source = ctx_.exprSymbol(*srcId);
     if (!source || source == sym) return;
@@ -4756,11 +4766,15 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
         "` after a dominating explicit Dispose() of `" +
         std::string(owner->name) +
         "` — `" + std::string(id.name) +
-        "` is a `using var` pin of that value's borrow (§28.10), so this use "
-        "reads freed memory: a use through a local borrow of a disposed "
-        "variable is §28.2's use-after-dispose compile error (§28.2 / "
-        "§28.10; a read through the pinned binding that the disposal "
-        "dominates is §28.2's compile error)");
+        (pld ? "` is a `using var` pin of that value's borrow (§28.10), so this "
+               "use reads freed memory: a use through a local borrow of a "
+               "disposed variable is §28.2's use-after-dispose compile error "
+               "(§28.2 / §28.10; a read through the pinned binding that the "
+               "disposal dominates is §28.2's compile error)"
+             : "` is a match binding that borrows that value or was read "
+               "through it (§19.3), and the disposal reaches this use on every "
+               "path; move the disposal after the last use of the binding "
+               "(§39.3)"));
     if (os.explicitDisposeLoc.line != 0)
         report(Severity::Note, os.explicitDisposeLoc,
                std::string("explicit Dispose() of `") +
@@ -4809,6 +4823,64 @@ bool MethodOwnership::collectHeldBorrowsOfLocalRead(
     return true;
 }
 
+static bool isMintAnnouncingFrameType(const sema::TypeRef* rt);
+
+// fix #9404 (§39.3, §36.4, v0.377): see the declaration.
+const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
+        const ast::Expr& init) const {
+    const ast::Expr* e = peelTopCastBang(&init);
+    // A method group (`h.Dispose`) has no value type and is no read.
+    const sema::TypeRef* read = e ? ctx_.exprType(*e) : nullptr;
+    if (!read || read->kind != sema::TypeRef::Kind::Named ||
+        !isBorrowableOwnedSinkType(read))
+        return nullptr;
+    while (e) {
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
+            return id;
+        if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            e = peelTopCastBang(ma->target.get());
+        } else if (const auto* nm =
+                       dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            e = peelTopCastBang(nm->target.get());
+        } else if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            // An element of a borrowing collection is owned elsewhere (§36.4's
+            // indexer row); one of an owning collection, and what a user
+            // indexer returns, is sourced at the receiver.
+            const sema::TypeRef* t =
+                ix->target ? ctx_.exprType(*ix->target) : nullptr;
+            if (!t || t->kind != sema::TypeRef::Kind::Named ||
+                (!t->declaration && !isOwningTypeNameHead(t->headName())))
+                return nullptr;
+            e = peelTopCastBang(ix->target.get());
+        } else if (const auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (const ast::Expr& root = common::builderFluentRoot(*e, ctx_);
+                &root != e) {
+                e = peelTopCastBang(&root);
+                continue;
+            }
+            // §36.5 row 4: a plain concrete class or interface return lends from
+            // the receiver, or from the receiver parameter of an extension. A
+            // bare `T` (row 5) lends from the arguments as well.
+            const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
+            const auto* callee = dynamic_cast<const ast::MemberAccessExpr*>(
+                call->callee.get());
+            if (!md || !callee || md->returnOwned || !md->returnType)
+                return nullptr;
+            for (std::string_view mod : md->modifiers)
+                if (mod == "static" || mod == "async") return nullptr;
+            const sema::TypeRef* declared = ctx_.resolvedType(*md->returnType);
+            if (!declared || declared->isResolvedTypeParam() ||
+                !isBorrowableOwnedSinkType(declared) ||
+                isMintAnnouncingFrameType(declared))
+                return nullptr;
+            e = peelTopCastBang(callee->target.get());
+        } else {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
 void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
                                       const ast::Expr* init) {
     if (!holder || !init) return;
@@ -4830,6 +4902,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     bool inMethodRef = false;
     bool inClosure = false;
     bool inSpan = false;
+    bool inMember = false;
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
             peelTopCastBang(init))) {
         // The alias: `var b := a;`, `const b := a;`, `a!`, `a as T`.
@@ -4841,6 +4914,33 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
             inRecord = sit->second.heldBorrowsInRecord;
         inClosure = heldBorrowClosureHolders_.count(ctx_.exprSymbol(*id)) != 0;
         inSpan = heldBorrowSpanHolders_.count(ctx_.exprSymbol(*id)) != 0;
+    } else if (const ast::IdentifierExpr* root =
+                   receiverSourcedReadRoot(*init)) {
+        // The member read or call: `var v := a.F;`, `var v := a.Get();`.
+        if (ctx_.exprSymbol(*root) == holder) return;
+        if (!collectHeldBorrowsOfLocalRead(*root, out)) return;
+        inMember = true;
+    } else if (const ast::Expr* join = peelTopCastBang(init);
+               ctx_.exprType(*init) &&
+               isBorrowableOwnedSinkType(ctx_.exprType(*init)) &&
+               (dynamic_cast<const ast::ConditionalExpr*>(join) ||
+                dynamic_cast<const ast::CaseExpr*>(join) ||
+                dynamic_cast<const ast::BinaryExpr*>(join) ||
+                common::peelBindAtomToBody(join) != join)) {
+        // A join carries the union of its arms' sources (K7.2), so the holder is
+        // dead once every one of them is. An arm the pass cannot name leaves the
+        // holder untracked; `null` carries no borrow.
+        bool named = true;
+        forEachValueArm(*join, [&](const ast::Expr& arm) {
+            const ast::Expr* read = peelTopCastBang(&arm);
+            if (dynamic_cast<const ast::NullLiteralExpr*>(read)) return;
+            const auto* root = dynamic_cast<const ast::IdentifierExpr*>(read);
+            if (!root) root = receiverSourcedReadRoot(arm);
+            named = named && root && ctx_.exprSymbol(*root) != holder &&
+                    collectHeldBorrowsOfLocalRead(*root, out);
+        });
+        if (!named) return;
+        inMember = true;
     } else if (const auto* mref = boundMethodReferenceOverLocal(init)) {
         // The BOUND METHOD REFERENCE (§27.6): `var f := d.M;`. §27.6: "the
         // instance is captured at formation — by reference for class- or
@@ -4991,6 +5091,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     if (inMethodRef) heldBorrowMethodRefHolders_.insert(holder);
     if (inClosure) heldBorrowClosureHolders_.insert(holder);
     if (inSpan) heldBorrowSpanHolders_.insert(holder);
+    if (inMember) heldBorrowMemberHolders_.insert(holder);
     anyHeldBorrows_ = true;
 }
 
@@ -5285,7 +5386,12 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
         for (auto& [s, lo] : states_) {
             if (refersTo(s, *id)) { sym = s; st = &lo; break; }
         }
-        if (!st) return;
+        if (!st) {
+            // An arm binding is no tracked local, and may hold a borrow. #9404
+            if ((sym = ctx_.exprSymbol(*id)))
+                checkUseThroughDisposedBorrowHolder(*id, sym);
+            return;
+        }
         // §28.3 (#1626, v0.180): a maybe-consumed local — owned on one
         // branch, moved-from on the other at the last join (the marker is the
         // move/transfer use-after-free danger only; see joinInto) — "may not
@@ -13841,6 +13947,15 @@ void MethodOwnership::populateReturnAtomClauseBorrowSources(const ast::Expr& e) 
 void MethodOwnership::registerCaseArmBorrowSources(
     const std::vector<ast::CaseArm>& arms, const ast::Expr* scrutinee) {
     if (!scrutinee) return;
+    if (receiverSourcedReadRoot(*scrutinee))
+        for (const ast::CaseArm& arm : arms)
+            if (dynamic_cast<const ast::BindingPattern*>(arm.pattern.get()))
+                for (const auto& s : ctx_.symbols())
+                    if (auto* ls = dynamic_cast<sema::LocalSymbol*>(s.get());
+                        ls && ls->decl == arm.pattern.get()) {
+                        matchBindingScrutinee_[ls] = scrutinee;
+                        break;
+                    }
     // §35.5: the binding's source is the SCRUTINEE's source. Resolve the
     // scrutinee to its root identifier symbol; the transitive DFS in
     // carriedEscapeBoundSourceLiveAt then resolves that symbol's OWN carried

@@ -3079,6 +3079,12 @@ private:
     bool collectHeldBorrowsOfLocalRead(
         const ast::IdentifierExpr& id,
         std::vector<LocalOwnership::HeldBorrow>& out);
+    // The variable that a member read or a call borrows from: `a` for `a.F`,
+    // `a.F.G`, `a.Get()` and `a?.F` (§36.4's receiver-sourced rows). A local
+    // bound from one is a holder of `a` "whether or not the field is `owned`"
+    // (§39.3). Null for any other expression.
+    const ast::IdentifierExpr* receiverSourcedReadRoot(
+        const ast::Expr& init) const;
     // markExplicitlyDisposed: the three EXPLICIT-disposal sites — `x.Dispose()`
     // / `x!.Dispose()` / a direct `DisposeAsync()`, `x?.Dispose()`, and the
     // discard `_ := x;` (§28.2: "an explicit `Dispose()` or direct
@@ -9042,6 +9048,11 @@ private:
     // The holders `bindHeldBorrows` tracked as a SPAN over the source's value
     // (#7441) — the diagnostic's wording only. // per §28.2, §28.3.9
     std::unordered_set<const sema::Symbol*> heldBorrowSpanHolders_;
+    std::unordered_set<const sema::Symbol*> heldBorrowMemberHolders_;
+    // The scrutinee that a whole-value arm binding (`case a.F of var v => …`)
+    // borrows from. An arm binding has no entry in `states_`. // per §39.3
+    std::unordered_map<const sema::Symbol*, const ast::Expr*>
+        matchBindingScrutinee_;
     // Set once any holder is bound in this method (`bindHeldBorrows`): the
     // `catch`-dispatch edge transform runs only for a method that binds one.
     bool anyHeldBorrows_ = false;

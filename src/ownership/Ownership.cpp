@@ -4032,6 +4032,27 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
     // recorded on the block via back-pointers (`CFGBlock::caseScrutinee`
     // on the entry block, `CFGBlock::caseArmExprBody` on the arm's Branch
     // block) and fired explicitly below.
+    // §31.1 / §31.2.1 (#1591): a catch arm's `when` guard is an ordinary
+    // expression position and may itself embed a `throw` (§31.2.1: a guard
+    // that diverges supersedes the in-flight exception and propagates).
+    // §31.1's owned-operand rule applies to `throw expr` in ANY expression
+    // position, guards included — the spec carves out no guard exception.
+    // `visitTry` records the arm's guard on its entry block (CFGBlock::
+    // catchGuard) precisely so it reaches this walk: without it, a guard's
+    // throw operand was never checked at all (unlike the arm body, which
+    // already runs the same check via `handleDischarge`'s `ThrowExpr` case),
+    // so a borrowed operand — e.g. the arm's own bound catch variable
+    // (`catch ex: E1 when throw ex => ...`) — was silently accepted even
+    // though the identical `throw ex;` in the arm body is already rejected.
+    // Route the guard through the same `handleDischarge` walk used for every
+    // other expression position so the check (and the other owned-argument-
+    // transfer checks `handleDischarge` performs) fire identically in guard
+    // and body position. // per §31.1, §31.2.1
+    // The guard runs before the arm's body (§19.4, §31.1), so it reads the state
+    // at the arm's entry: what the body disposes is still live in it (#9404).
+    if (block.catchGuard) {
+        handleDischarge(*block.catchGuard);
+    }
     for (const ast::Stmt* s : block.stmts) {
         if (!s) continue;
         // §28.8.1 "Exception paths are not exempt" (#3080): asked at this
@@ -4179,25 +4200,6 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
             checkRead(*fs->withExpr, /*selfTarget=*/false);
         if (fs->iterable) recordMovesIn(*fs->iterable);
         if (fs->withExpr) recordMovesIn(*fs->withExpr);
-    }
-    // §31.1 / §31.2.1 (#1591): a catch arm's `when` guard is an ordinary
-    // expression position and may itself embed a `throw` (§31.2.1: a guard
-    // that diverges supersedes the in-flight exception and propagates).
-    // §31.1's owned-operand rule applies to `throw expr` in ANY expression
-    // position, guards included — the spec carves out no guard exception.
-    // `visitTry` records the arm's guard on its entry block (CFGBlock::
-    // catchGuard) precisely so it reaches this walk: without it, a guard's
-    // throw operand was never checked at all (unlike the arm body, which
-    // already runs the same check via `handleDischarge`'s `ThrowExpr` case),
-    // so a borrowed operand — e.g. the arm's own bound catch variable
-    // (`catch ex: E1 when throw ex => ...`) — was silently accepted even
-    // though the identical `throw ex;` in the arm body is already rejected.
-    // Route the guard through the same `handleDischarge` walk used for every
-    // other expression position so the check (and the other owned-argument-
-    // transfer checks `handleDischarge` performs) fire identically in guard
-    // and body position. // per §31.1, §31.2.1
-    if (block.catchGuard) {
-        handleDischarge(*block.catchGuard);
     }
     // §28.3 / #892: process the branch block's CONDITION expression through
     // handleDischarge so that out-owned argument marking (markOutOwnedArgs /

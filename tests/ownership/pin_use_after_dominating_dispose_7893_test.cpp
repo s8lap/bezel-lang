@@ -31,15 +31,13 @@
 // plain alias's state is Borrowed. Nothing asked whether the value the
 // holder's borrow reaches had been disposed.
 //
-// SCOPE OF THE RULE, and the two shapes it deliberately leaves to §28.2's
-// RUNTIME backstop (each pinned by a row below):
+// SCOPE OF THE RULE (each shape is pinned by a row below):
 //   * the PIN over a plain local read (`using var p := b;`) is the shape
 //     §28.10's own sentence names, and the shape this issue reports;
 //   * a pin over a MEMBER read or a CALL (`using var view := h.Borrowed();`)
-//     borrows a value that is not the disposed binding -- §28.2's clause is
-//     "on the same variable" -- so the runtime backstop stands behind the
-//     use (the spec's own rule corpus, case `s28_10_0012`, expects that
-//     program to COMPILE and to fault at runtime in checked disposal mode);
+//     was first left to the runtime backstop. #9404 implements §39.3's "a local
+//     bound from a member read or call through the variable" (v0.377), and the
+//     row below now pins the REJECTION, as rule-corpus case `s28_10_0012` does;
 //   * a plain ALIAS holder (`var b := a;`) is the other §28.2 list entry.
 //     This file first left it to the runtime backstop, because two rule-corpus
 //     cases (`s28_2_0011` / `s28_2_0012`) still carried the pre-v0.346
@@ -297,15 +295,12 @@ BEZEL_TEST(ownership_pin_use_after_dominating_dispose_7893,
     BEZEL_EXPECT_FALSE(hasError(r, kHolderUse));
 }
 
-// ACCEPT: a pin over a MEMBER read, with the disposal on the HOLDER -- the
-// value the pin borrows is the field the call returns, not the disposed
-// binding, so §28.2's "on the same variable" clause is not met and the
-// runtime backstop stands behind the use. This is the spec's own rule-corpus
-// case `s28_10_0012` ("an explicit `Dispose()` of a borrow-pin's source is
-// permitted, and a read through the pinned binding afterwards raises
-// `DisposedAccessException` in checked disposal mode").
+// REJECT (flipped by #9404): a pin over a MEMBER read, with the disposal on the
+// variable it was read through. The row used to leave it to the runtime backstop;
+// §39.3 (v0.377) lists "a local bound from a member read or call through the
+// variable" among the holders. Rule-corpus case `s28_10_0012`.
 BEZEL_TEST(ownership_pin_use_after_dominating_dispose_7893,
-           pin_over_a_member_read_left_to_the_runtime_backstop_spec_28_10) {
+           pin_over_a_member_read_rejected_spec_39_3) {
     OwnershipResult r = parseAndCheckOwnership(
         "module Probe;\n"
         "public class Widget\n"
@@ -331,8 +326,8 @@ BEZEL_TEST(ownership_pin_use_after_dominating_dispose_7893,
         "    var s := view.Label;\n"
         "  end Main;\n"
         "end Program;\n");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_FALSE(hasError(r, kHolderUse));
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasError(r, kHolderUse));
 }
 
 // REJECT (flipped by #7435): the plain-ALIAS holder -- §28.2's list names it

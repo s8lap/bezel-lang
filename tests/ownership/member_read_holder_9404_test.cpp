@@ -1,0 +1,147 @@
+// Issue #9404 (ruling #8708) — a local bound from a member read or a call
+// (`var v := h.F;`, `var v := h.Get();`) was no holder of `h`, so a use of `v`
+// after `h.Dispose()` compiled and read freed memory.
+//
+// §39.3 lists "a local bound from a member read or call through the variable or
+// through such a holder (`var v := a.F;`, `var v := a.Get();`, a borrowing-match
+// binding over `a.F`)", "whether or not the field is `owned`". A join carries the
+// union of its arms' sources (K7.2), so it is dead once every one of them is.
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "support/aot_support.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::runAot;
+using bezel::test::runAotChecked;
+
+namespace {
+
+std::string program(const std::string& body) {
+    return R"(module M;
+import System;
+public class D
+  public N: int := 7;
+  public method Me(): D => this;
+end D;
+public class H
+  public owned Inner: D := new D();
+  public owned Opt: D? := new D();
+  public owned Items: OwningArray<D> := new OwningArray<D>();
+  public Ref: D;
+  public constructor(d: D) this.Ref := d; this.Items.Add(new D()); end constructor;
+  public property P: D => this.Inner;
+  public method Get(): D => this.Inner;
+end H;
+extension H
+  public method Ext(): D => this.Inner;
+end extension;
+public class Program
+  static method Run(c: bool): int
+    using var d := new D();
+    var h := new H(d);
+    )" + body + R"(
+  end Run;
+  public static method Main(): int => Program.Run(true);
+end Program;
+)";
+}
+
+// `v` bound from `value`, read after the disposal of `h`.
+std::string readAfter(const std::string& value) {
+    return program("var v := " + value + "; h.Dispose(); return v.N;");
+}
+
+// The labels of the programs that are not refused exactly once for reading a
+// disposed value. The error carries a note, so the errors are counted by text.
+std::string notRefused(
+    const std::vector<std::pair<std::string, std::string>>& programs) {
+    const std::string needle = "use of `v` after a dominating explicit Dispose() of";
+    std::string out;
+    for (const auto& [label, source] : programs) {
+        const auto r = runAot(source);
+        int count = 0;
+        for (const auto& d : r.diagnostics.diagnostics())
+            for (auto at = d.message.find(needle); at != std::string::npos;
+                 at = d.message.find(needle, at + 1))
+                ++count;
+        if (count != 1) out += label + "; ";
+    }
+    return out;
+}
+
+}  // namespace
+
+BEZEL_TEST(member_read_holder_9404, member_read_or_call_spec_39_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"owned field", readAfter("h.Inner")},
+             {"field that is not owned", readAfter("h.Ref")},
+             {"property", readAfter("h.P")},
+             {"method", readAfter("h.Get()")},
+             {"extension method", readAfter("h.Ext()")},
+             {"chain", readAfter("h.Get().Me()")},
+             {"owning element", readAfter("h.Items[0]")},
+             {"`!`", readAfter("h.Opt!")},
+             {"cast", readAfter("(h.Inner as D)!")},
+             {"through an alias",
+              program("var k := h; var v := k.Inner; h.Dispose(); return v.N;")},
+             {"alias of the holder",
+              program("var w := h.Inner; var v := w; h.Dispose(); return v.N;")},
+             {"after a reassignment",
+              program("var v := h.Inner; h.Dispose(); h := new H(d); "
+                      "var n := v.N; h.Dispose(); return n;")},
+             {"`using var`",
+              program("using var v := h.Get(); h.Dispose(); return v.N;")},
+             {"builder chain",
+              program("var b := new StringBuilder(\"a\"); var v := b.Append(\"b\"); "
+                      "h.Dispose(); b.Dispose(); return v.Length;")}}),
+        std::string());
+}
+
+BEZEL_TEST(member_read_holder_9404, join_dies_with_its_last_source_spec_k7_2) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"`if`", readAfter("(if c then h.Inner else h.Ref)")},
+             {"`case`", readAfter("(case c of true => h.Get(), _ => h.Inner)")},
+             {"`??`", readAfter("h.Opt ?? h.Inner")},
+             {"two sources",
+              program("var g := new H(d); var v := (if c then h.Inner else "
+                      "g.Inner); h.Dispose(); g.Dispose(); return v.N;")}}),
+        std::string());
+}
+
+BEZEL_TEST(member_read_holder_9404, whole_value_match_binding_spec_39_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"statement", program("case h.Inner of var v => do h.Dispose(); "
+                                   "return v.N; end end case; return 0;")},
+             {"over a call", program("case h.Get() of var v => do h.Dispose(); "
+                                     "return v.N; end end case; return 0;")}}),
+        std::string());
+}
+
+// One live source leaves the use to the runtime check, so a join may not be
+// refused at the first disposal.
+BEZEL_TEST(member_read_holder_9404, join_with_a_live_source_is_kept_spec_39_3) {
+    const auto r = runAotChecked(
+        program("var v := (if c then d else h.Inner); h.Dispose(); return v.N;"));
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_EQ(r.exitCode, 7);
+}
+
+// §19.4: an arm runs after its guard, so the arm's disposal does not dominate what
+// the guard reads.
+BEZEL_TEST(member_read_holder_9404, guard_runs_before_the_arm_disposes_spec_19_4) {
+    std::string wrong;
+    for (const std::string& guard : {"v.N = 7", "h.Inner.N = 7"}) {
+        const auto r = runAotChecked(
+            program("var n := 0; case h.Inner of var v when " + guard +
+                    " => do n := v.N; h.Dispose(); end, _ => h.Dispose() end case; "
+                    "return n;"));
+        if (!r.ran || r.exitCode != 7) wrong += guard + "; ";
+    }
+    BEZEL_EXPECT_EQ(wrong, std::string());
+}
