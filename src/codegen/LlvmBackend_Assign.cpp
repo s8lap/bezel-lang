@@ -21400,7 +21400,9 @@ bool Emitter::isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
     } else if (auto* ce = dynamic_cast<const ast::CallExpr*>(argExpr)) {
         // #1019: a call to a user method declared `owned`-return produces a
         // fresh owned class temporary (`f(Make())` with `Make(): owned Cell`).
-        if (common::calleeReturnsOwned(*ce, ctx_)) isOwnedTempArg = true;
+        // So does a function value whose result the `owned` formal takes.
+        if (common::calleeReturnsOwned(*ce, ctx_) || ce->resultTaken)
+            isOwnedTempArg = true;
     }
     // fix #9827 (§28.3 *Unbound owned temporaries*, §28.2, §29.11, v0.360):
     // when the argument was wrapped at an `IEnumerable<T>` formal, the value

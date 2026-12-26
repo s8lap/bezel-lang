@@ -1297,6 +1297,9 @@ struct MemberAccessExpr : Expr {
 struct CallExpr : Expr {
     std::unique_ptr<Expr> callee;
     std::vector<CallArgument> args;
+    // §37.6: set by the ownership pass when an owning position takes the result,
+    // which is then no unbound temporary of the full expression.
+    bool resultTaken = false;
 };
 
 // A.5 / §17.1 level 1 postfix forms beyond `.` and `(`:

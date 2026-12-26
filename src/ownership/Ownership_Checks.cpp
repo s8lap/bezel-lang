@@ -1023,6 +1023,28 @@ CalleeFormals MethodOwnership::calleeOrChainFormals(
     return f;
 }
 
+static bool isBorrowingCollectionElementStoreMember(std::string_view m);
+static std::string_view builtinCollectionHead(const sema::TypeRef* type);
+
+// An owning position takes the value of `value` (§37.2): the call whose result it
+// is, in every arm of a conditional.
+void MethodOwnership::markResultTaken(const ast::Expr* value) {
+    if (!value) return;
+    value = peelTopCastBang(value);
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+        const_cast<ast::CallExpr*>(call)->resultTaken = true;
+    } else if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(value)) {
+        markResultTaken(cond->thenValue.get());
+        markResultTaken(cond->elseValue.get());
+    } else if (const auto* match = dynamic_cast<const ast::CaseExpr*>(value)) {
+        for (const auto& arm : match->arms) markResultTaken(arm.exprBody.get());
+    } else if (const auto* join = dynamic_cast<const ast::BinaryExpr*>(value);
+               join && join->op == "??") {
+        markResultTaken(join->left.get());
+        markResultTaken(join->right.get());
+    }
+}
+
 // fix #4034 (§28.3 *Borrow lifetime rules* / *Concrete-slot function bodies*,
 // v0.294): see the header comment (Ownership_impl.hpp) for the full
 // rationale. `formals` is already bound to its call site by the caller;
@@ -1045,8 +1067,6 @@ void MethodOwnership::recordCallArgDirectLambdaTargetsFromFormals(
     for (std::size_t i = 0; i < args.size(); ++i) {
         const ast::CallArgument& a = args[i];
         if (!a.value) continue;
-        auto* lam = dynamic_cast<const ast::LambdaExpr*>(a.value.get());
-        if (!lam) continue;
         const std::size_t bp = boundFormalIndex(args, i, formals);
         if (bp >= formals.size()) continue;
         const sema::TypeRef* pt = nullptr;
@@ -1055,7 +1075,8 @@ void MethodOwnership::recordCallArgDirectLambdaTargetsFromFormals(
         } else {
             pt = formals.resolvedType(bp);
         }
-        if (pt && pt->kind == sema::TypeRef::Kind::Function) out[lam] = pt;
+        if (pt) recordLocalDeclDirectLambdaTarget(pt, a.value.get(), out);
+        if (formals.modifier(bp) == "owned") markResultTaken(a.value.get());
     }
 }
 
@@ -1076,6 +1097,7 @@ void MethodOwnership::recordCallArgDirectLambdaTargetsFromFuncValue(
     for (std::size_t i = 0; i < args.size() && i < ft->funcParams.size(); ++i) {
         const ast::CallArgument& a = args[i];
         if (!a.value) continue;
+        if (ft->funcParams[i].modifier == "owned") markResultTaken(a.value.get());
         auto* lam = dynamic_cast<const ast::LambdaExpr*>(a.value.get());
         if (!lam) continue;
         const sema::TypeRef* pt = ft->funcParams[i].type;
@@ -1178,6 +1200,12 @@ void MethodOwnership::collectCallArgDirectLambdaTargets(
     }
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         if (as->target) collectCallArgDirectLambdaTargetsExpr(*as->target, out);
+        if (const auto* slot =
+                dynamic_cast<const ast::IndexExpr*>(as->target.get());
+            slot && slot->target &&
+            isOwningTypeNameHead(
+                builtinCollectionHead(ctx_.exprType(*slot->target))))
+            markResultTaken(as->value.get());
         if (as->value) collectCallArgDirectLambdaTargetsExpr(*as->value, out);
         return;
     }
@@ -1286,6 +1314,21 @@ void MethodOwnership::collectCallArgDirectLambdaTargetsExpr(
             // — try the callee EXPRESSION's own function-VALUE type.
             recordCallArgDirectLambdaTargetsFromFuncValue(
                 ce->callee.get(), ce->args, out);
+        // An element that a built-in collection stores has its element type.
+        if (const auto* store =
+                dynamic_cast<const ast::MemberAccessExpr*>(ce->callee.get());
+            store && store->target &&
+            isBorrowingCollectionElementStoreMember(store->member) &&
+            !builtinCollectionHead(ctx_.exprType(*store->target)).empty()) {
+            const auto& types = ctx_.exprType(*store->target)->genericArgs;
+            if (isOwningTypeNameHead(
+                    builtinCollectionHead(ctx_.exprType(*store->target))))
+                markResultTaken(ce->args.empty() ? nullptr
+                                                 : ce->args.back().value.get());
+            if (!types.empty() && !ce->args.empty())
+                recordLocalDeclDirectLambdaTarget(
+                    types.back(), ce->args.back().value.get(), out);
+        }
         if (ce->callee) collectCallArgDirectLambdaTargetsExpr(*ce->callee, out);
         for (const auto& a : ce->args)
             if (a.value) collectCallArgDirectLambdaTargetsExpr(*a.value, out);
@@ -1375,6 +1418,9 @@ void MethodOwnership::collectCallArgDirectLambdaTargetsExpr(
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         for (const auto& k : cl->keys)
             if (k) collectCallArgDirectLambdaTargetsExpr(*k, out);
+        const sema::TypeRef* literal = ctx_.exprType(*cl);
+        if (literal && isOwningTypeNameHead(literal->headName()))
+            for (const auto& el : cl->elements) markResultTaken(el.get());
         for (const auto& el : cl->elements)
             if (el) collectCallArgDirectLambdaTargetsExpr(*el, out);
         return;

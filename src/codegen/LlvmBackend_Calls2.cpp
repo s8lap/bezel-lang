@@ -11887,11 +11887,10 @@ llvm::Value* emitTextReaderReadToEnd(llvm::IRBuilder<>& builder,
 // fix #9138 (§28.3.11 *Unbound owned temporaries*, v0.359): the chain call
 // `e` produces, or null when `e` is not the chain-call shape.
 //
-// THE SHAPE. A chain call is a call whose CALLEE is a call — `C.Make()()` —
-// so the callee is a temporary function value and the invocation goes through
-// the closure-call path (the CG60 arm of `lowerCallDispatch`). That is the
-// only shape the CG60 arm serves, and the only shape whose result the arm
-// registers a §28.3.11 scope-end disposal for.
+// THE SHAPE. A chain call is a call whose callee names no function: `C.Make()()`,
+// `fs[0]()`, `_f!()`. Its invocation goes through the closure-call path (the CG60
+// arm of `lowerCallDispatch`), the one reader of the answer, which registers a
+// scope-end disposal of the result that no destination takes (§37.6).
 //
 // THE `!` PEEL. A postfix `!` (§17.8) is "purely a type-system assertion …
 // classifies nothing", so `C.Make()()!` hands off exactly what `C.Make()()`
@@ -11901,11 +11900,7 @@ const ast::CallExpr* Emitter::chainCallResultNode(const ast::Expr* e) {
     const ast::Expr* core = e;
     if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core))
         if (pb->operand) core = pb->operand.get();
-    auto* call = dynamic_cast<const ast::CallExpr*>(core);
-    if (!call) return nullptr;
-    if (!dynamic_cast<const ast::CallExpr*>(call->callee.get()))
-        return nullptr;
-    return call;
+    return dynamic_cast<const ast::CallExpr*>(core);
 }
 
 // fix #9138 (§28.3.11 *Unbound owned temporaries*, v0.359): lower `e` with
@@ -38659,7 +38654,7 @@ std::vector<Emitter::Disposal>& Emitter::outVarDisposeScope() {
 }
 
 bool Emitter::isChainCallResultHandedOff(const ast::CallExpr* call) const {
-    if (chainCallResultHandedOff_ == call) return true;
+    if (chainCallResultHandedOff_ == call || call->resultTaken) return true;
     for (const ast::CallExpr* c : chainCallArmsHandedOff_)
         if (c == call) return true;
     return false;

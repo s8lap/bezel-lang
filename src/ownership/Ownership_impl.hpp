@@ -3392,6 +3392,7 @@ private:
         const ast::Stmt& s,
         std::unordered_map<const ast::LambdaExpr*, const sema::TypeRef*>&
             out) const;
+    static void markResultTaken(const ast::Expr* value);
     void collectCallArgDirectLambdaTargetsExpr(
         const ast::Expr& e,
         std::unordered_map<const ast::LambdaExpr*, const sema::TypeRef*>&

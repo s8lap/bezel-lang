@@ -16470,7 +16470,18 @@ void MethodOwnership::recordLocalDeclDirectLambdaTarget(
     if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(init)) {
         recordLocalDeclDirectLambdaTarget(slotType, ce->thenValue.get(), out);
         recordLocalDeclDirectLambdaTarget(slotType, ce->elseValue.get(), out);
+        return;
     }
+    // §15.4: the element type of the target is the target of each element.
+    const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(init);
+    if (!literal || !slotType) return;
+    const sema::TypeRef* element =
+        slotType->kind == sema::TypeRef::Kind::InlineArray ? slotType->arrayElement
+        : slotType->genericArgs.empty() ? nullptr
+                                        : slotType->genericArgs.back();
+    if (element)
+        for (const auto& value : literal->elements)
+            recordLocalDeclDirectLambdaTarget(element, value.get(), out);
 }
 
 void MethodOwnership::collectLocalDeclDirectLambdaTargets(
