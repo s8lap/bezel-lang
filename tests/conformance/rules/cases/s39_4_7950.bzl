@@ -1,12 +1,14 @@
 //! case: s39_4_7950
 //! doc: spec
 //! section: 39.4
-//! title: a loop over a query on a temporary receiver is rejected
-//! rule: `for var x in Make().Where(p) do` over an `owned`-returning `Make` is rejected, and
-//!   the array is bound first
+//! title: a loop over a query on a fresh owning array runs, and the array ends with the loop
+//! rule: take over an unbound owned temporary that is their receiver
 //! cites: 39.4, 37.6, 29.2
-//! expect: reject
-//! diagnostic: temporary
+//! expect: run
+//! output: 2
+//!   disposed 2
+//!   disposed 1
+//!   after
 //! issue: 11616
 module Conf;
 
@@ -29,5 +31,6 @@ public class Program
     for var x in Make().Where(lambda(i) => i.N > 1) do
       Console.WriteLine(x.N);
     end for;
+    Console.WriteLine("after");
   end Main;
 end Program;

@@ -2,8 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a loop over a query on a bound array runs
-//! rule: `for var x in Make().Where(p) do` over an `owned`-returning `Make` is rejected, and
-//!   the array is bound first
+//! rule: the remedy is always the same one line — bind the source first
 //! cites: 39.4, 29.2
 //! expect: run
 //! output: 2

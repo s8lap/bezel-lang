@@ -2,8 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a chain of queries over a named array may be looped over and bound
-//! rule: A deferred query operator (§29.11) takes over an unbound iterable frame that is its
-//!   receiver.
+//! rule: the one query that is bound holds the first one and has the source `xs`
 //! cites: 39.4, 29.11
 //! expect: run
 //! output: 20

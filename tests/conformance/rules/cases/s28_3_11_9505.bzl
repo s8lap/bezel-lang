@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: a bare iterator call over a local is rejected whatever the element type of the frame
-//! rule: The returned deferred-activation frame carries its arguments' borrows: it is treated as a
-//!   borrow-carrying value whose sources are the call's receiver and the sources its plain arguments
+//! rule: The returned deferred-activation frame carries its arguments' borrows: it is treated
+//!   as a borrow-carrying value whose sources are the call's receiver, unless the frame takes
+//!   it over (*Queries over a fresh value*, below), and the sources its plain arguments
 //!   contribute
 //! cites: 28.3, 29.4
 //! expect: reject

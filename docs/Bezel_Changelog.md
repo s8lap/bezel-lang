@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.379 — December 2026**
+**Companion to the Bezel Language Specification, v0.380 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17325,5 +17325,36 @@ Declarations:
   Compiler tests to change with the implementation: `call_arg_move_test`, `generic_owned_type_param_return_string_11005_test` and `move_iter_format_field_bare_take_7977_test` write `=> move x`; `new_on_choice_rejected_4163` has a `public` choice over an internal class; `owned_local_lambda_body_escape_3727_test` builds a choice from a fresh exception over a plain payload. These loop over, bind or return a frame of a temporary receiver: `fresh_receiver_deferred_iterator_dispose_2261_test`, `fresh_receiver_deferred_activation_dispose_3377_test`, `must_use_warning_text_4735_test`, `ienumerable_count_length_member_reject_6389_test`, `deferred_activation_capture_1818_test`, `unit_receiver_member_surface_3391_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`. The list comes from a text search, so there may be more.
 
   Rule corpus: 61 new cases, numbered from 7950 in the sections 9.7, 12.9, 13.7, 15.4, 19.3, 23.3, 36.3, 38.1, 39.2, 39.3, 39.4 and 41.1. One case changes its verdict: `s9_7_7804` now runs. These keep their verdict and are rewritten, because they looped over or returned a frame of a temporary array: `s29_2_9811`, `s11_2_0163`, `s11_2_6104`, `s11_2_6106` and `s22_6_9936`–`9940`. Requoted: `s13_7_7806`–`7808`, `s39_4_0001` and `s39_4_0002`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.380 changelog (v0.379 → v0.380)
+
+**A query takes over the fresh value it is called on (2026-12-27).** This revision graduates [proposal 0226](proposals/0226-queries-over-fresh-values.md). `for var w in line.Split(' ').Where(p) do` is legal.
+
+- **§39.4: *Queries over a fresh value* replaces *Chained queries* ([#11616](https://github.com/s8lap/bezel-lang/issues/11616)).** v0.379 let a query take over another query that it is called on. Now a query operator, and a call that gives an enumerator, take over any fresh value that is their receiver: a collection, an object of a user's class, a query, or an iterable that a call returns. The result holds the value and disposes it with itself, so no temporary lives longer than its expression.
+- **§39.4: the elements.** Where the value that is held owns its elements, the result is a source of each. A borrow of one stays valid as long as the query does, and a copy of them is rejected as before (§15.4, §41.1). The elements of a borrowing collection keep the sources that they had, and a copy into a collection that is taken over is judged where the query lands.
+- **§39.4: the limit.** A query that holds an owning collection or an object of a user's class does not leave the body where its elements are references or values that hold borrows. The receiving side could not see that the elements end with the query.
+- **§39.4: what stays rejected.** A fresh value that borrows from another temporary, a query in an argument, `Drain()` on a fresh collection, a user's iterator method on a fresh object, and a field read from one. The section names `for var x in new Src().Rows() do` as its example of a rejected loop.
+
+**Classification.** Kernel: K3.3 and K6 name any unbound owned temporary that a query or an enumerator takes over, where they named an iterable frame. No axiom changes, and K8 is untouched. Body-locality: the rule reads the expression and the declared types.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §15.4, §36.6, §37.6, §39.4, §41.1, Appendix C.1 and F (K3 and K6). Standard library §5. Rationale §5.24. The code-generation reference. Guide 01 §6 and Guide 05 §4. In the decline index, one row moved from `rejected` to `retired`. Proposal 0226 added four rows when it was accepted.
+
+**Migration.**
+
+  Newly rejected: nothing that v0.379 admits.
+
+  Newly admitted: a query or an enumerator of a fresh value that is looped over or bound, `for var x in Make().Where(p) do`, `using var q := Make().Where(p);` and `using var e := Make().GetEnumerator();`; and one that is returned, stored or passed on, where its elements do not end with it, such as `return File.ReadAllLines(path).Where(p);` and `return new Array<int>(0).GetEnumerator();`.
+
+  Changed order: a value that a query holds is disposed with the query. In `Make().Where(new Limit(3).Check).Count()` the array now ends before the `Limit`, and ended after it. No other disposal in an accepted program moves.
+
+  Implementation, measured on the prerelease `r48-25714df8`: it compiles and runs every newly admitted form. It does not dispose the elements of an owning collection that a query or an enumerator holds (`s39_4_7950`, `s39_4_7952`, `s39_4_7958`, `s39_4_7963`, `s39_4_7964`, `s39_4_7979`). It rejects `return all.ToArray().Where(p)` over a local (`s41_1_7970`) and none of the other forms that this section rejects.
+
+  Compiler tests: of the tests that v0.379 lists for a frame of a temporary receiver, these are legal again: `ienumerable_count_length_member_reject_6389_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`.
+
+  Rule corpus: 20 new cases, `s39_4_7960`–`7969`, `s39_4_7971`–`7979` and `s41_1_7970`. Three change their verdict from rejected to accepted: `s39_4_7950`, `s39_4_7952` and `s39_4_7958`. Requoted: `s15_4_0031`, `s28_3_11_9505`, `s28_11_0019`, `s28_11_0020`, `s28_11_0024`, `s39_4_0001`, `s39_4_0002`, `s39_4_7951`, `s39_4_7954` and `s39_4_7957`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

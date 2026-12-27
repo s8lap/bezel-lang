@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: an enumerator of an iterator call takes the iterable over
-//! rule: so `using var e := Each(xs).GetEnumerator();` has the source `xs`
+//! rule: and `using var e := Each(xs).GetEnumerator();` has the source `xs`
 //! cites: 39.4, 38.2, 29.1
 //! expect: run
 //! output: 2

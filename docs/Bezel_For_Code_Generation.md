@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.379. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.380. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.379 and `Bezel_Standard_Library.md` v0.379 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.380 and `Bezel_Standard_Library.md` v0.380 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -554,7 +554,7 @@ Five corollaries you will need constantly:
 2. An instance method that creates something must say `owned` — otherwise its return reads as a borrow of the receiver.
 3. A property or indexer getter may never return a fresh owned value. Getters lend only; properties carry no `owned`. Expose a factory as a method returning `owned T`.
 4. An iterator method's unmarked iterable return is already a transfer announcement — no `owned` needed, at any callee kind.
-5. An unbound owned temporary is disposed at the end of the full expression, after every borrowing use inside it: `items.Where(p).ToArray().Length` is fine, while binding, storing or returning a borrow of such a temporary past that expression is rejected. A `case` scrutinee extends the boundary to the whole `case`, so pattern bindings survive the selected arm. A `for` loop does not extend it for what its source borrows from: `for var x in Make().Where(p) do` is rejected, so write `using var all := Make();` first (§39.4). `for var x in Make() do` and `for var x in xs.Where(p).Select(f) do` are fine. Passing such a temporary to a plain parameter is admitted even when the callee stores the parameter in a field, and the temporary is still disposed at the end of the full expression: `holder.Hold(new Item());` leaves `holder` holding a disposed `Item` (a `DisposedAccessException` on later use in a checked build, undefined behavior in an unchecked one). Bind it first, in a holder that outlives the object (`using var item := new Item(); using var holder := new Holder(item);`), or declare the parameter `owned` or `scoped`. A property assignment is not such a call: `holder.Item := new Item();` is a store and is rejected unless the setter is `set(owned)` (§39.1).
+5. An unbound owned temporary is disposed at the end of the full expression, after every borrowing use inside it: `items.Where(p).ToArray().Length` is fine, while binding, storing or returning a borrow of such a temporary past that expression is rejected. A `case` scrutinee extends the boundary to the whole `case`, so pattern bindings survive the selected arm. A lazy query or a `GetEnumerator()` call takes over the fresh value it is called on (§39.4), so `for var w in line.Split(' ').Where(p) do`, `using var q := Make().Where(p);` and, for strings and plain values, `return Make().Where(p);` are fine. A query that holds an owning collection of class elements may not be returned or stored. Nothing else extends a temporary for a loop: `for var x in new Src().Rows() do` over your own iterator method, `for var x in new Cell().Items do`, `for var x in Make().Drain() do` and `for var x in xs.Concat(Make().Where(p)) do` are rejected, so write `using var all := Make();` first. Passing such a temporary to a plain parameter is admitted even when the callee stores the parameter in a field, and the temporary is still disposed at the end of the full expression: `holder.Hold(new Item());` leaves `holder` holding a disposed `Item` (a `DisposedAccessException` on later use in a checked build, undefined behavior in an unchecked one). Bind it first, in a holder that outlives the object (`using var item := new Item(); using var holder := new Holder(item);`), or declare the parameter `owned` or `scoped`. A property assignment is not such a call: `holder.Item := new Item();` is a store and is rejected unless the setter is `set(owned)` (§39.1).
 
 Awaiting a task — what the result is (§30.5). Both task types are mint-announcing, so the container obligation is identical — the caller owns the task. The result rules differ:
 
@@ -704,7 +704,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.379 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.380 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 

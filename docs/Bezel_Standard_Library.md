@@ -1,6 +1,6 @@
 # Bezel Standard Library Specification
 
-**Companion to the Bezel Language Specification, v0.379 — December 2026**
+**Companion to the Bezel Language Specification, v0.380 — December 2026**
 
 This document specifies the standard library types referenced by the language specification. The language spec assumes these types exist and have certain shapes; this document defines those shapes.
 
@@ -3686,7 +3686,7 @@ end for;
 <a id="sec-system-collections-linq"></a>
 ## 5. `System.Collections.Linq` (auto-imported)
 
-**Auto-imported:** this module is on language spec [§2.3](Bezel_Language_Spec.md#sec-always-available-names)'s auto-import list, so the operators below resolve in every file with no `import`, exactly as the `IEnumerable<T>` they extend is nameable in every file. LINQ-style extension methods on `IEnumerable<T>`. All are lazy unless documented otherwise. Each deferred operator call mints a caller-owned query frame — the unmarked extension declarations below are the ordinary minting iterable-family spelling (calls mint, language spec [§36.4](Bezel_Language_Spec.md#sec-producers); the per-callee-kind matrix is the spec's announcement table, [§36.5](Bezel_Language_Spec.md#sec-announcement-table)). A lazy query produced by these operators is single-consumption — it may be enumerated at most once (a re-enumeration is a compile error, or `InvalidOperationException` where only dynamically reachable); the single consumption point spends the frame's enumeration right, layered over — not identified with — the standard owned-value obligation, which the caller discharges under the ordinary rules (`using var`, transfer, dispose, or auto-drop). Call `ToArray()` to materialize an owned, re-enumerable `Array<T>`. See language spec [§29.11](Bezel_Language_Spec.md#sec-multiple-enumeration).
+**Auto-imported:** this module is on language spec [§2.3](Bezel_Language_Spec.md#sec-always-available-names)'s auto-import list, so the operators below resolve in every file with no `import`, exactly as the `IEnumerable<T>` they extend is nameable in every file. LINQ-style extension methods on `IEnumerable<T>`. All are lazy unless documented otherwise. Each deferred operator call mints a caller-owned query frame — the unmarked extension declarations below are the ordinary minting iterable-family spelling (calls mint, language spec [§36.4](Bezel_Language_Spec.md#sec-producers); the per-callee-kind matrix is the spec's announcement table, [§36.5](Bezel_Language_Spec.md#sec-announcement-table)). An operator called on a fresh value takes it over: in `line.Split(' ').Where(p)` the query holds the array and disposes it with itself (language spec [§39.4](Bezel_Language_Spec.md#sec-deferred-activation)). A lazy query produced by these operators is single-consumption — it may be enumerated at most once (a re-enumeration is a compile error, or `InvalidOperationException` where only dynamically reachable); the single consumption point spends the frame's enumeration right, layered over — not identified with — the standard owned-value obligation, which the caller discharges under the ordinary rules (`using var`, transfer, dispose, or auto-drop). Call `ToArray()` to materialize an owned, re-enumerable `Array<T>`. See language spec [§29.11](Bezel_Language_Spec.md#sec-multiple-enumeration).
 
 A bound lazy query is single-consumption with the normative consumption-point list of spec §29.11 (enumeration/terminal, composing a further operator, passing as `IEnumerable<T>`); inside a callee a plain `IEnumerable<T>` parameter is statically untracked and guarded at runtime.
 
@@ -3694,7 +3694,7 @@ A bound lazy query is single-consumption with the normative consumption-point li
 
 | Members | The result is a borrow of | Usable while |
 |---|---|---|
-| `First`/`Last`/`Single`/`ElementAt`, with the `*OrNull` forms and the predicate forms where they exist (`ElementAt`/`ElementAtOrNull` carry none); `Min()`/`Max()` and their no-selector `MinOrNull()`/`MaxOrNull()` forms ([§5.1](#sec-no-selector-aggregation-overloads)) | the element, sourced from the receiver | the element's backing is live — for a collection-backed sequence, while the collection's own source lives |
+| `First`/`Last`/`Single`/`ElementAt`, with the `*OrNull` forms and the predicate forms where they exist (`ElementAt`/`ElementAtOrNull` carry none); `Min()`/`Max()` and their no-selector `MinOrNull()`/`MaxOrNull()` forms ([§5.1](#sec-no-selector-aggregation-overloads)) | the element, sourced from the receiver | the element's backing is live — for a collection-backed sequence, while the collection's own source lives; where the query holds an owning collection that it took over (language spec [§39.4](Bezel_Language_Spec.md#sec-deferred-activation)), while the query lives |
 | `Min<U>`/`Max<U>(selector)` | the projected value | the same liveness, followed transitively through the element |
 | `Aggregate<TAccum>(seed, fold)` at class `TAccum` | {receiver, seed} — an empty source returns the seed itself | both are live (the one §5 classification this rule tightens) |
 

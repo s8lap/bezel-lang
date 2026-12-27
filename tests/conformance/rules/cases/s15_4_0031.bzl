@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 15.4
 //! title: AddRange from a query over a fresh owning collection is a fresh-store error
-//! rule: or a frame carrying one ... (`ws.AddRange(LoadAll().Where(p))`), place borrows its K8 boundary kills
-//! cites: 15.4, 28.11, 28.3
+//! rule: or a frame that holds one (§39.4 *Queries over a fresh value*,
+//!   `ws.AddRange(LoadAll().Where(p))`)
+//! cites: 15.4, 39.4, 41.1
 //! expect: reject
 //! diagnostic: §15.4 fresh-store error
 //! issue: 7426

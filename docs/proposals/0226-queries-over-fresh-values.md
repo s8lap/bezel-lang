@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-27, with the decisions in §7; not yet in the spec |
+| **Status** | graduated-v0.380 — 2026-12-27, with the decisions in §7 (spec §39.4 *Queries over a fresh value*, §15.4, §41.1); compiler half outstanding |
 | **Tracking issue** | [#11616](https://github.com/s8lap/bezel-lang/issues/11616) |
 | **Target documents** | spec §39.4 (its second paragraph, *Temporaries as sources*, *Chained queries*), §15.4, §36.6 (*Calls mint*, clause 4), §37.6, §41.1, Appendix C.1 and F (K3.3, K6). stdlib §5 (the `First` row). rationale §5.24. code-generation reference (item 5 of the ownership rules). Guide 01 §6, Guide 05 §4 and §6. `DECLINED.md` (two rows). The rule cases that §4 lists. No grammar change and no library member. |
 | **Written against** | spec v0.379 |
