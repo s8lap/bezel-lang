@@ -1401,12 +1401,17 @@ bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
     return declared && declared->isResolvedTypeParam();
 }
 
+static bool passesOnFreshIterables(const ast::MethodDecl& method,
+                                   const std::vector<ast::CallArgument>& args,
+                                   const sema::SemaContext& ctx);
+
 static bool passesOnFreshIterables(const ast::CallExpr& call, const sema::SemaContext& ctx) {
     const ast::MethodDecl* const method = calleeMethodDecl(call, ctx);
     return method && passesOnFreshIterables(*method, call.args, ctx);
 }
 
-bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx) {
+// Whether every value that `e` may give is an iterable that a call just made.
+static bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx) {
     const ast::Expr* const value = throughForceUnwrap(e);
     if (!value) return false;
     // A `throw` arm gives no value. // per §36.4
@@ -1443,9 +1448,9 @@ static bool mentionsTypeParameter(const sema::TypeRef* type) {
 
 // The result of a bare type parameter comes from the arguments whose type mentions one,
 // and from the receiver where the type parameter is the receiver's. // per §36.5, row 5
-bool passesOnFreshIterables(const ast::MethodDecl& method,
-                            const std::vector<ast::CallArgument>& args,
-                            const sema::SemaContext& ctx) {
+static bool passesOnFreshIterables(const ast::MethodDecl& method,
+                                   const std::vector<ast::CallArgument>& args,
+                                   const sema::SemaContext& ctx) {
     const sema::TypeRef* const result =
         method.returnType ? ctx.resolvedType(*method.returnType) : nullptr;
     if (!result || !result->isResolvedTypeParam() || method.params.size() != args.size())
@@ -1467,6 +1472,12 @@ bool passesOnFreshIterables(const ast::MethodDecl& method,
         any = true;
     }
     return any;
+}
+
+bool leavesFreshIterable(const ast::Expr& argument, const ast::MethodDecl& method,
+                         const std::vector<ast::CallArgument>& args,
+                         const sema::SemaContext& ctx) {
+    return isFreshIterable(&argument, ctx) && !passesOnFreshIterables(method, args, ctx);
 }
 
 bool lendsOwnedIterable(const ast::Expr& e, const sema::SemaContext& ctx) {

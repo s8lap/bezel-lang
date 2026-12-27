@@ -986,14 +986,11 @@ bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx);
 // that nothing else names, so whoever reads the result releases it. // per §37.6, #7720
 bool lendsOwnedIterable(const ast::Expr& e, const sema::SemaContext& ctx);
 
-// Whether every value that `e` may give is an iterable that a call just made.
-bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx);
-
-// Whether a call of `method`, which declares a bare type parameter as its result, passes
-// on such iterables and nothing else.
-bool passesOnFreshIterables(const ast::MethodDecl& method,
-                            const std::vector<ast::CallArgument>& args,
-                            const sema::SemaContext& ctx);
+// Whether a call of `method` with `args` leaves `argument` to the caller: the argument is an
+// iterable that a call just made, and the result does not pass it on. // per §36.5, #7720
+bool leavesFreshIterable(const ast::Expr& argument, const ast::MethodDecl& method,
+                         const std::vector<ast::CallArgument>& args,
+                         const sema::SemaContext& ctx);
 
 // §28.3 "Factory methods and sourceless returns" / Appendix C.3 (fix #1499): a
 // STATIC method returning a plain class/interface type with NO `owned`

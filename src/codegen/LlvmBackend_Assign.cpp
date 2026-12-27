@@ -22717,9 +22717,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             lender && lender->returnType ? ctx_.resolvedType(*lender->returnType) : nullptr;
         if (av && lent && lent->isResolvedTypeParam() && params[idx].modifier.empty() &&
             !argWrapperMinted && !disposeStack_.empty() && v->getType()->isPointerTy() &&
-            common::isFreshIterable(av, ctx_) &&
             isVtableBackedIEnumerableType(ctx_.exprType(*av)) &&
-            !common::passesOnFreshIterables(*lender, args, ctx_) &&
+            common::leavesFreshIterable(*av, *lender, args, ctx_) &&
             // A query beside it makes the result one, which its reader takes.
             std::none_of(args.begin(), args.end(), [&](const ast::CallArgument& other) {
                 return isLazyEnumerableType(ctx_.exprType(*other.value));
