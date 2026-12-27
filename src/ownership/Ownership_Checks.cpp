@@ -24489,6 +24489,22 @@ void MethodOwnership::noteBorrowFlow(sema::Symbol* s) {
         if (taker != s) borrowFlows_[s].insert(taker);
 }
 
+bool MethodOwnership::borrowReadAfter(const sema::Symbol* holder,
+                                      std::uint32_t consumeOffset,
+                                      const sema::Symbol* consumed) const {
+    std::vector<const sema::Symbol*> holders{holder};
+    for (std::size_t i = 0; i < holders.size(); ++i) {
+        if (borrowStoredOut_.count(holders[i]) ||
+            borrowHolderUsedAfter(holders[i], consumeOffset, consumed))
+            return true;
+        if (const auto of = borrowFlows_.find(holders[i]); of != borrowFlows_.end())
+            for (const sema::Symbol* taker : of->second)
+                if (std::find(holders.begin(), holders.end(), taker) == holders.end())
+                    holders.push_back(taker);
+    }
+    return false;
+}
+
 bool MethodOwnership::borrowOutlivesIteration(const sema::Symbol* holder,
                                               const LoopBodyScan& lr,
                                               std::uint32_t consumeOffset,
@@ -25146,6 +25162,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
                             type && type->kind == sema::TypeRef::Kind::InlineArray
                                 ? fs->span.begin.offset
                                 : UINT32_MAX,
+                            findLocalSymbol(*fs),
                             {}};
             collectRecordBorrowRoots(*fs->iterable, nullptr, loop.sources);
             loopSources_.push_back(std::move(loop));
@@ -26678,12 +26695,13 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
     // §39.2 *Frame locals*: a `for` holds what it iterates until it ends.
     for (const LoopSource& loop : loopSources_)
         if (consumeLoc.offset > loop.begin && consumeLoc.offset < loop.end &&
-            !leavesLoopAfter(consumeLoc.offset, loop.freeAtExit) &&
             std::any_of(loop.sources.begin(), loop.sources.end(),
                         [&](const sema::Symbol* source) {
                             return source == consumed ||
                                    recordBorrowAliasesConsumed(source, consumed);
-                        })) {
+                        }) &&
+            (!leavesLoopAfter(consumeLoc.offset, loop.freeAtExit) ||
+             borrowReadAfter(loop.variable, consumeLoc.offset, consumed))) {
             report(Severity::Error, consumeLoc,
                    "cannot consume `" + std::string(consumedName) +
                        "` here: the enclosing `for` iterates over it, so its "

@@ -2085,6 +2085,7 @@ private:
         // Where the loop starts, if leaving it uses the source no more: an inline
         // array has no enumerator to dispose. UINT32_MAX for any other source.
         std::uint32_t freeAtExit;
+        const sema::Symbol* variable;
         std::vector<const sema::Symbol*> sources;
     };
     std::vector<LoopSource> loopSources_;
@@ -5864,6 +5865,9 @@ private:
     bool borrowOutlivesIteration(const sema::Symbol* holder, const LoopBodyScan& lr,
                                  std::uint32_t consumeOffset,
                                  const sema::Symbol* consumed) const;
+    // Whether `holder`, or a value that took its borrow, is read after the consume.
+    bool borrowReadAfter(const sema::Symbol* holder, std::uint32_t consumeOffset,
+                         const sema::Symbol* consumed) const;
     const ast::CallExpr* borrowUseStatementCall_ = nullptr;
     const ast::CallExpr* borrowUseExprStmtCall_ = nullptr;
     // Extend every loop currently on loopScanStack_ to include `off`. // per §28.3
