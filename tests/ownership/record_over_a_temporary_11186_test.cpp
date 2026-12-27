@@ -5,16 +5,19 @@
 // §9.7: "A borrow-bearing record may not be constructed from a temporary bound to one of
 // its borrow-carrying fields." The rule names no position.
 #include <string>
+#include <vector>
 
 #include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
 std::string program(const std::string& body, const std::string& member = "") {
     return R"(module M;
+import System;
 import System.Collections.Generic;
 public class Item
   public N: int := 7;
@@ -60,4 +63,19 @@ BEZEL_TEST(record_over_a_temporary_11186, every_position_is_refused_spec_9_7) {
              {"member read", program("Console.WriteLine(new Pair(new Item(), 1).K);")}},
             "a borrow-bearing record may not be constructed from a temporary"),
         std::string());
+}
+
+// §36.4: a `throw` arm gives no value. §36.5: a call lends what its arguments are.
+BEZEL_TEST(record_over_a_temporary_11186, record_over_a_named_object_is_kept_spec_9_7) {
+    const std::string same = "static method Same<T>(x: T): T => x;";
+    std::vector<bezel::test::AcceptedProgram> programs;
+    for (const std::string value :
+         {"(if kept.N > 1 then kept else throw new Exception(\"x\"))",
+          "(case kept.N of 7 => kept, _ => throw new Exception(\"x\"))",
+          "Same<Item>(kept)", "f(kept)"})
+        programs.push_back({value,
+                            program("var f: (Item) -> Item := lambda(x) => x; "
+                                    "Console.WriteLine(Use(new Pair(" + value + ", 1)));", same),
+                            "7\n"});
+    BEZEL_EXPECT_EQ(wrongRuns(programs), std::string());
 }

@@ -31936,6 +31936,29 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
                 temporary |= lendsTemporary(lent);
             }))
             return;
+        // `throw` binds nothing (§36.4), and the result of a function value or of
+        // a bare `T` return is a temporary only where an argument is (§36.5).
+        if (dynamic_cast<const ast::ThrowExpr*>(value)) return;
+        if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+            const ast::MethodDecl* method = common::calleeMethodDecl(*call, ctx_);
+            if (method && !method->returnOwned &&
+                forEachBareReturnSource(
+                    *call, *method,
+                    [&](const ast::Expr* source, bool isReceiver) {
+                        if (!source) return;
+                        temporary |=
+                            isReceiver
+                                ? exprIsTemporary(lendingReceiver(*peelTopCastBang(source)))
+                                : lendsTemporary(*source);
+                    }))
+                return;
+            if (isFunctionValueCall(*call) &&
+                !ctx_.exprType(*call->callee)->funcReturnOwned) {
+                for (const ast::CallArgument& argument : call->args)
+                    temporary |= argument.value && lendsTemporary(*argument.value);
+                return;
+            }
+        }
         const sema::TypeRef* own = ctx_.exprType(*value);
         const bool boxed =
             reference && own && own->kind != sema::TypeRef::Kind::Error &&

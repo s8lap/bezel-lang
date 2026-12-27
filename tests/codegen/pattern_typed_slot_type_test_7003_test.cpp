@@ -59,9 +59,12 @@ class C
     return (case p of SP(var s, var i: int) => "int" + i.ToString(), _ => "other");
   end V;
   public static method Main(): int
-    Console.WriteLine(T(new SP(new Sq(), 5)));
-    Console.WriteLine(T(new SP(new Circle(), 5)));
-    Console.WriteLine(T(new SP(new Big(), 5)));
+    using var sq := new Sq();
+    using var circle := new Circle();
+    using var big := new Big();
+    Console.WriteLine(T(new SP(sq, 5)));
+    Console.WriteLine(T(new SP(circle, 5)));
+    Console.WriteLine(T(new SP(big, 5)));
     Console.WriteLine(T(new SP(null, 5)));
     Console.WriteLine(V(new SP(null, 5)));
     Console.WriteLine(V(new SP(null, null)));
@@ -90,10 +93,13 @@ class C
     return (case p of SP(S = var c: Circle, I = var i: int) => "circle" + i.ToString(), SP(S = var c: Sq, I = var i) => "sq", _ => "other");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(new SP(new Sq(), 5)));
-    Console.WriteLine(T(new SP(new Circle(), 5)));
-    Console.WriteLine(T(new SP(new Circle(), null)));
-    Console.WriteLine(T(new SP(new Big(), 9)));
+    using var sq := new Sq();
+    using var circle := new Circle();
+    using var big := new Big();
+    Console.WriteLine(T(new SP(sq, 5)));
+    Console.WriteLine(T(new SP(circle, 5)));
+    Console.WriteLine(T(new SP(circle, null)));
+    Console.WriteLine(T(new SP(big, 9)));
     Console.WriteLine(T(new SP(null, 5)));
     return 0;
   end Main;
@@ -120,9 +126,15 @@ class C
     return (case o of Out(In(var c: Circle), var n) => "circle", Out(In(var q: Sq), var n) => "sq", _ => "other");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(new Out(new In(new Sq()), 1)));
-    Console.WriteLine(T(new Out(new In(new Circle()), 1)));
-    Console.WriteLine(T(new Out(new In(new Big()), 1)));
+    using var sq := new Sq();
+    using var circle := new Circle();
+    using var big := new Big();
+    var inSq := new In(sq);
+    var inCircle := new In(circle);
+    var inBig := new In(big);
+    Console.WriteLine(T(new Out(inSq, 1)));
+    Console.WriteLine(T(new Out(inCircle, 1)));
+    Console.WriteLine(T(new Out(inBig, 1)));
     Console.WriteLine(T(new Out(new In(null), 1)));
     return 0;
   end Main;
@@ -158,11 +170,14 @@ class C
     return (case r of IR(var f, var o: FB) => "fb", IR(var f, var o: IFoo) => "oifoo", IR(var f, var o: Shape) => "oshape", _ => "other");
   end U;
   public static method Main(): int
-    Console.WriteLine(T(new IR(new FA(), null)));
+    using var fa := new FA();
+    using var fb := new FB();
+    using var sq := new Sq();
+    Console.WriteLine(T(new IR(fa, null)));
     Console.WriteLine(T(new IR(null, null)));
-    Console.WriteLine(U(new IR(null, new FB())));
-    Console.WriteLine(U(new IR(null, new FA())));
-    Console.WriteLine(U(new IR(null, new Sq())));
+    Console.WriteLine(U(new IR(null, fb)));
+    Console.WriteLine(U(new IR(null, fa)));
+    Console.WriteLine(U(new IR(null, sq)));
     Console.WriteLine(U(new IR(null, "str")));
     Console.WriteLine(U(new IR(null, null)));
     return 0;
@@ -196,9 +211,11 @@ class C
     return (case c of Hold(var x: Circle, var n: int) => "circle" + n.ToString(), Hold(var x: Sq, var n) => "sq", Hold(var x, var n: int) => "hn", Two(var a: Sq, var b: Circle) => "sqc", Two(var a: Circle, var b) => "cb", Two(var a, var b: string) => "str", _ => "other");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(Ch.Hold(new Circle(), 4)));
-    Console.WriteLine(T(Ch.Hold(new Circle(), null)));
-    Console.WriteLine(T(Ch.Hold(new Sq(), null)));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    Console.WriteLine(T(Ch.Hold(circle, 4)));
+    Console.WriteLine(T(Ch.Hold(circle, null)));
+    Console.WriteLine(T(Ch.Hold(sq, null)));
     Console.WriteLine(T(Ch.Hold(null, 8)));
     Console.WriteLine(T(Ch.Hold(null, null)));
     Console.WriteLine(T(Ch.Two(new Sq(), new Circle())));
@@ -244,13 +261,15 @@ class C
     end case;
   end U;
   public static method Main(): int
-    T(new SP(new Circle(), 7));
-    T(new SP(new Sq(), 7));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    T(new SP(circle, 7));
+    T(new SP(sq, 7));
     T(new SP(null, 7));
     T(new SP(null, null));
-    U(Ch.Hold(new Circle(), 3));
-    U(Ch.Hold(new Sq(), 3));
-    U(Ch.Hold(new Sq(), null));
+    U(Ch.Hold(circle, 3));
+    U(Ch.Hold(sq, 3));
+    U(Ch.Hold(sq, null));
     U(Ch.Nope);
     return 0;
   end Main;
@@ -372,11 +391,14 @@ class C
     return (case p of SP(var s: Big, var b: Big, var o) => "big", SP(var s, var b: Big, var o) => "bigb", SP(var s, var b: Circle, var o) => "circb", _ => "none");
   end U;
   public static method Main(): int
-    Console.WriteLine(T(new SP(new Sq(), new Circle(), 1)));
-    Console.WriteLine(T(new SP(null, new Circle(), 1)));
-    Console.WriteLine(U(new SP(new Big(), new Big(), 1)));
-    Console.WriteLine(U(new SP(new Circle(), new Big(), 1)));
-    Console.WriteLine(U(new SP(new Circle(), new Circle(), 1)));
+    using var sq := new Sq();
+    using var circle := new Circle();
+    using var big := new Big();
+    Console.WriteLine(T(new SP(sq, circle, 1)));
+    Console.WriteLine(T(new SP(null, circle, 1)));
+    Console.WriteLine(U(new SP(big, big, 1)));
+    Console.WriteLine(U(new SP(circle, big, 1)));
+    Console.WriteLine(U(new SP(circle, circle, 1)));
     return 0;
   end Main;
 end C;)BZL"),
@@ -408,12 +430,14 @@ class C
     return (case p of SP(var a: Circle, var b: int, var c: int) => "cbi", SP(var a: Circle, var b: int, var c: string) => "cbs", SP(var a: Sq, var b, var c: Circle) => "sqc", SP(var a, var b: int, var c: Circle) => "bc", _ => "other");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(new SP(new Circle(), 1, Bx.I(2))));
-    Console.WriteLine(T(new SP(new Circle(), 1, "s")));
-    Console.WriteLine(T(new SP(new Sq(), null, new Circle())));
-    Console.WriteLine(T(new SP(null, 4, new Circle())));
-    Console.WriteLine(T(new SP(new Circle(), null, Bx.I(2))));
-    Console.WriteLine(T(new SP(new Sq(), 1, Bx.I(2))));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    Console.WriteLine(T(new SP(circle, 1, Bx.I(2))));
+    Console.WriteLine(T(new SP(circle, 1, "s")));
+    Console.WriteLine(T(new SP(sq, null, circle)));
+    Console.WriteLine(T(new SP(null, 4, circle)));
+    Console.WriteLine(T(new SP(circle, null, Bx.I(2))));
+    Console.WriteLine(T(new SP(sq, 1, Bx.I(2))));
     return 0;
   end Main;
 end C;)BZL"),
@@ -445,11 +469,12 @@ class C
     return (case r of SS(var s: string, var o: string) => "both" + s + o, SS(var s: string, var o) => "s" + s, SS(var s, var o: string) => "o" + o, _ => "none");
   end T;
   public static method Main(): int
+    using var circle := new Circle();
     Console.WriteLine(T(new SS("a", "b")));
     Console.WriteLine(T(new SS("a", Bx.I(3))));
     Console.WriteLine(T(new SS(null, "b")));
-    Console.WriteLine(T(new SS(null, new Circle())));
-    Console.WriteLine(T(new SS("a", new Circle())));
+    Console.WriteLine(T(new SS(null, circle)));
+    Console.WriteLine(T(new SS("a", circle)));
     return 0;
   end Main;
 end C;)BZL"),
@@ -511,7 +536,9 @@ record SP(S: Shape?, I: int?);
 class C
   public static async method F(k: int): Task<string>
     await Task.Delay(1);
-    var p: SP := (case k of 0 => new SP(new Circle(), 5), 1 => new SP(new Sq(), 6), 2 => new SP(new Sq(), null), _ => new SP(null, null));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    var p: SP := (case k of 0 => new SP(circle, 5), 1 => new SP(sq, 6), 2 => new SP(sq, null), _ => new SP(null, null));
     var r := (case p of SP(var c: Circle, var i: int) => "circle" + i.ToString(), SP(var s, var i: int) => "int" + i.ToString(), _ => "other");
     await Task.Delay(1);
     return r;
@@ -546,9 +573,11 @@ class C
     yield return "end";
   end Gen;
   public static method Main(): int
-    for var s in Gen(new SP(new Circle(), 5)) do Console.WriteLine(s); end for;
-    for var s in Gen(new SP(new Sq(), 6)) do Console.WriteLine(s); end for;
-    for var s in Gen(new SP(new Sq(), null)) do Console.WriteLine(s); end for;
+    using var circle := new Circle();
+    using var sq := new Sq();
+    for var s in Gen(new SP(circle, 5)) do Console.WriteLine(s); end for;
+    for var s in Gen(new SP(sq, 6)) do Console.WriteLine(s); end for;
+    for var s in Gen(new SP(sq, null)) do Console.WriteLine(s); end for;
     return 0;
   end Main;
 end C;)BZL"),
@@ -605,11 +634,14 @@ record Pt(X: int, Y: int);
 record SP(S: Shape?, I: int?);
 class C
   public static method Gen(): IEnumerable<int>
+    using var circle := new Circle();
+    using var sq := new Sq();
+    using var big := new Big();
     using var items := new Array<SP>();
-    items.Add(new SP(new Circle(), 1));
-    items.Add(new SP(new Sq(), 2));
+    items.Add(new SP(circle, 1));
+    items.Add(new SP(sq, 2));
     items.Add(new SP(null, null));
-    items.Add(new SP(new Big(), 4));
+    items.Add(new SP(big, 4));
     for var p in items do
       case p of
         SP(var c: Circle, var i: int) => do yield return 100 + i; end,

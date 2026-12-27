@@ -6174,6 +6174,39 @@ inheritedBareTypeParamSourcePositions(const ast::MethodDecl& md,
     return positions;
 }
 
+bool MethodOwnership::forEachBareReturnSource(
+        const ast::CallExpr& call, const ast::MethodDecl& method,
+        const std::function<void(const ast::Expr*, bool isReceiver)>& fn) {
+    const ast::MethodDecl* signature =
+        callDeclaredReturnIsBareTypeParam(call, method)
+            ? &method
+            : findInheritedBareReturnDecl(call, method);
+    if (!signature || signature->returnOwned || !signature->returnType ||
+        !signature->returnType->name)
+        return false;
+    const std::string_view returned = signature->returnType->name->parts.front();
+    const bool isStatic =
+        std::find(signature->modifiers.begin(), signature->modifiers.end(),
+                  "static") != signature->modifiers.end();
+    if (!isStatic) {
+        const auto* callee =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+        fn(callee ? callee->target.get() : nullptr, /*isReceiver=*/true);
+    }
+    for (std::size_t i = 0; i < signature->params.size() && i < call.args.size();
+         ++i) {
+        const ast::Param& p = signature->params[i];
+        if (p.modifier.find("owned") != std::string_view::npos ||
+            p.modifier.find("out") != std::string_view::npos || !p.type ||
+            !bareReturnTypeMentionsParam(*p.type, returned))
+            continue;
+        const ast::CallArgument& arg = call.args[i];
+        fn(arg.name.empty() && !arg.isDiscard ? arg.value.get() : nullptr,
+           /*isReceiver=*/false);
+    }
+    return true;
+}
+
 MethodOwnership::BareBorrowCallInfo
 MethodOwnership::analyzeBareBorrowCall(const ast::CallExpr& ce) {
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S3/S10/S11/S13). See the

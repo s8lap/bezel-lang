@@ -4596,6 +4596,12 @@ private:
         std::vector<sema::Symbol*> sources;
         const ast::Expr* unboundOwnedTemp = nullptr;
     };
+    // §36.5 row 5: calls `fn` with the receiver and with each argument whose
+    // parameter mentions the returned type parameter, null for one that is not
+    // named. False when the call's declared return is not a bare type parameter.
+    bool forEachBareReturnSource(
+        const ast::CallExpr& call, const ast::MethodDecl& method,
+        const std::function<void(const ast::Expr*, bool isReceiver)>& fn);
     BareBorrowCallInfo analyzeBareBorrowCall(const ast::CallExpr& ce);
     // §28.3 (v0.194, #1801 S10): the generic declaration (interface/base-class
     // method) that `implMd` implements or overrides whose declared return type is
