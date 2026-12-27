@@ -712,6 +712,9 @@ private:
             return inner && dynamic_cast<const sema::FieldSymbol*>(
                                 ctx_.exprSymbol(*e)) != nullptr;
         }
+        if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(e);
+            nc && (nc->member == "Dispose" || nc->member == "DisposeAsync"))
+            st.disposed.clear();  // a second disposal is a no-op (§37.1)
         if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
             return evalExpr(pb->operand.get(), st);
         if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e)) {
@@ -795,6 +798,7 @@ private:
         forEachChild(
             *e, [&](const ast::Expr& c) { evalExpr(&c, st); },
             [&](const ast::Stmt& s) {
+                st.disposed.clear();  // what the statement does is not followed
                 // A statement nested in an expression (a block-bodied `case`
                 // arm, a binding atom's clause): a local it assigns no
                 // longer holds its borrow, so its fact is dropped before the
@@ -819,14 +823,35 @@ private:
 
     // ---- statements --------------------------------------------------------
 
+    // `M(out var x)` declares `x` in the block around the statement.
+    static bool declaresByOut(const ast::Stmt& s) {
+        bool found = false;
+        auto onExpr = [&](const ast::Expr& e) {
+            const auto of = [&](const std::vector<ast::CallArgument>& args) {
+                for (const auto& a : args)
+                    found = found || a.modifier.starts_with("out ");
+            };
+            if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) of(call->args);
+            if (auto* call = dynamic_cast<const ast::NullCondCallExpr*>(&e))
+                of(call->args);
+            if (auto* made = dynamic_cast<const ast::NewExpr*>(&e)) of(made->args);
+        };
+        auto onStmt = [](const ast::Stmt&) {};
+        walkStmtDeep(s, onExpr, onStmt);
+        return found;
+    }
+
     void execBlock(const StmtList& body, State& st) {
         bool dropsLocal = false;
         for (const auto& s : body) {
             if (!s) continue;
             execStmt(*s, st);
             const auto* local = dynamic_cast<const ast::LocalDecl*>(s.get());
-            dropsLocal = dropsLocal || (local && local->initializer &&
-                                        !isPrimitiveValue(ctx_.exprType(*local->initializer)));
+            const auto* constant = dynamic_cast<const ast::LocalConstDecl*>(s.get());
+            dropsLocal = dropsLocal || declaresByOut(*s) ||
+                         (constant && !isPrimitiveValue(ctx_.exprType(*constant->value))) ||
+                         (local && !(local->initializer &&
+                                     isPrimitiveValue(ctx_.exprType(*local->initializer))));
         }
         // The scope's end may dispose a local, and that runs a destructor.
         if (dropsLocal) st.disposed.clear();
@@ -960,7 +985,11 @@ private:
             // binding, not a use of it.
             const bool inertValue = evalExpr(as.value.get(), st);
             dropAssigned(*id, st);
-            if (!inertValue || !isPrimitiveValue(ctx_.exprType(*target)))
+            // `Prop := e` calls a setter (§7.4).
+            const bool runsSetter = dynamic_cast<const sema::PropertySymbol*>(
+                                        ctx_.exprSymbol(*id)) != nullptr;
+            if (!inertValue || runsSetter ||
+                !isPrimitiveValue(ctx_.exprType(*target)))
                 clearWindows(st);
             return;
         }
@@ -1046,7 +1075,7 @@ private:
             bool inert = false;
             if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(t)) {
                 dropAssigned(*id, st);
-                inert = true;
+                inert = !dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(*id));
             } else {
                 inert = evalExpr(t, st);
             }

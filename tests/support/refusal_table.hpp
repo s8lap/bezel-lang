@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -89,6 +90,24 @@ inline std::string notRefusedModules(
     }
     if (errors != 1 || !matched) return "the program was not refused";
     return "";
+}
+
+// A program the compiler must accept, with what it prints. It runs on the checked oracle.
+struct AcceptedProgram {
+    std::string label;
+    std::string source;
+    std::string output;
+};
+
+// The labels of the programs that are refused, fault, leak, or print something else.
+inline std::string wrongRuns(const std::vector<AcceptedProgram>& programs) {
+    std::string out;
+    for (const AcceptedProgram& program : programs) {
+        const auto r = runAotChecked(program.source);
+        if (checkedToolchainSkipped(r) || r.exitCode != 0 || r.stdoutText != program.output)
+            out += program.label + " printed `" + r.stdoutText + "`; ";
+    }
+    return out;
 }
 
 }  // namespace bezel::test

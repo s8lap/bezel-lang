@@ -9,6 +9,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
@@ -24,11 +25,18 @@ public class H
   private owned F: R := new R(1);
   private owned Q: R? := new R(2);
   private K: int := 0;
+  public property Ren: int get => 1; set => do F := new R(value); end; end Ren;
+  public method Fill(): int F := new R(5); return 1; end Fill;
   public method Go(c: bool): int
     )" + body + R"(
     return K;
   end Go;
 end H;
+public class Filler
+  private _h: H;
+  public constructor(h: H) _h := h; end constructor;
+  destructor _ := _h.Fill(); end destructor;
+end Filler;
 public class Program
   public static method Main(): int
     using var h := new H();
@@ -50,5 +58,23 @@ BEZEL_TEST(read_of_disposed_field_7436, dominated_read_is_refused_spec_39_3) {
                     {"in a branch", program("F.Dispose(); if c then K := F.N; end;")},
                     {"after a second disposal", program("F.Dispose(); F.Dispose(); K := F.N;")}},
                    "after the explicit disposal of"),
+        std::string{});
+}
+
+// "in the same window": a write that the walk may not see ends it, by a setter, a call
+// inside a binding atom, or the destructor of a local whose scope ends.
+BEZEL_TEST(read_of_disposed_field_7436, field_written_in_between_is_kept_spec_39_3) {
+    const std::string print = " Console.WriteLine(F.N); K := 0;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"setter", program("F.Dispose(); Ren := 5;" + print), "5\n"},
+                   {"compound setter", program("F.Dispose(); Ren++;" + print), "2\n"},
+                   {"binding atom", program("F.Dispose(); K := (var z := Fill(); F.N + z); "
+                                            "Console.WriteLine(K); K := 0;"), "6\n"},
+                   {"local without an initializer",
+                    program("do var t: Filler; t := new Filler(this); F.Dispose(); end;" + print),
+                    "5\n"},
+                   {"null-conditional disposal",
+                    program("Q!.Dispose(); Q?.Dispose(); Q := new R(3); Console.WriteLine(Q!.N);"),
+                    "3\n"}}),
         std::string{});
 }
