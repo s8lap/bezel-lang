@@ -10,6 +10,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
@@ -105,5 +106,22 @@ BEZEL_TEST(passed_closure_over_disposed_8709,
              {"iterator", program(begin + "for var x in G.Of(h) do Console.WriteLine(x); end;",
                                   gen)}},
             "captures `d` which was disposed before this invocation"),
+        std::string{});
+}
+
+// A callee that returns a finished object has invoked its callback already.
+BEZEL_TEST(passed_closure_over_disposed_8709, finished_iterable_is_kept_spec_39_3) {
+    const std::string sequence = R"(
+public class Seq: IEnumerable<int>
+  private _n: int;
+  public constructor(n: int) _n := n; end constructor;
+  public method GetEnumerator(): owned IEnumerator<int> yield return _n; end GetEnumerator;
+end Seq;
+public class Make public static method Of(f: () -> int): owned Seq => new Seq(f()); end Make;)";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"loop", program("var d := new R(7); using var e: IEnumerable<int> := "
+                                    "Make.Of(lambda() => d.N); d.Dispose(); for var x in e do "
+                                    "Console.WriteLine(x); end;", sequence),
+                    "7\n"}}),
         std::string{});
 }

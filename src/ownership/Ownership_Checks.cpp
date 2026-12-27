@@ -7415,6 +7415,16 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     }
 }
 
+// The initializer of the local variable or constant `local`, null for anything else.
+static const ast::Expr* initializerOf(const sema::Symbol* local) {
+    const ast::Node* const decl = local ? local->decl : nullptr;
+    if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(decl))
+        return ld->initializer.get();
+    if (const auto* lc = dynamic_cast<const ast::LocalConstDecl*>(decl))
+        return lc->value.get();
+    return nullptr;
+}
+
 // §39.3: the invocation of a closure after the kill is a use. An iterator or a lazy query
 // (§29.11) makes it where it is enumerated.
 void MethodOwnership::checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& source) {
@@ -7426,12 +7436,10 @@ void MethodOwnership::checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& 
         return;
     common::forEachValueLeaf(&source, ctx_, [&](const ast::Expr& leaf) {
         const ast::Expr* query = peelTopCastBang(&leaf);
-        // LOCALDECL-ONLY: a frame is no compile-time constant (§21.1).
         if (sema::Symbol* s = ctx_.exprSymbol(*query);
             s && !scopedAssignedSyms_.count(s))
-            if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(s->decl);
-                ld && ld->initializer)
-                query = peelTopCastBang(ld->initializer.get());
+            if (const ast::Expr* const init = initializerOf(s))
+                query = peelTopCastBang(init);
         const ast::Expr* callee = nullptr;
         const std::vector<ast::CallArgument>* args = nullptr;
         if (const auto* call = dynamic_cast<const ast::CallExpr*>(query)) {
@@ -7441,7 +7449,8 @@ void MethodOwnership::checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& 
             callee = nc->callee.get();
             args = &nc->args;
         }
-        if (!callee) return;
+        // Any other call ran its callbacks where it stands.
+        if (!callee || !isDeferredActivationCallResult(*query)) return;
         checkPassedClosuresOverDisposedCaptures(*query, callee, *args,
                                                 /*enumerated=*/true);
         if (const ast::Expr* receiver = builtinReceiver(callee, ctx_)) {
