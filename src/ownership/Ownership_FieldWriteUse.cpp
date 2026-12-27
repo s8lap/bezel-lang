@@ -63,9 +63,12 @@
 // field admits for a non-null local. The peel is the single call to
 // `peelBang` in `fieldPathOfBorrow`.
 //
+// THE SENTENCE'S SECOND ERROR (#7436), "a read of `r.f` itself after an explicit
+// `r.f.Dispose()`": `State::disposed` holds the path from that statement on. A name can be
+// given a new value by any operation that ends a window, so the path is dropped there, and
+// inside an expression as soon as one of its parts is such an operation.
+//
 // NOT IMPLEMENTED HERE (each stays runtime-checked, as on the base):
-//   * the sentence's second error — "a read of `r.f` itself after an explicit
-//     `r.f.Dispose()`" — which is #7436's remaining leg, not #7976's shape;
 //   * a borrow, a write or a use that sits in a statement nested inside an
 //     EXPRESSION of the walked body other than a block-bodied lambda (those
 //     are walked as bodies of their own, as are method, constructor,
@@ -284,8 +287,11 @@ struct Fact {
 struct State {
     bool reachable = true;
     std::map<const ast::Node*, Fact> facts;
+    // The field paths that hold an explicitly disposed value here, by `path`,
+    // `pathText` and `killLoc`.
+    std::vector<Fact> disposed;
     bool operator==(const State& o) const {
-        return reachable == o.reachable && facts == o.facts;
+        return reachable == o.reachable && facts == o.facts && disposed == o.disposed;
     }
 };
 
@@ -305,9 +311,14 @@ void joinInto(State& into, const State& other) {
         else
             ++it;
     }
+    std::erase_if(into.disposed, [&](const Fact& f) {
+        return std::find(other.disposed.begin(), other.disposed.end(), f) ==
+               other.disposed.end();
+    });
 }
 
 void clearWindows(State& st) {
+    st.disposed.clear();
     for (auto it = st.facts.begin(); it != st.facts.end();) {
         if (!it->second.killed)
             it = st.facts.erase(it);
@@ -383,7 +394,7 @@ public:
         : ctx_(ctx), allowParamRoots_(allowParamRoots) {}
 
     void run(const StmtList& body) {
-        if (!bodyHasBorrowOfOwnedField(body)) return;
+        if (!bodyMayUseAnEndedValue(body)) return;
         collectCapturedNames(body);
         State st;
         execBlock(body, st);
@@ -487,13 +498,16 @@ private:
     }
 
     // Cheap pre-filter: a body with no `var b := <owned field read>`
-    // declaration can hold no fact, so the walk is skipped.
-    bool bodyHasBorrowOfOwnedField(const StmtList& body) {
+    // declaration and no `r.f.Dispose()` can hold no fact, so the walk is skipped.
+    bool bodyMayUseAnEndedValue(const StmtList& body) {
         bool found = false;
         auto onStmt = [&](const ast::Stmt& s) {
             if (found) return;
             const ast::Expr* init = nullptr;
-            if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s))
+            FieldPath path;
+            if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s))
+                found = explicitFieldDispose(es->expr.get(), path);
+            else if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s))
                 init = ld->initializer.get();
             else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s))
                 init = lc->value.get();
@@ -577,8 +591,11 @@ private:
         if (const sema::Symbol* sym = ctx_.exprSymbol(id)) {
             if (dynamic_cast<const sema::LocalSymbol*>(sym) && sym->decl)
                 st.facts.erase(sym->decl);
+            std::erase_if(st.disposed,
+                          [&](const Fact& f) { return f.path.root == sym; });
             return;
         }
+        st.disposed.clear();
         for (auto it = st.facts.begin(); it != st.facts.end();) {
             if (it->second.local == id.name)
                 it = st.facts.erase(it);
@@ -616,6 +633,24 @@ private:
         pending_.push_back(PendingDiag{it->first, id.span.begin, std::move(msg)});
     }
 
+    // `e` reads a field whose value an explicit disposal ended (#7436).
+    void noteDisposedRead(const ast::Expr& e, State& st) {
+        if (!st.reachable || st.disposed.empty()) return;
+        FieldPath path;
+        std::string text;
+        if (!fieldPathOf(e, path, text)) return;
+        for (const Fact& f : st.disposed)
+            if (f.path == path)
+                pending_.push_back(PendingDiag{
+                    path.field->decl, e.span.begin,
+                    "read of `" + text + "` after the explicit disposal of `" +
+                        f.pathText + "` at line " + std::to_string(f.killLoc.line) +
+                        ", which precedes this read on every path with nothing between "
+                        "them that could have stored a new value (§39.3 *Use after a "
+                        "dominating field write*). Read `" +
+                        text + "` first, or assign it a new value"});
+    }
+
     // ---- expressions -------------------------------------------------------
 
     // Walks `e` in `st`: reports every use of a killed local, drops the fact
@@ -624,10 +659,35 @@ private:
     // and writes nothing (§28.7's and §7.4's invalidating forms). The caller
     // ends every window when it is not.
     bool evalExpr(const ast::Expr* e, State& st) {
+        const bool inert = evalParts(e, st);
+        if (!inert) st.disposed.clear();
+        return inert;
+    }
+
+    // The receiver is evaluated before the arguments. The method's or type's name is no
+    // operation, so it ends no window that an argument stands in.
+    void evalCallee(const ast::Expr* callee, State& st) {
+        const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+        const ast::Expr* const read = ma ? ma->target.get() : callee;
+        if (ma) noteDisposedRead(*ma, st);
+        if (!dynamic_cast<const ast::IdentifierExpr*>(read)) {
+            evalExpr(read, st);
+            return;
+        }
+        const sema::Symbol* const s = ctx_.exprSymbol(*read);
+        if (dynamic_cast<const sema::LocalSymbol*>(s) ||
+            dynamic_cast<const sema::ParameterSymbol*>(s) ||
+            dynamic_cast<const sema::FieldSymbol*>(s) ||
+            dynamic_cast<const sema::PropertySymbol*>(s))
+            evalExpr(read, st);
+    }
+
+    bool evalParts(const ast::Expr* e, State& st) {
         if (!e) return true;
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             if (id->name == "this") return true;
             noteUse(*id, st);
+            noteDisposedRead(*id, st);
             const sema::Symbol* sym = ctx_.exprSymbol(*id);
             // A local, a parameter, or a plain field read (implicit `this`).
             // A property, a method group, a type name or an unresolved name
@@ -646,6 +706,7 @@ private:
             return true;
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
             const bool inner = evalExpr(ma->target.get(), st);
+            noteDisposedRead(*ma, st);
             // A plain FIELD read; an accessor read is §7.4's invalidating
             // form, and anything unresolved is not provably inert.
             return inner && dynamic_cast<const sema::FieldSymbol*>(
@@ -713,7 +774,7 @@ private:
             }
         };
         if (auto* x = dynamic_cast<const ast::CallExpr*>(e)) {
-            evalExpr(x->callee.get(), st);
+            evalCallee(x->callee.get(), st);
             argsOf(x->args);
             return false;
         }
@@ -759,8 +820,16 @@ private:
     // ---- statements --------------------------------------------------------
 
     void execBlock(const StmtList& body, State& st) {
-        for (const auto& s : body)
-            if (s) execStmt(*s, st);
+        bool dropsLocal = false;
+        for (const auto& s : body) {
+            if (!s) continue;
+            execStmt(*s, st);
+            const auto* local = dynamic_cast<const ast::LocalDecl*>(s.get());
+            dropsLocal = dropsLocal || (local && local->initializer &&
+                                        !isPrimitiveValue(ctx_.exprType(*local->initializer)));
+        }
+        // The scope's end may dispose a local, and that runs a destructor.
+        if (dropsLocal) st.disposed.clear();
     }
 
     void declare(const ast::Node& decl, std::string_view name,
@@ -804,6 +873,7 @@ private:
 
     static void clearWindowsExcept(const std::vector<const ast::Node*>& keep,
                                    State& st) {
+        st.disposed.clear();
         for (auto it = st.facts.begin(); it != st.facts.end();) {
             const bool kept =
                 std::find(keep.begin(), keep.end(), it->first) != keep.end();
@@ -949,10 +1019,19 @@ private:
             if (explicitFieldDispose(es->expr.get(), path)) {
                 // §28.7: "an explicit `r.f.Dispose()` or direct
                 // `r.f.DisposeAsync()`" is a disposing write too.
-                evalExpr(disposeReceiver(es->expr.get()), st);
+                const ast::Expr* const receiver =
+                    peelBang(disposeReceiver(es->expr.get()));
+                // A second disposal reads the field, and it is a no-op (§37.1).
+                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(receiver))
+                    evalExpr(ma->target.get(), st);
                 const std::vector<const ast::Node*> victims =
                     windowsOver(path, st);
                 kill(victims, es->span.begin, /*isDispose=*/true, st);
+                Fact ended;
+                ended.killed = true;
+                ended.killLoc = es->span.begin;
+                fieldPathOf(*receiver, ended.path, ended.pathText);
+                st.disposed.push_back(std::move(ended));
                 return;
             }
             evalAndInvalidate(es->expr.get(), st);
