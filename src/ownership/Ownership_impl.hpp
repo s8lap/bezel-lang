@@ -7780,8 +7780,9 @@ private:
     //   - the `!` (§17.8) and `?.` (§7.5) spellings of the field and property
     //     reads — `h.G!`, `h?.F` — which read the same storage (#7688).
     bool usingVarInitIsRecognizedBorrow(const ast::Expr& init) const;
-    // The lambda that a call of `callee` runs, where the body names only one.
-    const ast::LambdaExpr* lambdaCalled(const ast::Expr& callee) const;
+    // Adds the lambdas that a call of `callee` may run; false if it may run another.
+    bool lambdasCalled(const ast::Expr* callee,
+                       std::vector<const ast::LambdaExpr*>& found, int depth = 0) const;
     // Whether that lambda returns a value type at a reference slot: each call makes a
     // new box (§8.6), which is no borrow.
     bool functionValueBoxesItsResult(const ast::Expr& callee) const;

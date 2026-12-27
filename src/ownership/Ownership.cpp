@@ -9770,25 +9770,77 @@ bool MethodOwnership::usingVarPinsPropertyRead(const ast::Expr& read) const {
            propertyReadIsRecognizedBorrow(read);
 }
 
-const ast::LambdaExpr* MethodOwnership::lambdaCalled(const ast::Expr& callee) const {
-    const ast::Expr* const value = peelTopCastBang(&callee);
-    if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(value)) return lam;
-    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
-        call && isFunctionValueCall(*call)) {
-        const ast::LambdaExpr* const maker = lambdaCalled(*call->callee);
-        return maker && maker->exprBody ? lambdaCalled(*maker->exprBody) : nullptr;
+// What a body gives back: its expression, or the value of each `return`.
+static std::vector<const ast::Expr*> returnedValues(
+    const ast::Expr* exprBody, const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+    std::vector<const ast::Expr*> values;
+    if (exprBody) values.push_back(exprBody);
+    for (const auto& s : stmts)
+        if (s)
+            forEachNestedStmt(*s, [&](const ast::Stmt& part) {
+                if (const auto* ret = dynamic_cast<const ast::ReturnStmt*>(&part))
+                    values.push_back(ret->value.get());
+            });
+    return values;
+}
+
+bool MethodOwnership::lambdasCalled(const ast::Expr* callee,
+                                    std::vector<const ast::LambdaExpr*>& found,
+                                    int depth) const {
+    const ast::Expr* const value = callee ? peelTopCastBang(callee) : nullptr;
+    if (!value || depth > 8) return false;
+    const auto allFrom = [&](const std::vector<const ast::Expr*>& values) {
+        return !values.empty() &&
+               std::all_of(values.begin(), values.end(), [&](const ast::Expr* v) {
+                   return lambdasCalled(v, found, depth + 1);
+               });
+    };
+    if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(value)) {
+        found.push_back(lam);
+        return true;
     }
-    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(value);
-    return id ? lambdaLiteralOfFunctionLocal(ctx_.exprSymbol(*id)) : nullptr;
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+        if (isFunctionValueCall(*call)) {
+            std::vector<const ast::LambdaExpr*> makers;
+            return lambdasCalled(call->callee.get(), makers, depth + 1) &&
+                   std::all_of(makers.begin(), makers.end(),
+                               [&](const ast::LambdaExpr* maker) {
+                                   return allFrom(returnedValues(
+                                       maker->exprBody.get(), maker->stmts));
+                               });
+        }
+        const ast::MethodDecl* const maker = common::calleeMethodDecl(*call, ctx_);
+        return maker &&
+               std::find(maker->modifiers.begin(), maker->modifiers.end(), "static") !=
+                   maker->modifiers.end() &&
+               allFrom(returnedValues(maker->exprBody.get(), maker->stmts));
+    }
+    const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(value);
+    sema::Symbol* const held = id ? ctx_.exprSymbol(*id) : nullptr;
+    if (!held) return false;
+    if (const ast::LambdaExpr* const lam = lambdaLiteralOfFunctionLocal(held)) {
+        found.push_back(lam);
+        return true;
+    }
+    // LOCALDECL-ONLY: a `const` of a function type is read as unknown.
+    const auto* const ld = dynamic_cast<const ast::LocalDecl*>(held->decl);
+    return ld && !scopedAssignedSyms_.count(held) &&
+           lambdasCalled(ld->initializer.get(), found, depth + 1);
 }
 
 bool MethodOwnership::functionValueBoxesItsResult(const ast::Expr& callee) const {
-    const ast::LambdaExpr* const lam = lambdaCalled(callee);
-    const sema::TypeRef* const type =
-        lam && lam->exprBody ? ctx_.exprType(*lam->exprBody) : nullptr;
-    return type && type->kind == sema::TypeRef::Kind::Named && type->declaration &&
-           type->declaration->kind != ast::TypeDeclKind::Class &&
-           type->declaration->kind != ast::TypeDeclKind::Interface;
+    const auto boxed = [&](const ast::Expr* value) {
+        const sema::TypeRef* const type = value ? ctx_.exprType(*value) : nullptr;
+        return type && type->kind == sema::TypeRef::Kind::Named && type->declaration &&
+               type->declaration->kind != ast::TypeDeclKind::Class &&
+               type->declaration->kind != ast::TypeDeclKind::Interface;
+    };
+    std::vector<const ast::LambdaExpr*> called;
+    return lambdasCalled(&callee, called) &&
+           std::all_of(called.begin(), called.end(), [&](const ast::LambdaExpr* lam) {
+               const auto values = returnedValues(lam->exprBody.get(), lam->stmts);
+               return !values.empty() && std::all_of(values.begin(), values.end(), boxed);
+           });
 }
 
 

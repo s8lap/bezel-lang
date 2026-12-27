@@ -67,3 +67,31 @@ BEZEL_TEST(function_value_result_borrow_11283,
             "would outlive its source `c`"),
         std::string{});
 }
+
+// The value of a lambda that boxes a record belongs to the caller, however the lambda
+// is written and wherever it comes from (§8.6, §36.6).
+BEZEL_TEST(function_value_result_borrow_11283,
+           boxed_result_is_released_whatever_makes_the_lambda_spec_37_4) {
+    const std::string shapes = R"(
+public interface IShape
+  method Area(): int;
+end IShape;
+public record Sq(S: int): IShape
+  public method Area(): int => S * S;
+end Sq;
+public class Make
+  public static method Lam(): () -> IShape => lambda() => new Sq(3);
+end Make;)";
+    std::string wrong;
+    for (const std::string function :
+         {"var h: () -> IShape := lambda() => do var k := new Sq(3); return k; end;",
+          "var h := Make.Lam();"}) {
+        const auto r = bezel::test::runAotChecked(
+            program("var t := 0; for var i in 0..<50 do " + function +
+                        " using var x: IShape := h(); t := t + x.Area(); end; "
+                        "Console.WriteLine(t);",
+                    shapes));
+        if (r.exitCode != 0 || r.stdoutText != "450\n") wrong += function + "; ";
+    }
+    BEZEL_EXPECT_EQ(wrong, std::string{});
+}
