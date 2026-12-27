@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | under-review — 2026-12-27; the decisions are in §7 |
 | **Tracking issue** | none yet; one is filed for the compiler when the rule lands. Related: [#3255](https://github.com/s8lap/bezel-lang/issues/3255), [#11035](https://github.com/s8lap/bezel-lang/issues/11035) |
-| **Target documents** | spec §29.1, §29.2, §36.5 (the callee side of rows 2 and 3), §36.6 (*Calls mint*, clauses 5 and 6), §40.2 (*Owned erasure*), Appendix C.1 and F (K6.3, the register). rationale §5.26. code-generation reference §4.3 (one row). `DECLINED.md` (two rows changed, two added). The rule cases that §4 lists. No grammar change and no library member. |
+| **Target documents** | spec §29.1, §29.2, §36.5 (the callee side of rows 2 and 3), §36.6 (*Calls mint*, clauses 5 and 6), Appendix C.1 and F (K6.3, the register). rationale §5.26. code-generation reference §4.3 (one row). `DECLINED.md` (two rows changed, two added). The rule cases that §4 lists. No grammar change and no library member. |
 | **Written against** | spec v0.380 |
 | **Change class** | Design change (spec-change process §2): it rejects programs that the text accepts, and retires axiom A15. |
 
@@ -25,7 +25,7 @@ end CountUp;
 
 This is the only place where a borrow may be returned as a fresh enumerator. It needs an axiom of its own (A15) and a special disposal, and it surprises whoever loops over the object. No document, library type or compiler source uses it.
 
-This proposal removes the exception. `return this;` is then rejected by the rule that rejects every other borrow there, and `GetEnumerator()` returns a separate object. No rule is added. One sentence in §40.2 makes sure that the replacement stays legal when that section takes effect.
+This proposal removes the exception. `return this;` is then rejected by the rule that rejects every other borrow there, and `GetEnumerator()` returns a separate object. No rule is added.
 
 ## 1. The problem
 
@@ -54,12 +54,6 @@ No record says what the exception is for. It was noticed in the test suite when 
 In §29.1, *The self-returning enumerator (recorded seam)* becomes:
 
 > ▲ **An enumerator is a separate object.** `GetEnumerator()` returns a fresh or owned enumerator, so its body may not `return this;` ([§36.6](#sec-factory-methods-and-sourceless-returns), clause 6). The enumerator borrows the collection, which must outlive it. A loop keeps a fresh source until its enumerator is disposed ([§29.2](#sec-desugaring-of-for)), and an enumerator that is asked of a fresh object holds that object ([§39.4](#sec-deferred-activation)). A class that keeps its position in its own fields moves them to a cursor class, which may be nested ([§11.6](#sec-nested-types)), and returns `new Cursor(this)`, or gives the elements with `yield return` ([§29.3](#sec-iterator-methods)). A source that can be read once may offer an iterator method instead, such as `Lines(): IEnumerable<string>`. A static one that takes the source as an `owned` parameter ([§29.8](#sec-iterators-with-owned-parameters)) ends it with the loop.
-
-In §40.2, *Owned erasure* gains:
-
-> ▲ The return slot of a mint-announcing type ([§36.6](#sec-factory-methods-and-sourceless-returns)) is not such a position for the frame itself. The type announces that the frame carries sources, and the caller re-establishes them ([§39.4](#sec-deferred-activation)).
-
-Without it, `return new Cursor(this);` would become an error when *Staging* ends: the cursor carries `this`, and `IEnumerator<T>` is not a carrier type (stdlib §1). The gap is older than this proposal and reaches every enumerator that a user writes. The sentence changes no verdict in the revision that adds it.
 
 The exception goes from the other places:
 
@@ -123,6 +117,12 @@ Two compiler gaps matter for the diagnostic, which should name a remedy that wor
 5. Let a `for` loop take an owned `IEnumerator<T>` as its source. That is the honest type for a source that can be read once (§29.3 calls it single-use), and the loop would dispose it. It is a new form of loop with its own questions, and nothing here needs it, since the iterator methods of §3 cover the use. It is deferred, not declined, and can be added later without breaking a program. `DECLINED.md` gets a row for it.
 6. Forbid a class to implement both interfaces. It rejects more than is wrong, and needs a rule of its own. The two interfaces do no harm on one class when `GetEnumerator()` returns another object.
 
+### A gap in §40.2
+
+READ: §40.2 *Owned erasure* does not let an owned value that carries a source reach an `owned` return slot whose type is not a carrier type. `new Cursor(this)` carries `this`, and `IEnumerator<T>` is not a carrier type (stdlib §1). So the replacement that §2 names, and any other user-written enumerator that stores a borrow of a class or interface, would become an error once *Staging* ends. In this revision the section changes no verdict, so all of them are legal.
+
+The gap is older than this proposal and does not depend on it. It is a question about §40.2, to be answered before stage 2 of proposal 0212, and it gets an issue of its own. The answer is not one short sentence. The declared type of the member announces that the frame carries sources, but the caller counts only those of the receiver and of the plain arguments. A cursor over an `owned` parameter that itself holds a borrow must therefore stay rejected (`static method Walk(owned v: View): IEnumerator<int> => new ViewCursor(move v);`). So must one that is returned through a generic declaration (`Make(): owned T` at `T = IEnumerator<int>`), where the type announces nothing.
+
 ## 6. Evidence
 
 The probes and the counting script are in [`docs/research/self-returning-enumerator/`](../research/self-returning-enumerator/README.md).
@@ -135,6 +135,7 @@ The probes and the counting script are in [`docs/research/self-returning-enumera
 
 1. Accept the rule of §2 and retire A15. Recommended.
 2. Reject the form at once, with no period in which it only warns. Recommended: there are no external users, and the compiler's tests move with the check.
+3. Settle the gap in §40.2 as a question of its own, before stage 2 of proposal 0212, and not in this rule. Recommended: nothing depends on it until then.
 
 ## 8. Critique record
 
@@ -142,11 +143,14 @@ One independent critique, 2026-12-27. Verdict: sound with fixes. It confirmed th
 
 | Finding | Outcome |
 |---|---|
-| §40.2 *Owned erasure* would reject `return new Cursor(this);` once it takes effect | §2, the sentence for §40.2 |
+| §40.2 *Owned erasure* would reject `return new Cursor(this);` once it takes effect | §5, a question of its own |
 | The unchecked second loop is undefined behavior, not an empty loop | §1 |
 | `Lines()` does not say "once", and a fresh reader loses its loop | §2, §3 and §4 |
 | "They always name two objects" is false for an object that owns itself | the clause went; §2 names the case |
 | "The collection must outlive the loop" is wrong for a fresh source | §2, the paragraph for §29.1 |
-| The lists of places were incomplete, and one row of `DECLINED.md` was misread | §2, §5 |
+| The lists of places were incomplete, clause 5 did not name a `new` expression, and one row of `DECLINED.md` was misread | §2, §5 |
 | A loop over an owned enumerator was missing as an alternative | §5, alternative 5: deferred |
+| §29.1 and §29.11 already contradict the form | §1 |
 | `#6378` as a sixth defect | not taken: it concerns a fresh object that `GetEnumerator()` returns |
+
+The same critic read the revision. Its one blocking point was about a sentence that the revision had added to §40.2 to close the gap: it let a cursor outlive what an `owned` argument borrows. The sentence is out, and §5 describes the gap instead. The critic agreed on `#6378` and found the rest correct.
