@@ -7,7 +7,8 @@
 //!   excepted
 //! cites: 39.3, 37.1
 //! expect: run
-//! output: 7|8
+//! output: 7
+//!   8
 module Conf;
 
 public class R

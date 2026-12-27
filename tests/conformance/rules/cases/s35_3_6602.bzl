@@ -1,12 +1,12 @@
-//! case: s39_3_6401
+//! case: s35_3_6602
 //! doc: spec
-//! section: 39.3
-//! title: a closure stored in a choice payload after the disposal is not used there
-//! rule: Passing a closure after the kill is a use of the variable where the parameter is call-
-//!   bounded
-//! cites: 39.3, 35.4
-//! expect: run
-//! output: stored
+//! section: 35.3
+//! title: a local that holds a capturing closure may not be stored in a choice payload
+//! rule: an argument for a payload declared at a function type is a store that admits only a
+//!   capture-free function value
+//! cites: 35.3, 39.1
+//! expect: reject
+//! diagnostic: payload
 module Conf;
 
 public class R
@@ -18,9 +18,8 @@ public choice Job Run(work: () -> int), Idle; end Job;
 
 public class Program
   public static method Main()
-    var value := new R(7);
+    using var value := new R(7);
     var read := lambda() => value.Get();
-    value.Dispose();
     var job := Job.Run(read);
     Console.WriteLine((case job of Run(_) => "stored", Idle => "idle"));
   end Main;

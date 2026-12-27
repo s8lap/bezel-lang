@@ -6,7 +6,8 @@
 //!   it
 //! cites: 29.2, 39.2
 //! expect: run
-//! output: 9|9
+//! output: 9
+//!   9
 //! issue: 5698
 module Conf;
 

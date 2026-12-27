@@ -5,7 +5,8 @@
 //! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 36.3, 29.2
 //! expect: run
-//! output: 9|9
+//! output: 9
+//!   9
 module Conf;
 
 import System.Collections.Generic;
