@@ -9749,6 +9749,28 @@ bool MethodOwnership::usingVarPinsPropertyRead(const ast::Expr& read) const {
            propertyReadIsRecognizedBorrow(read);
 }
 
+const ast::LambdaExpr* MethodOwnership::lambdaCalled(const ast::Expr& callee) const {
+    const ast::Expr* const value = peelTopCastBang(&callee);
+    if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(value)) return lam;
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+        call && isFunctionValueCall(*call)) {
+        const ast::LambdaExpr* const maker = lambdaCalled(*call->callee);
+        return maker && maker->exprBody ? lambdaCalled(*maker->exprBody) : nullptr;
+    }
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(value);
+    return id ? lambdaLiteralOfFunctionLocal(ctx_.exprSymbol(*id)) : nullptr;
+}
+
+bool MethodOwnership::functionValueBoxesItsResult(const ast::Expr& callee) const {
+    const ast::LambdaExpr* const lam = lambdaCalled(callee);
+    const sema::TypeRef* const type =
+        lam && lam->exprBody ? ctx_.exprType(*lam->exprBody) : nullptr;
+    return type && type->kind == sema::TypeRef::Kind::Named && type->declaration &&
+           type->declaration->kind != ast::TypeDeclKind::Class &&
+           type->declaration->kind != ast::TypeDeclKind::Interface;
+}
+
+
 // §28.10 "using var initialized from a borrow" (v0.180+, #2128). See the header
 // for the full contract: the borrow shapes a `using var` initializer can take —
 // beyond the bare-id / arm-meet / bind-atom / bare-T-call shapes handled inline
@@ -9871,7 +9893,8 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
         // §36.5, the function-value row: its type states the result's ownership.
         if (isFunctionValueCall(*ce))
             return !ctx_.exprType(*ce->callee)->funcReturnOwned &&
-                   isClassOrInterfaceResult(ctx_.exprType(*ce));
+                   isClassOrInterfaceResult(ctx_.exprType(*ce)) &&
+                   !functionValueBoxesItsResult(*ce->callee);
         if (const ast::MethodDecl* md = common::calleeMethodDecl(*ce, ctx_)) {
             bool isAsync = false;
             for (std::string_view mod : md->modifiers)
