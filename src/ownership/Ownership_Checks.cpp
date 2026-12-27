@@ -16973,13 +16973,17 @@ void MethodOwnership::reportOnce(Severity sev, SourceLocation loc,
     report(sev, loc, msg);
 }
 
-bool MethodOwnership::disposalRefusedAt(SourceLocation loc) const {
+bool MethodOwnership::refusedAt(SourceLocation loc, std::string_view with) const {
     for (const auto& d : ctx_.diagnostics().diagnostics())
         if (d.severity == Severity::Error && d.location.offset == loc.offset &&
             d.location.line == loc.line && d.location.column == loc.column &&
-            d.message.starts_with("cannot call `Dispose"))
+            d.message.find(with) != std::string::npos)
             return true;
     return false;
+}
+
+bool MethodOwnership::disposalRefusedAt(SourceLocation loc) const {
+    return refusedAt(loc, "cannot call `Dispose");
 }
 
 // issue #7693 (see #6233, #7541): the type of a FUNCTION-TYPED VALUE callee —
@@ -17165,9 +17169,19 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         scanFieldReadArgsInCall(nc->callee.get(), nc->args, nullptr);
         return;
     }
+    // §9.7: "may not be constructed from a temporary", wherever the construction
+    // stands (#11186). The outermost one that is refused speaks for those in it.
+    const bool inRefused = inRefusedConstruction_;
+    const auto constructs = [&](auto check) {
+        if (!disposalWalkIsStructural_ || inRefused) return;
+        check();
+        inRefusedConstruction_ = refusedAt(e.span.begin, "may not be constructed from");
+    };
     if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        constructs([&] { checkRecordFromTemporary(*ne); });
         scanFieldReadArgsInArgs(ne->args);
         scanFieldReadArgsInCall(nullptr, ne->args, ne);
+        inRefusedConstruction_ = inRefused;
         return;
     }
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
@@ -17243,8 +17257,10 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         return;
     }
     if (auto* we = dynamic_cast<const ast::WithExpr*>(&e)) {
+        constructs([&] { checkRecordWithFromTemporary(*we); });
         sub(we->source);
         for (const auto& ia : we->assigns) sub(ia.value);
+        inRefusedConstruction_ = inRefused;
         return;
     }
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
@@ -31770,7 +31786,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
                 !bindsTemporaryToBorrow(ctx_.exprType(*arg), *arg))
                 continue;
             if (!common::isBuiltinSpanViewType(rt)) {
-                report(Severity::Error, ne.span.begin,
+                reportOnce(Severity::Error, ne.span.begin,
                        "a borrow-bearing record may not be constructed from a "
                        "temporary — the temporary's lifetime ends at this "
                        "construction expression, so the record would immediately "
@@ -31778,7 +31794,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
                        "named local whose scope outlives the record (§9.7)");
                 return;
             }
-            report(
+            reportOnce(
                 Severity::Error, ne.span.begin,
                 std::string("a span may not be constructed from a temporary "
                             "backing store — the temporary's lifetime ends at "
@@ -31854,7 +31870,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
                 const_cast<sema::TypeRef*>(ft), {ctx_, instSubst});
         const ast::Expr* arg = ne.args[ai].value.get();
         if (!arg || !bindsTemporaryToBorrow(ft, *arg)) continue;
-        report(
+        reportOnce(
             Severity::Error, ne.span.begin,
             std::string("a borrow-bearing record may not be constructed from a "
                         "temporary bound to its borrow-carrying field `") +
@@ -31939,7 +31955,7 @@ void MethodOwnership::checkRecordWithFromTemporary(const ast::WithExpr& we) {
         // file fence, different lane).
         if (ft->kind == sema::TypeRef::Kind::InlineArray) continue;
         if (!bindsTemporaryToBorrow(ft, *ia.value)) continue;
-        report(
+        reportOnce(
             Severity::Error, we.span.begin,
             std::string("a borrow-bearing record may not be constructed from a "
                         "temporary bound to its borrow-carrying field `") +

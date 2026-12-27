@@ -1,0 +1,63 @@
+// Issue #11186 — a record built over a temporary was refused as the value of a local,
+// an assignment or a return, and accepted everywhere else. Nobody owned the temporary
+// there, so it leaked, and a collection kept the record.
+//
+// §9.7: "A borrow-bearing record may not be constructed from a temporary bound to one of
+// its borrow-carrying fields." The rule names no position.
+#include <string>
+
+#include "support/refusal_table.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::notRefused;
+
+namespace {
+
+std::string program(const std::string& body, const std::string& member = "") {
+    return R"(module M;
+import System.Collections.Generic;
+public class Item
+  public N: int := 7;
+  destructor N := -9; end destructor;
+end Item;
+public record Pair(It: Item, K: int);
+public class Holder(p: Pair)
+  public N: int := p.K;
+end Holder;
+public class Program
+  static method Use(p: Pair): int => p.It.N;
+  )" + member + R"(
+  public static method Main()
+    using var kept := new Item();
+    )" + body + R"(
+  end Main;
+end Program;
+)";
+}
+
+}  // namespace
+
+BEZEL_TEST(record_over_a_temporary_11186, every_position_is_refused_spec_9_7) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"collection store",
+              program("using var xs := new Array<Pair>(); xs.Add(new Pair(new Item(), 1));")},
+             {"argument", program("Console.WriteLine(Use(new Pair(new Item(), 1)));")},
+             {"constructor argument",
+              program("using var h := new Holder(new Pair(new Item(), 1)); "
+                      "Console.WriteLine(h.N);")},
+             {"with", program("var p := new Pair(kept, 1); Console.WriteLine(Use(p with (It := "
+                              "new Item())));")},
+             {"literal element",
+              program("using var xs: Array<Pair> := [new Pair(new Item(), 1)]; "
+                      "Console.WriteLine(xs.Count);")},
+             {"yield", program("for var p in Pairs() do Console.WriteLine(p.K); end;",
+                               "static method Pairs(): IEnumerable<Pair> yield return new "
+                               "Pair(new Item(), 1); end Pairs;")},
+             {"expression body", program("Console.WriteLine(Get());",
+                                         "static method Get(): int => Use(new Pair(new Item(), "
+                                         "1));")},
+             {"member read", program("Console.WriteLine(new Pair(new Item(), 1).K);")}},
+            "a borrow-bearing record may not be constructed from a temporary"),
+        std::string());
+}

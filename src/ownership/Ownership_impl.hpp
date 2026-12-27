@@ -3919,6 +3919,8 @@ private:
     // True on the object that runs the structural walk: `states_` is empty, so
     // a local's ownership is left to the dataflow.
     bool disposalWalkIsStructural_ = false;
+    // Whether that walk is inside a construction that §9.7 refuses.
+    bool inRefusedConstruction_ = false;
     // True while that walk is in a body no dataflow judges: an expression body,
     // an initializer or a getter, with the lambdas they contain.
     bool localsHaveNoDataflow_ = false;
@@ -3927,6 +3929,8 @@ private:
     bool isArrowBody_ = false;
     // Whether the engine already holds a refusal of the receiver at `loc`.
     bool disposalRefusedAt(SourceLocation loc) const;
+    // Whether an error whose text has `with` was reported there.
+    bool refusedAt(SourceLocation loc, std::string_view with) const;
 
     // A returned value is only a *borrow* of its local root when it has
     // reference type; a value-typed projection (e.g. `r.V` where V is an
