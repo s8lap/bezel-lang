@@ -26670,12 +26670,36 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
     }
     // §35.5: a match binding borrows from what the scrutinee names, and so does a
     // closure over it.
+    // Whether `closure` has been given another value since anything read `binding`,
+    // or read another closure that may be over it.
+    const auto reboundSince = [&](const sema::Symbol* closure,
+                                  const sema::Symbol* binding) {
+        const auto before = [&](const sema::Symbol* read) {
+            const auto of = borrowUseOffsets_.find(read);
+            return of == borrowUseOffsets_.end() ||
+                   std::all_of(of->second.begin(), of->second.end(),
+                               [&](std::uint32_t at) {
+                                   return reboundBefore(closure, at, consumeLoc.offset);
+                               });
+        };
+        return !borrowStoredOut_.count(closure) && borrowUseOffsets_.count(binding) &&
+               before(binding) &&
+               std::all_of(captureSourceFixpoint_.begin(), captureSourceFixpoint_.end(),
+                           [&](const auto& other) {
+                               return other.first == closure ||
+                                      std::find(other.second.begin(),
+                                                other.second.end(), binding) ==
+                                          other.second.end() ||
+                                      before(other.first);
+                           });
+    };
     const auto usedThroughClosure = [&](const sema::Symbol* binding) {
         return std::any_of(
             captureSourceFixpoint_.begin(), captureSourceFixpoint_.end(),
             [&](const auto& closure) {
                 return std::find(closure.second.begin(), closure.second.end(), binding) !=
                            closure.second.end() &&
+                       !reboundSince(closure.first, binding) &&
                        borrowHolderUsedAfter(closure.first, consumeLoc.offset, consumed);
             });
     };
