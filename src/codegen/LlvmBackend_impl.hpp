@@ -25471,9 +25471,6 @@ private:
     // The registrar returns the slot the discharge was registered for, or null
     // when the argument is not a class instance (a builtin collection — the
     // #10173 face — has its own release and is not a vtable dispatch).
-    // Whether every value that `value` selects is a fresh owned class instance, so
-    // that nobody else disposes it when a later argument of the call throws.
-    bool isFreshAtOwnedFormal(const ast::Expr* value);
     bool isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
                                       bool transferredOwnedSlotNulled,
                                       bool argWrapperMinted);

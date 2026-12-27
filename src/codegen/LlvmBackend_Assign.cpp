@@ -5427,7 +5427,6 @@ bool Emitter::callIndexerSetter(const ast::IndexExpr& ix,
                                 const sema::PropertySymbol* ps,
                                 const sema::TypeSymbol* recvDecl,
                                 llvm::Value* val, const ast::Expr* valueExpr) {
-    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the SETTER twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
     // (`buildOrderedArgs`) applied to the INDEX path. See
@@ -21448,26 +21447,6 @@ bool Emitter::isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
 }
 
 
-bool Emitter::isFreshAtOwnedFormal(const ast::Expr* value) {
-    value = expr_queries::peelPostfixBang(value);
-    if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(value))
-        return isFreshAtOwnedFormal(cond->thenValue.get()) &&
-               isFreshAtOwnedFormal(cond->elseValue.get());
-    if (const auto* match = dynamic_cast<const ast::CaseExpr*>(value))
-        return std::all_of(match->arms.begin(), match->arms.end(),
-                           [&](const ast::CaseArm& arm) {
-                               return isFreshAtOwnedFormal(arm.exprBody.get());
-                           });
-    if (const auto* join = dynamic_cast<const ast::BinaryExpr*>(value);
-        join && join->op == "??")
-        return isFreshAtOwnedFormal(join->left.get()) &&
-               isFreshAtOwnedFormal(join->right.get());
-    return !dynamic_cast<const ast::UnaryExpr*>(value) &&
-           isFreshOwnedClassArgProducer(value, /*transferredOwnedSlotNulled=*/false,
-                                        /*argWrapperMinted=*/false);
-}
-
-
 bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                       const std::vector<ast::CallArgument>& args,
                       std::vector<llvm::Value*>& out,
@@ -22609,11 +22588,15 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // argument loop and never ran this arm at all, so an owned value
         // passed to a base-chain constructor call was owned by NOBODY and
         // leaked (issue #10616: 3200 B in 200 allocations).
-        const bool isOwnedTempArg =
-            isFreshOwnedClassArgProducer(av, transferredOwnedSlotNulled,
-                                         argWrapperMinted) ||
-            (params[idx].modifier == "owned" && !transferredOwnedSlotNulled &&
-             !argWrapperMinted && isFreshAtOwnedFormal(av));
+        bool isOwnedTempArg = isFreshOwnedClassArgProducer(
+            av, transferredOwnedSlotNulled, argWrapperMinted);
+        // An `owned` formal takes a fresh value under `!` or from every arm too.
+        if (!isOwnedTempArg && params[idx].modifier == "owned" &&
+            !transferredOwnedSlotNulled && !argWrapperMinted)
+            isOwnedTempArg = common::everyValueLeaf(av, ctx_, [&](const ast::Expr& leaf) {
+                return !dynamic_cast<const ast::UnaryExpr*>(&leaf) &&
+                       isFreshOwnedClassArgProducer(&leaf, false, false);
+            });
         if (isOwnedTempArg && !disposeStack_.empty() &&
             v->getType()->isPointerTy() &&
             !llvm::isa<llvm::ConstantPointerNull>(v)) {

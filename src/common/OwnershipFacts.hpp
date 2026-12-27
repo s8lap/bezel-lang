@@ -596,6 +596,9 @@ bool sourceExprProducesItsObject(const ast::Expr* e,
 // sema's record of what a local holds reads the same ones.
 void forEachValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
                       const std::function<void(const ast::Expr&)>& fn);
+// Does `holds` hold of each of them, and is there one?
+bool everyValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
+                    const std::function<bool(const ast::Expr&)>& holds);
 
 // §28.10 / §28.11 / stdlib §4.5 (v0.195) (#2146): a builtin owning-collection
 // `recv.Drain()` call whose receiver is a STABLE NAMED source. Stdlib §4.5:

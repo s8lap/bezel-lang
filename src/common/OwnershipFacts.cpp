@@ -4132,6 +4132,17 @@ void forEachValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
     fn(*e);
 }
 
+bool everyValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
+                    const std::function<bool(const ast::Expr&)>& holds) {
+    bool any = false;
+    bool every = true;
+    forEachValueLeaf(e, ctx, [&](const ast::Expr& leaf) {
+        any = true;
+        every = every && holds(leaf);
+    });
+    return any && every;
+}
+
 // See the header. Sema refuses a join of an owned arm with a borrowed one, so
 // one arm that lends decides.
 bool sourceExprProducesItsObject(const ast::Expr* e,

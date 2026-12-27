@@ -14524,14 +14524,18 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // wrapper, exactly as a direct call's formal does — the
                 // function value's body (a lambda, or the method a method
                 // group binds) reads it through the wrapper's vtable.
+                llvm::Value* const given = v;
                 v = wrapEnumerableArg(
                     v, boxFormal, rt->funcParams[pi].modifier, a.value.get(),
                     closureOwnedWraps);
                 // A later argument that throws leaves this one with no owner, as
-                // at a direct call (#993).
-                if (rt->funcParams[pi].modifier == "owned" &&
+                // at a direct call (#993). A wrapper has its own cleanup.
+                if (rt->funcParams[pi].modifier == "owned" && v == given &&
                     !disposeStack_.empty() && v->getType()->isPointerTy() &&
-                    isFreshAtOwnedFormal(a.value.get()))
+                    common::everyValueLeaf(a.value.get(), ctx_, [&](const ast::Expr& leaf) {
+                        return !dynamic_cast<const ast::UnaryExpr*>(&leaf) &&
+                               isFreshOwnedClassArgProducer(&leaf, false, false);
+                    }))
                     if (llvm::AllocaInst* temp = registerFreshOwnedClassArgTemp(
                             a.value.get(), v, "owned", disposeStack_.back()))
                         closureOwnedWraps.push_back(temp);
