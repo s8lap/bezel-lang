@@ -10519,9 +10519,10 @@ bool MethodOwnership::armIsMoveBorrow(const ast::Expr& init) {
         cast && cast->op == "as" && cast->operand)
         return initIsMoveBorrowBinding(*cast->operand);
     if (initIsElementReadBorrow(init)) return true;
-    // §23.5, §38.1: a getter lends, so there is nothing to transfer.
+    // §23.5, §38.1: a getter and a field lend, so there is nothing to transfer.
     if (const ast::Expr* const read = peelForceUnwraps(&init);
-        (isPropertyRead(*read) || exprIsOwnedFieldRead(*read)) &&
+        (isPropertyRead(*read) || exprIsOwnedFieldRead(*read) ||
+         dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*read))) &&
         isBorrowableOwnedSinkType(ctx_.exprType(*read)))
         return true;
     // fix #9711 (§28.3.7, §28.3.4 *Producers* "Any call", §28.3.5 row 4,
@@ -15895,6 +15896,17 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
             if (auto it = states_.find(sym); it != states_.end() &&
                 it->second.disposeAliasSource) {
                 reportAliasOf(*it->second.disposeAliasSource);
+                return;
+            }
+            // A local that a field, a getter or an element lent. // per §37.3
+            if (const auto it = states_.find(sym);
+                it != states_.end() && it->second.elementReadBorrow &&
+                it->second.state == OwnershipState::Borrowed) {
+                report(Severity::Error, loc,
+                       "cannot call `Dispose()` on `" + std::string(id->name) +
+                           "`: it is a borrow of a value that a field, a property or "
+                           "a collection lent (§37.3 \"Who may call Dispose()\"), and "
+                           "only the owner of the value may dispose it");
                 return;
             }
             // fix #4334 (§28.6 "Who may call Dispose()", v0.298): a plain-
