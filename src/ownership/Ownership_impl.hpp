@@ -2106,8 +2106,10 @@ private:
     // The locals that may take a borrow from each local, by an initializer, an
     // assignment, a pattern or a loop, and the ones that take the value that is
     // being scanned.
-    std::unordered_map<const sema::Symbol*, std::unordered_set<const sema::Symbol*>>
-        borrowFlows_;
+    std::unordered_map<
+        const sema::Symbol*,
+        std::unordered_map<const sema::Symbol*, std::vector<std::uint32_t>>>
+        borrowFlows_;  // each with the reads that gave it
     std::vector<const sema::Symbol*> borrowTakers_;
     // Where the value of `a := v;` ends, by the offset of `a`.
     std::unordered_map<std::uint32_t, std::uint32_t> assignedValueEnds_;
@@ -5155,6 +5157,8 @@ private:
     void collectBorrowUsesOfArm(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::uint32_t armsEnd);
+    // Records that every path through the body of the loop being scanned leaves it.
+    void noteBodyLeavesLoop(const std::vector<std::unique_ptr<ast::Stmt>>& body);
     void recordBorrowUseCaseParts(const ast::Expr* scrutinee,
                                   const std::vector<ast::CaseArm>& arms,
                                   std::uint32_t attributeOffset);
@@ -5862,13 +5866,17 @@ private:
     // The local that `declaration` binds, looked up only inside a loop.
     const sema::Symbol* borrowTakerOf(const ast::Node& declaration);
     // Note where a read of `s` that may carry its borrow puts it.
-    void noteBorrowFlow(sema::Symbol* s);
+    void noteBorrowFlow(sema::Symbol* s, std::uint32_t at);
     // Whether the borrow of `holder`, a local of the loop body `lr`, is still there
     // when the next iteration binds `holder` afresh: it was stored, or a local from
     // outside the loop took it and is read later. // per §39.2
     bool borrowOutlivesIteration(const sema::Symbol* holder, const LoopBodyScan& lr,
                                  std::uint32_t consumeOffset,
                                  const sema::Symbol* consumed) const;
+    // Whether `holder` was given another value on every way from where it took one,
+    // at `taken`, to `site`.
+    bool reboundBefore(const sema::Symbol* holder, std::uint32_t taken,
+                       std::uint32_t site) const;
     // Whether `holder`, or a value that took its borrow, is read after the consume.
     bool borrowReadAfter(const sema::Symbol* holder, std::uint32_t consumeOffset,
                          const sema::Symbol* consumed) const;
