@@ -196,8 +196,8 @@ JitResult runImported(const std::string& body) {
 //
 // The value member's slot is spelled plain here, and the lambda returns a fresh
 // value. §36.6 (v0.377) refuses that at a slot of a concrete class: a call through
-// it lends, so nobody would dispose the `Box`. The refusal also shows the
-// selection: the procedure member discards the body's value and has no such slot.
+// it lends, so nobody would dispose the `Box`. With the procedure member first the
+// refusal also shows the selection: that member discards the value and has no such slot.
 // The `owned` row below runs the program in both orders.
 BEZEL_TEST(constructor_overload_user_generic_lambda_body_10654,
            user_generic_body_at_a_plain_slot_is_refused_in_both_orders_spec_36_6) {

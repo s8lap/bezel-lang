@@ -238,6 +238,25 @@ BEZEL_TEST(member_read_holder_9404, match_binding_dies_with_its_source_spec_39_3
                     std::string());
 }
 
+// Nothing can throw before the first statement of a `try`, and a `Dispose()` that throws has
+// disposed the value (§37.2), so the disposal precedes every handler.
+BEZEL_TEST(member_read_holder_9404, disposal_that_opens_a_try_dominates_its_handlers_spec_39_3) {
+    const std::string local = "var n := 0; var v := h.Inner; ";
+    const std::string match = "var n := 0; case h.Inner of var v => do ";
+    std::vector<std::pair<std::string, std::string>> programs;
+    for (const std::string handler :
+         {"finally n := v.N; end try;", "catch var e: Exception => n := v.N; end try;",
+          "catch var e: Exception => () finally n := v.N; end try;"}) {
+        const std::string statement = "try h.Dispose(); " + handler;
+        programs.push_back({"local, " + handler, program(local + statement + " return n;")});
+        programs.push_back({"match binding, " + handler,
+                            program(match + statement + " end end case; return n;")});
+    }
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused(programs, "after a dominating explicit Dispose() of `h`"),
+        std::string());
+}
+
 // §39.2: consuming the owner while such a holder is read later.
 BEZEL_TEST(member_read_holder_9404, owner_is_frozen_while_the_holder_lives_spec_39_2) {
     std::vector<std::pair<std::string, std::string>> programs;

@@ -740,6 +740,22 @@ inline bool armNeverFallsThrough(const std::vector<std::unique_ptr<ast::Stmt>>& 
 // The TypeSymbol sema registered for `td`; null for a null `td`.
 sema::TypeSymbol* typeSymbolOf(const ast::TypeDecl* td, sema::SemaContext& ctx);
 
+// Nothing can throw before a `Dispose()` that opens a `try`, and one that throws itself
+// has disposed the value, so every handler of `ts` runs after it. // per §37.2, §39.3
+inline std::uint32_t uncertainKillsBegin(const ast::TryStmt& ts) {
+    const auto* const opening =
+        ts.body.empty() ? nullptr
+                        : dynamic_cast<const ast::ExpressionStmt*>(ts.body.front().get());
+    const auto* const call =
+        opening ? dynamic_cast<const ast::CallExpr*>(opening->expr.get()) : nullptr;
+    const auto* const callee =
+        call ? dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get()) : nullptr;
+    return callee && callee->member == "Dispose" && call->args.empty() &&
+                   dynamic_cast<const ast::IdentifierExpr*>(callee->target.get())
+               ? opening->span.end.offset
+               : ts.span.begin.offset;
+}
+
 class MethodOwnership {
 public:
     // `enclosingType` is the type whose code is analysed, static members and
@@ -9359,7 +9375,7 @@ private:
     // (`applyUsingVarBorrowPinInLambdaStmt`) is walking a statement; read by
     // `checkInvokedClosureOverDisposedCapture`.
     int lambdaPrepassStmtDepth_ = 0;
-    // Every `try … finally` of the body: the statement's start and its
+    // Every `try … finally` of the body: where its uncertain kills begin and its
     // `finally` body's extent (source offsets), recorded by the pre-scan for
     // `heldBorrowKillPrecedesFinally`. // per §28.2
     struct HeldBorrowFinallySpan {

@@ -39816,7 +39816,7 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
         // `heldBorrowKillPrecedesFinally`.
         if (trys->hasFinally) {
             HeldBorrowFinallySpan f;
-            f.tryBegin = trys->span.begin.offset;
+            f.tryBegin = uncertainKillsBegin(*trys);
             f.finallyEnd = trys->span.end.offset;
             bool any = false;
             for (const auto& fs : trys->finallyBody) {

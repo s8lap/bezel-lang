@@ -3061,7 +3061,7 @@ BlockState dischargeOnExceptionEdge(
 // use in a `catch` arm, and one after the `try`, are then left to the runtime
 // backstop unless a kill BEFORE the `try` dominates them. // per §28.2
 void clearHeldBorrowKillsInside(BlockState& st, const ast::TryStmt& ts) {
-    const std::uint32_t lo = ts.span.begin.offset;
+    const std::uint32_t lo = uncertainKillsBegin(ts);
     std::uint32_t hi = ts.span.end.offset;
     auto widen = [&](const ast::Stmt* s) {
         if (s && s->span.end.offset > hi) hi = s->span.end.offset;
