@@ -56,7 +56,13 @@ BEZEL_TEST(read_of_disposed_field_7436, dominated_read_is_refused_spec_39_3) {
                     {"argument", program("F.Dispose(); Console.WriteLine(F.N);")},
                     {"after an inert store", program("F.Dispose(); K := 3; K := this.F.N;")},
                     {"in a branch", program("F.Dispose(); if c then K := F.N; end;")},
-                    {"after a second disposal", program("F.Dispose(); F.Dispose(); K := F.N;")}},
+                    {"after a second disposal", program("F.Dispose(); F.Dispose(); K := F.N;")},
+                    {"after `?.Dispose()` of the same field",
+                     program("Q!.Dispose(); Q?.Dispose(); K := Q!.N;")},
+                    {"after the scope of a number",
+                     program("F.Dispose(); do var k: int; k := 1; K := k; end; K := F.N;")},
+                    {"in an atom that runs nothing",
+                     program("F.Dispose(); K := (var t := 1; F.N + t);")}},
                    "after the explicit disposal of"),
         std::string{});
 }
@@ -72,6 +78,10 @@ BEZEL_TEST(read_of_disposed_field_7436, field_written_in_between_is_kept_spec_39
                                             "Console.WriteLine(K); K := 0;"), "6\n"},
                    {"local without an initializer",
                     program("do var t: Filler; t := new Filler(this); F.Dispose(); end;" + print),
+                    "5\n"},
+                   {"local of type `Object` that held a number",
+                    program("do var t: Object := 1; t := new Filler(this); F.Dispose(); end;" +
+                            print),
                     "5\n"},
                    {"null-conditional disposal",
                     program("Q!.Dispose(); Q?.Dispose(); Q := new R(3); Console.WriteLine(Q!.N);"),

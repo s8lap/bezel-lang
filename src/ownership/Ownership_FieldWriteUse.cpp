@@ -651,6 +651,19 @@ private:
                         text + "` first, or assign it a new value"});
     }
 
+    // Whether a call of `called` is `F?.Dispose()` over a field that was just disposed.
+    bool disposesAgain(const ast::Expr* called, const State& st) {
+        const auto* const callee =
+            dynamic_cast<const ast::NullCondMemberExpr*>(called);
+        FieldPath path;
+        std::string text;
+        return callee &&
+               (callee->member == "Dispose" || callee->member == "DisposeAsync") &&
+               callee->target && fieldPathOf(*callee->target, path, text) &&
+               std::any_of(st.disposed.begin(), st.disposed.end(),
+                           [&](const Fact& f) { return f.path == path; });
+    }
+
     // ---- expressions -------------------------------------------------------
 
     // Walks `e` in `st`: reports every use of a killed local, drops the fact
@@ -712,9 +725,6 @@ private:
             return inner && dynamic_cast<const sema::FieldSymbol*>(
                                 ctx_.exprSymbol(*e)) != nullptr;
         }
-        if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(e);
-            nc && (nc->member == "Dispose" || nc->member == "DisposeAsync"))
-            st.disposed.clear();  // a second disposal is a no-op (§37.1)
         if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
             return evalExpr(pb->operand.get(), st);
         if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e)) {
@@ -777,11 +787,13 @@ private:
             }
         };
         if (auto* x = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (disposesAgain(x->callee.get(), st)) return true;  // a no-op (§37.1)
             evalCallee(x->callee.get(), st);
             argsOf(x->args);
             return false;
         }
         if (auto* x = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            if (disposesAgain(x->callee.get(), st)) return true;
             evalExpr(x->callee.get(), st);
             argsOf(x->args);
             return false;
@@ -798,7 +810,13 @@ private:
         forEachChild(
             *e, [&](const ast::Expr& c) { evalExpr(&c, st); },
             [&](const ast::Stmt& s) {
-                st.disposed.clear();  // what the statement does is not followed
+                // What the statement does is not followed, a local over a value
+                // that runs nothing apart.
+                const auto* local = dynamic_cast<const ast::LocalDecl*>(&s);
+                State before = st;
+                if (!local || !local->initializer ||
+                    !evalExpr(local->initializer.get(), before) || dropsAtScopeEnd(*local))
+                    st.disposed.clear();
                 // A statement nested in an expression (a block-bodied `case`
                 // arm, a binding atom's clause): a local it assigns no
                 // longer holds its borrow, so its fact is dropped before the
@@ -823,13 +841,23 @@ private:
 
     // ---- statements --------------------------------------------------------
 
+    // Whether the end of the scope of `local` may dispose something.
+    bool dropsAtScopeEnd(const ast::LocalDecl& local) {
+        const sema::TypeRef* const type =
+            local.type          ? ctx_.resolvedType(*local.type)
+            : local.initializer ? ctx_.exprType(*local.initializer)
+                                : nullptr;
+        return !isPrimitiveValue(type);
+    }
+
     // `M(out var x)` declares `x` in the block around the statement.
-    static bool declaresByOut(const ast::Stmt& s) {
+    bool declaresByOut(const ast::Stmt& s) {
         bool found = false;
         auto onExpr = [&](const ast::Expr& e) {
             const auto of = [&](const std::vector<ast::CallArgument>& args) {
                 for (const auto& a : args)
-                    found = found || a.modifier.starts_with("out ");
+                    found = found || (a.modifier.starts_with("out ") && a.value &&
+                                      !isPrimitiveValue(ctx_.exprType(*a.value)));
             };
             if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) of(call->args);
             if (auto* call = dynamic_cast<const ast::NullCondCallExpr*>(&e))
@@ -850,8 +878,7 @@ private:
             const auto* constant = dynamic_cast<const ast::LocalConstDecl*>(s.get());
             dropsLocal = dropsLocal || declaresByOut(*s) ||
                          (constant && !isPrimitiveValue(ctx_.exprType(*constant->value))) ||
-                         (local && !(local->initializer &&
-                                     isPrimitiveValue(ctx_.exprType(*local->initializer))));
+                         (local && dropsAtScopeEnd(*local));
         }
         // The scope's end may dispose a local, and that runs a destructor.
         if (dropsLocal) st.disposed.clear();
