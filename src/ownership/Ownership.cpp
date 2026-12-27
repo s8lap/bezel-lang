@@ -7980,6 +7980,10 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
     if (usingVarInitIsRecognizedBorrow(value) ||
         (call && builtinCallResultIsStdlibBorrow(*call)))
         return ValueOwnership::Borrowed;
+    // A fluent chain is what its receiver is (#11207).
+    if (&common::builderFluentRoot(value, ctx_) != &value &&
+        callResultIsAnnouncedBorrow(value))
+        return ValueOwnership::Borrowed;
     if (const ValueOwnership state = producer();
         state == ValueOwnership::Owned)
         return state;

@@ -29663,6 +29663,15 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
     }
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
+    // A fluent member of the builder returns its receiver, so `s.Append("x")` is
+    // what `s` is: a borrow, unless the chain starts at a producer.
+    // // per §36.4, v0.377 (#11207)
+    if (const ast::Expr& root = common::builderFluentRoot(*call, ctx_); &root != call) {
+        const sema::Symbol* named = ctx_.exprSymbol(*lookThroughForceUnwrap(&root));
+        return dynamic_cast<const sema::LocalSymbol*>(named) ||
+               dynamic_cast<const sema::ParameterSymbol*>(named) ||
+               ownedLocationSourceIsBorrow(root);
+    }
     // The row is keyed on the callee's DECLARED, pre-substitution return
     // kind, so the callee must be one whose declared return the pass can
     // read: a user method (instance or extension; a plain class-typed STATIC
