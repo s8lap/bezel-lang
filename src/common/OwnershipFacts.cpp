@@ -1431,10 +1431,14 @@ bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx) {
                                      : call->callee && ctx.exprSymbol(*call->callee);
 }
 
-static bool mentionsTypeParameter(const sema::TypeRef& type) {
-    return type.isResolvedTypeParam() ||
-           std::any_of(type.genericArgs.begin(), type.genericArgs.end(),
-                       [](const auto& arg) { return arg && mentionsTypeParameter(*arg); });
+static bool mentionsTypeParameter(const sema::TypeRef* type) {
+    if (!type) return false;
+    return type->isResolvedTypeParam() || mentionsTypeParameter(type->arrayElement) ||
+           mentionsTypeParameter(type->funcReturn) ||
+           std::any_of(type->genericArgs.begin(), type->genericArgs.end(),
+                       mentionsTypeParameter) ||
+           std::any_of(type->funcParams.begin(), type->funcParams.end(),
+                       [](const auto& p) { return mentionsTypeParameter(p.type); });
 }
 
 // The result of a bare type parameter comes from the arguments whose type mentions one,
@@ -1457,7 +1461,7 @@ bool passesOnFreshIterables(const ast::MethodDecl& method,
         if (!args[i].name.empty() || !formal.type) return false;
         const sema::TypeRef* const type = ctx.resolvedType(*formal.type);
         if (!type) return false;
-        if (!mentionsTypeParameter(*type)) continue;
+        if (!mentionsTypeParameter(type)) continue;
         if (!formal.modifier.empty() || !isFreshIterable(args[i].value.get(), ctx))
             return false;
         any = true;
@@ -1466,9 +1470,7 @@ bool passesOnFreshIterables(const ast::MethodDecl& method,
 }
 
 bool lendsOwnedIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
-    if (!lendsIterable(e, ctx)) return false;
-    const auto* const call = dynamic_cast<const ast::CallExpr*>(throughForceUnwrap(&e));
-    return !call || !passesOnFreshIterables(*call, ctx);
+    return lendsIterable(e, ctx) && !isFreshIterable(&e, ctx);
 }
 
 // §28.8 / §28.3 *Producers* / stdlib §6.1, §7.3, §7.4, §8.1, §4.19 (fix #5284).

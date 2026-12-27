@@ -146,6 +146,7 @@ BEZEL_TEST(borrow_at_iterable_return_7720, passed_on_temporary_is_released_once_
     const std::string members =
         "static method Two(): IEnumerable<int> yield return 2; yield return 4; end Two; "
         "static method Pick<T>(x: T, y: T): T => y; "
+        "static method Slot<T>(x: T, ys: [1]T): T => ys[0]; "
         "public method Own<T>(x: T): T => x;";
     std::vector<bezel::test::AcceptedProgram> programs;
     for (const std::string body :
@@ -154,6 +155,9 @@ BEZEL_TEST(borrow_at_iterable_return_7720, passed_on_temporary_is_released_once_
           "sum := sum + Id((case i of 1 => Two(), _ => Two())).Count();",
           "using var p := new Program(); sum := sum + p.Own(Two()).Count();",
           "sum := sum + Id((var z := 1; Two())).Count();",
+          "sum := sum + (if i > 3 then Id(Two()) else Id(Two())).Count();",
+          "sum := sum + (Id(Two()) ?? Id(Two())).Count();",
+          "sum := sum + Slot(Two(), [e]).Count() - 1;",
           "sum := sum + Pick(Two(), e).Count() - 1;",
           "sum := sum + Id(kept.Aggregate(e, lambda(a, b) => b)).Count() - 1; "
           "sum := sum + e.Count() - 3;"})
