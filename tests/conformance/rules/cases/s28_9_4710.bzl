@@ -9,17 +9,13 @@
 //! issue: 6447
 module Conf;
 
-public class SelfA: IEnumerable<int>, IEnumerator<int>
+public class Cursor: IEnumerator<int>
   private cur: int := 0;
   private hi: int;
 
   public constructor(hi: int)
     this.hi := hi;
   end constructor;
-
-  public method GetEnumerator(): IEnumerator<int>
-    return this;
-  end GetEnumerator;
 
   public method MoveNext(): bool
     cur := cur + 1;
@@ -28,30 +24,40 @@ public class SelfA: IEnumerable<int>, IEnumerator<int>
 
   public property Current: int get => cur;
   end Current;
-end SelfA;
+end Cursor;
+
+public class Numbers: IEnumerable<int>
+  private hi: int;
+
+  public constructor(hi: int)
+    this.hi := hi;
+  end constructor;
+
+  public method GetEnumerator(): IEnumerator<int> => new Cursor(hi);
+end Numbers;
 
 public interface ISrc
-  readonly property P: SelfA;
+  readonly property P: Numbers;
 end ISrc;
 
 public class Src: ISrc
-  private owned _p: SelfA := new SelfA(3);
+  private owned _p: Numbers := new Numbers(3);
 
   public constructor()
   end constructor;
 
-  public property P: SelfA get => _p;
+  public property P: Numbers get => _p;
   end P;
 end Src;
 
 public class HBase
-  protected owned _f: SelfA;
+  protected owned _f: Numbers;
 
   public constructor()
-    _f := new SelfA(3);
+    _f := new Numbers(3);
   end constructor;
 
-  public virtual property Seq: SelfA get => do
+  public virtual property Seq: Numbers get => do
     var t := _f;
     return t;
   end;
@@ -65,7 +71,7 @@ public class Holder: HBase
     base();
   end constructor;
 
-  public override property Seq: SelfA get => _s.P;
+  public override property Seq: Numbers get => _s.P;
   end Seq;
 end Holder;
 

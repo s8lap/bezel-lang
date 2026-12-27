@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-27, with the decisions in §7; not yet in the spec |
+| **Status** | graduated-v0.381 — 2026-12-27, with the decisions in §7 (spec §29.1 *An enumerator is a separate object*); compiler half outstanding |
 | **Tracking issue** | none yet; one is filed for the compiler when the rule lands. Related: [#3255](https://github.com/s8lap/bezel-lang/issues/3255), [#11035](https://github.com/s8lap/bezel-lang/issues/11035) |
 | **Target documents** | spec §29.1, §29.2, §36.5 (the callee side of rows 2 and 3), §36.6 (*Calls mint*, clauses 5 and 6), Appendix C.1 and F (K6.3, the register). rationale §5.26. code-generation reference §4.3 (one row). `DECLINED.md` (two rows changed, two added). The rule cases that §4 lists. No grammar change and no library member. |
 | **Written against** | spec v0.380 |

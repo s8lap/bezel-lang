@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.380 — December 2026**
+**Companion to the Bezel Language Specification, v0.381 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17357,5 +17357,33 @@ Declarations:
   Compiler tests: of the tests that v0.379 lists for a frame of a temporary receiver, these are legal again: `ienumerable_count_length_member_reject_6389_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`.
 
   Rule corpus: 30 new cases, `s39_4_7960`–`7969`, `s39_4_7971`–`7989` and `s41_1_7970`. Three change their verdict from rejected to accepted: `s39_4_7950`, `s39_4_7952` and `s39_4_7958`. Requoted: `s15_4_0031`, `s28_3_11_9505`, `s28_11_0019`, `s28_11_0020`, `s28_11_0024`, `s39_4_0001`, `s39_4_0002`, `s39_4_7951`, `s39_4_7954` and `s39_4_7957`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.381 changelog (v0.380 → v0.381)
+
+**An enumerator is a separate object, and a copy of a fresh array that may own its elements is rejected (2026-12-27).** This revision graduates [proposal 0227](proposals/0227-no-self-returning-enumerator.md) and carries one ruling.
+
+- **§29.1: `GetEnumerator()` may not return `this` ([proposal 0227](proposals/0227-no-self-returning-enumerator.md)).** A class that implements both `IEnumerable<T>` and `IEnumerator<T>` could do so, and axiom A15 recorded the exception. The loop then disposed an object that its caller still held. A cursor class or a `yield return` body replaces the form, and the section has an example. Axiom A15 is retired, and §29.2, §36.5 and §36.6 lose the exception. Declined: a warning in place of the error, and a loop that skips the disposal when the two objects are one.
+- **§36.6: a `new` expression is in the list of what a body may return as an enumerator, an iterable or a task.** It was admitted before by the general clause and was not named.
+- **§15.4, §41.1: elements that a fresh collection may own (ruling; [#11624](https://github.com/s8lap/bezel-lang/issues/11624)).** An array that a call returns can own its elements as nodes of a literal, as `Rows(): owned Array<Array<int>> => [[1, 2], [3]]` does. §15.4 said that the reads of such an array are sourced where its elements came from, which is not true of a node. Now what is read from the array is sourced at the array, where the element, key or value type is an interface or a trivial-dispose class. A collection that a constructor call or a copy makes in the expression is not affected. Declined: a trust clause, and a copy that takes the nodes over.
+
+**Classification.** Kernel: axiom A15 is retired, so ten axioms and five tombstones remain. K6.3 loses its one exception. The ruling is a derivation (K1, K8.4): a node is owned by whatever owns its literal, and a borrow of it ends with that owner. Body-locality: both rules read the expression and the declared types.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §15.4, §29.1, §29.2, §36.5, §36.6, §41.1, Appendix C.1 and F (K6 and the register). Rationale §5.26 and §5.28.6. The code-generation reference. In the decline index, one row changed from `deferred` to `rejected`, one gives a new reason, and five are new.
+
+**Migration.**
+
+  Newly rejected: `return this;` in `GetEnumerator()` (return `new Cursor(this)`, or give the elements with `yield return`); and a copy that outlives a fresh collection which may own its elements, `ws.AddRange(Rows())`, `var a := Rows().ToArray();` and `return Rows().Sorted(c);` (write `using var rows := Rows();` first; to return the elements sorted, bind the array with `var`, call `rows.Sort(c)` and return it). The second rule also reaches an array that only borrows its elements, since the signature does not tell the two apart.
+
+  Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: it rejects `return this;` where the member is declared `owned IEnumerator<T>`, and accepts it where the marker is left out (`s29_1_7990`). It accepts every form that the second rule rejects. Both replacements of §29.1 run, except a direct loop over a class whose own `GetEnumerator()` has a `yield return` body ([#11627](https://github.com/s8lap/bezel-lang/issues/11627)). It also accepts a loop over a class that does not implement `IEnumerable<T>` ([#11626](https://github.com/s8lap/bezel-lang/issues/11626)), so a class can keep the old form by leaving the interface out until that is fixed.
+
+  Compiler tests to change with the implementation of §29.1: `expression_body_slot_enumerable_wrap_6399_test`, `for_in_block_getter_field_lend_6447_test`, `for_in_getter_proven_lend_hops_6447_test`, `for_in_property_read_is_a_lend_6397_test`, `forin_delegating_enumerator_slot_disposal_6372_test`, `forin_fresh_self_source_disposal_6378_test`, `forin_selfenumerator_subclass_double_free_6376_test`, `get_enumerator_property_read_is_a_lend_6387_test`, `iface_ienumerable_poly_for_1779_test`, `imported_enumerator_wrapper_family_6379_test`, `interface_head_unwrapped_user_class_disposal_2975_test`, `iter_concrete_manual_getenumerator_2388_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `iter_selfreturning_wrap_2384_test`, `iter_temp_source_reclaim_2424_test`, `iter_wrapdispose_reclaim_2389_test`, `iterable_interface_head_stored_view_exclusion_3295_test`, `user_class_forin_delegating_enumerator_6361_test`, `user_enumerator_ad_family_subclass_6375_test`, `user_enumerator_delegating_wrapper_6343_test`, `user_getenumerator_return_decline_6326_test`, `wrap_clone_disposes_foreign_source_6382_test`, `wrap_property_read_is_a_lend_6387_test`, `wrap_property_read_is_a_lend_siblings_6387_test` and `wrap_user_class_argument_frame_leak_6406_test`. Some of them test the form itself, and the others use it as a convenient sequence. For the second rule a text search found no compiler test that needs a change.
+
+  Rule corpus: 27 new cases, `s15_4_7990`, `s15_4_7992`–`7997`, `s29_1_7990`–`7999` and `s41_1_7990`–`7999`. One case changes its verdict from accepted to rejected, `s29_1_0005`. `s28_9_4702`–`4711` use a cursor class and keep their output. Requoted: `s15_4_0033`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

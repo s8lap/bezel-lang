@@ -129,7 +129,7 @@ spec	15.1.2	Members and operations	7	3	7	0	0	1	0	6	covered
 spec	15.1.3	FFI	2	0	1	1	0	0	0	0	covered
 spec	15.2	Heap arrays	0	0	2	0	0	0	0	2	covered
 spec	15.3	Move-only value types	21	9	73	2	0	33	0	38	covered
-spec	15.4	Collection literals	13	2	113	1	0	45	0	67	covered
+spec	15.4	Collection literals	13	2	120	1	0	49	0	70	covered
 spec	15.4.1	The user-defined sequence-literal protocol	8	0	11	0	0	3	0	8	covered
 spec	15.5	Length and Count	0	0	1	0	0	0	0	1	covered
 spec	15.6	Slicing	1	0	3	0	0	2	0	1	covered
@@ -237,7 +237,7 @@ spec	27.7.1	Equality of function values	3	1	53	0	0	0	0	53	covered
 spec	27.8	Type aliases	1	1	37	0	0	7	0	30	covered
 spec	28	Resource Management	1	0	9	0	1	0	0	8	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
-spec	29.1	The protocol	2	1	13	0	0	1	1	11	covered
+spec	29.1	The protocol	3	0	23	0	0	5	1	17	covered
 spec	29.2	Desugaring of for	8	3	110	0	0	10	1	99	covered
 spec	29.3	Iterator methods	2	1	35	1	0	2	0	32	covered
 spec	29.4	Lazy evaluation	2	1	4	1	0	1	0	2	covered
@@ -347,10 +347,10 @@ spec	40	Storing borrows	0	0	0	0	0	0	0	0	n/a
 spec	40.1	Scoped callback parameters: storage-bounded capture	28	12	229	4	1	117	1	106	covered
 spec	40.2	Borrow-bearing classes	17	0	17	0	8	0	8	1	covered
 spec	41	Owning collections and shared ownership	0	0	0	0	0	0	0	0	n/a
-spec	41.1	Collection element ownership	8	4	152	10	3	47	9	83	covered
+spec	41.1	Collection element ownership	8	4	162	10	3	54	9	86	covered
 spec	41.2	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
 spec	F.1	The ownership kernel (K1–K9)	13	0	88	2	0	32	0	54	covered
-spec	F.2	The axiom register (A1–A15)	5	0	0	0	0	0	0	0	UNCOVERED
+spec	F.2	The axiom register (A1–A15)	4	0	0	0	0	0	0	0	UNCOVERED
 stdlib	1	Conventions	19	0	13	0	0	3	0	10	covered
 stdlib	2	System (auto-imported)	0	0	0	0	0	0	0	0	n/a
 stdlib	2.1	Console	4	0	19	0	0	1	0	18	covered
