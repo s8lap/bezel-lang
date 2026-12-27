@@ -170,7 +170,7 @@ JitResult runImported(const std::string& body) {
         "public class K\n"
         "  public picked: string;\n"
         "  public constructor(f: () -> ()) picked := \"unit\"; end;\n"
-        "  public constructor(f: () -> Lib.Box<int>) picked := \"value\"; end;\n"
+        "  public constructor(f: () -> owned Lib.Box<int>) picked := \"value\"; end;\n"
         "end;\n"
         "public static class Program\n"
         "  public static method Main(args: Array<string>): int\n"
@@ -194,19 +194,20 @@ JitResult runImported(const std::string& body) {
 // lambda, the procedure member `K(f: () -> ())` only CONVERTS there, so the
 // VALUE member is the one that must be selected.
 //
-// The issue's own spelling declares the procedure member first; that is the
-// order in which the base's first-declared proxy picked it. (The opposite
-// order — the value member first — is refused by §28.3's concrete-slot rule
-// on this base, BEFORE §22.6 can matter: the lambda is typed against the
-// first-declared member's formal, and a fresh owned `Box` at a concrete
-// class slot is the §28.3 producer row. The `owned` row below is that
-// spelling, and it covers BOTH orders.)
+// The value member's slot is spelled plain here, and the lambda returns a fresh
+// value. §36.6 (v0.377) refuses that at a slot of a concrete class: a call through
+// it lends, so nobody would dispose the `Box`. The refusal also shows the
+// selection: the procedure member discards the body's value and has no such slot.
+// The `owned` row below runs the program in both orders.
 BEZEL_TEST(constructor_overload_user_generic_lambda_body_10654,
-           user_generic_body_selects_value_constructor_spec_22_6) {
-    const JitResult r = runAot(ctorProgram(
-        "Box<int>", "lambda() => new Box<int>(1)", "unit", "value",
-        /*unitFirst=*/true));
-    expectClean(r, std::string("value\n"));
+           user_generic_body_at_a_plain_slot_is_refused_in_both_orders_spec_36_6) {
+    for (const bool unitFirst : {false, true}) {
+        const JitResult r = runAot(ctorProgram(
+            "Box<int>", "lambda() => new Box<int>(1)", "unit", "value", unitFirst));
+        BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            r, "a lambda body's return path produces a fresh owned value (`Box`)"));
+    }
 }
 
 // The same overload set with the return slot spelled `owned` — the §28.3-legal

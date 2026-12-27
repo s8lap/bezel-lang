@@ -439,15 +439,16 @@ BEZEL_TEST(enumerable_view_argument_11458, computed_setter_value_23_3) {
         "n := n + V.Put(a);");
 }
 
-// A fresh source is owned by its wrapper and disposed once.
-BEZEL_TEST(enumerable_view_argument_11458, computed_setter_fresh_source_37_6) {
+// A fresh source is owned by its wrapper and disposed once. Through an indexer: §39.1
+// (v0.377) refuses a fresh value at a property whose setter is not `set(owned)`.
+BEZEL_TEST(enumerable_view_argument_11458, indexer_setter_fresh_source_37_6) {
     expectBothModules(
         "public class V public N: int := 0; public constructor()"
         " end constructor;"
-        " public property P: IEnumerable<int>? get => null; set => do N "
-        ":= H.Sum(value!); end; end P; end V;",
+        " public property this[i: int]: IEnumerable<int>? get => null; set => do N "
+        ":= H.Sum(value!); end; end; end V;",
         "using var v := new V();",
-        "v.P := new Box(); n := n + v.N;");
+        "v[0] := new Box(); n := n + v.N;");
 }
 
 // #9893: a null reference stays null: it is not wrapped into a non-null view.
