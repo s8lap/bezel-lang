@@ -24,15 +24,15 @@ public class Item
 end Item;
 
 public class Program
-  static method Kept(): IEnumerable<Item>
-    using var a := new Item(1);
+  static method Kept(a: Item): IEnumerable<Item>
     var xs := new Array<Item>();
     xs.Add(a);
     return (move xs).Where(lambda(i) => i.N > 0);
   end Kept;
 
   public static method Main()
-    using var q := Kept();
+    using var a := new Item(1);
+    using var q := Kept(a);
     Console.WriteLine(q.Count());
   end Main;
 end Program;

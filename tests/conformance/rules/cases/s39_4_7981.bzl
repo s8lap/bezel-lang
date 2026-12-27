@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a query on a fresh object that borrows from a local may not be returned
-//! rule: and carries the sources that it carries, read as §40.2 reads what a value carries
+//! rule: What a collection or an object carries is read as §40.2 reads it.
 //! cites: 39.4, 40.2
 //! expect: reject
 //! diagnostic: borrow
