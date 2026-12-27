@@ -29934,8 +29934,8 @@ bool MethodOwnership::targetIsLendingProperty(
     const auto* ps =
         dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(*as.target));
     return ps && !ps->isIndexer && !ps->setterTakesOwned &&
-           std::find(ps->modifiers.begin(), ps->modifiers.end(), "static") ==
-               ps->modifiers.end() &&
+           std::none_of(ps->modifiers.begin(), ps->modifiers.end(),
+                        [](std::string_view m) { return m == "static" || m == "owned"; }) &&
            storeTargetIsClassField(*as.target) &&
            isBorrowableOwnedSinkType(ctx_.exprType(*as.value));
 }
