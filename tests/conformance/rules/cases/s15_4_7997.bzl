@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 15.4
 //! title: AddRange from a sorted copy of a named array of arrays is admitted
-//! rule: The reads of any other fresh borrowing-family temporary are sourced where its elements
-//!   came from, and the store rule judges those sources.
+//! rule: What a bulk copy takes from any other fresh borrowing-family temporary is sourced
+//!   where its elements came from, and the store rule judges those sources.
 //! cites: 15.4, 41.1
 //! expect: run
 //! output: 1

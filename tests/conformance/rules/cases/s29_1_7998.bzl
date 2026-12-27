@@ -34,7 +34,14 @@ public class Countdown: IEnumerable<int>
       return _step <= _source._from;
     end MoveNext;
 
-    public property Current: int => _source._from - _step + 1;
+    public property Current: int
+      get => do
+        if _step < 1 or _step > _source._from then
+          throw new InvalidOperationException("no current element");
+        end if;
+        return _source._from - _step + 1;
+      end;
+    end Current;
   end Cursor;
 end Countdown;
 

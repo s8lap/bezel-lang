@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 41.1
 //! title: a bound copy of a fresh array of arrays is rejected
-//! rule: what is read from an unbound borrowing-family temporary, directly or through one of
-//!   its elements, is sourced at the temporary where both of these hold
+//! rule: what is read from an unbound borrowing-family temporary, directly, through a span or a
+//!   `Keys` or `Values` view over it, or through one of its elements, is sourced at the
+//!   temporary where both of these hold
 //! cites: 41.1, 15.4
 //! expect: reject
 //! diagnostic: temporary

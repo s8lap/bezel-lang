@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 15.4
 //! title: AddRange from a fresh array over a class with a destructor is admitted
-//! rule: The reads of any other fresh borrowing-family temporary are sourced where its elements came from
+//! rule: What a bulk copy takes from any other fresh borrowing-family
+//!   temporary is sourced where its elements came from
 //! cites: 15.4, 41.1
 //! expect: run
 //! stdout: 1

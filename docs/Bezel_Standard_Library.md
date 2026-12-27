@@ -2412,8 +2412,9 @@ public class Set<T>: ICollection<T>, ICollectionLiteralTarget<Set<T>, T>
   // ICollection<T> operations (including Add(item: T) returning ()) plus:
   public method TryAdd(item: T): bool;                 // returns whether added
                                                        //   (false if duplicate)
-  public method UnionWith(other: IEnumerable<T>);   // a fresh OwningSet (or a query over one) as other: spec §15.4's
-                                                  //   fresh-store error; use OwningSet<T>.UnionWith(owned other)
+  public method UnionWith(other: IEnumerable<T>);   // a fresh OwningSet, a fresh set that may own its elements (spec
+                                                  //   §41.1), or a query over either as other: spec §15.4's
+                                                  //   fresh-store error; bind it first, or use OwningSet<T>.UnionWith(owned other)
   public method IntersectWith(other: IEnumerable<T>);
   public method ExceptWith(other: IEnumerable<T>);
   public method IsSubsetOf(other: IEnumerable<T>): bool;

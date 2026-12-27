@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 41.1
 //! title: a copy of a row that is read from a fresh cube is rejected
-//! rule: what is read from an unbound borrowing-family temporary, directly or through one of
-//!   its elements, is sourced at the temporary where both of these hold
+//! rule: what is read from an unbound borrowing-family temporary, directly, through a span or a
+//!   `Keys` or `Values` view over it, or through one of its elements, is sourced at the
+//!   temporary where both of these hold
 //! cites: 41.1, 15.4
 //! expect: reject
 //! diagnostic: temporary

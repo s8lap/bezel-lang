@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 41.1
 //! title: a copy of a fresh array over a class with a destructor is admitted
-//! rule: No other class can be a node, and a runtime-managed value is held by its slot
+//! rule: What a copy takes from any other borrowing-family temporary is sourced where its
+//!   elements came from.
 //! cites: 41.1, 15.4
 //! expect: run
 //! output: 4

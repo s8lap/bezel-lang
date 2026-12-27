@@ -1,6 +1,6 @@
-//! case: s29_1_7999
+//! case: s36_6_7990
 //! doc: spec
-//! section: 29.1
+//! section: 36.6
 //! title: an asynchronous enumerator may not be the object it is asked of
 //! rule: Returning a borrow — `this`, a bare field or property read, a plain parameter, a
 //!   captured binding — is a compile error
@@ -15,7 +15,7 @@ public class Ticks: IAsyncEnumerable<int>, IAsyncEnumerator<int>
   public constructor()
   end constructor;
 
-  public method GetAsyncEnumerator(): owned IAsyncEnumerator<int>
+  public method GetAsyncEnumerator(token: CancellationToken := CancellationToken.None): owned IAsyncEnumerator<int>
     return this;
   end GetAsyncEnumerator;
 
