@@ -12,6 +12,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::runAotChecked;
 
 namespace {
 
@@ -151,4 +152,50 @@ BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
                       "Console.WriteLine(s!.N);")}},
             "would outlive its source `q`"),
         std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           choice_may_not_be_replaced_under_a_later_payload_read_spec_35_5) {
+    const auto over = [](const std::string& arm) {
+        return program("var q: P := P.One(new R(1)); case q of One(var v) => do " + arm +
+                       " end, Nil => () end case;");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"next iteration", over("for var i in 0..<2 do Console.WriteLine(v.N); "
+                                     "q := P.Nil; end;")},
+             {"after the loop", over("var i := 0; while i < 1 do q := P.Nil; i := i + 1; "
+                                     "end; Console.WriteLine(v.N);")},
+             {"closure", over("var f := lambda(): int => v.N; q := P.One(new R(2)); "
+                              "Console.WriteLine(f());")}},
+            "the borrow held by the match binding `v` is still live"),
+        std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           choice_replaced_on_one_path_is_owned_on_both_spec_35_4) {
+    auto r = runAotChecked(R"(module M;
+class R
+  public static D: int := 0;
+  destructor D := D + 1; end destructor;
+end R;
+choice P
+  One(owned V: R),
+  Nil;
+end P;
+class Program
+  static method T(i: int)
+    var o := P.One(new R());
+    var moved := P.One(new R()); if i mod 2 = 0 then moved := o; end;
+    var marked := P.One(new R()); if i mod 2 = 0 then marked := move moved; end;
+    var filled := P.Nil; if i mod 2 = 0 then filled := P.One(new R()); end;
+    var cleared := P.One(new R()); if i mod 2 = 0 then cleared := P.Nil; end;
+  end T;
+  public static method Main()
+    for var i in 0..<100 do T(i); end;
+    Console.WriteLine(R.D);
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("450\n"));
 }

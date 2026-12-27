@@ -24496,10 +24496,11 @@ bool MethodOwnership::borrowOutlivesIteration(const sema::Symbol* holder,
     std::unordered_set<const sema::Symbol*> seen{holder};
     std::vector<const sema::Symbol*> work{holder};
     // What a callee keeps of an argument is the programmer's to end (§39.2, Scope).
-    // Only for these two is the call admitted without a proof that it keeps nothing.
+    // Only for these is the call admitted without a proof that it keeps nothing.
     const auto* const local = dynamic_cast<const sema::LocalSymbol*>(holder);
     const bool mayBeGiven =
         dynamic_cast<const ast::ForStmt*>(holder->decl) ||
+        dynamic_cast<const ast::Pattern*>(holder->decl) ||
         (local && local->declType &&
          local->declType->kind == sema::TypeRef::Kind::InlineArray);
     while (!work.empty()) {
@@ -25614,6 +25615,12 @@ void MethodOwnership::collectCaptureSourceFixpointStmt(const ast::Stmt& s) {
             if (st) collectCaptureSourceFixpointStmt(*st);
         return;
     }
+    if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
+        for (const auto& arm : cs->arms)
+            for (const auto& st : arm.stmts)
+                if (st) collectCaptureSourceFixpointStmt(*st);
+        return;
+    }
 }
 
 void MethodOwnership::collectCaptureSourceFixpointInit(const ast::Node& ld) {
@@ -26491,7 +26498,17 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                    "(consume-site freeze, §28.3/§28.7/§30.14 v0.180)");
         return;  // one freeze diagnostic per consume site
     }
-    // §35.5: a match binding borrows from what the scrutinee names.
+    // §35.5: a match binding borrows from what the scrutinee names, and so does a
+    // closure over it.
+    const auto usedThroughClosure = [&](const sema::Symbol* binding) {
+        return std::any_of(
+            captureSourceFixpoint_.begin(), captureSourceFixpoint_.end(),
+            [&](const auto& closure) {
+                return std::find(closure.second.begin(), closure.second.end(), binding) !=
+                           closure.second.end() &&
+                       borrowHolderUsedAfter(closure.first, consumeLoc.offset, consumed);
+            });
+    };
     const sema::Symbol* payload = nullptr;
     for (const auto& [binding, scrutinee] : matchBindingScrutinee_) {
         const auto* const local = dynamic_cast<const sema::LocalSymbol*>(binding);
@@ -26501,7 +26518,8 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                              payload->decl->span.begin.offset) &&
             mayCarryBorrowInSlot(local->declType) &&
             matchBindingSource(binding) == consumed &&
-            borrowHolderUsedAfter(binding, consumeLoc.offset, consumed))
+            (borrowHolderUsedAfter(binding, consumeLoc.offset, consumed) ||
+             usedThroughClosure(binding)))
             payload = binding;
     }
     if (payload) {

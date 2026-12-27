@@ -6702,6 +6702,13 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     // frame, whatever iterable or task it is instantiated at.
     if (isDeferredActivationCallResult(e) && common::lendsIterable(e, ctx_))
         return OwnershipState::Borrowed;
+    // §35.4: a case without a payload is a new value too. #11225
+    const char* moveOnly = nullptr;
+    if ((dynamic_cast<const ast::MemberAccessExpr*>(&e) ||
+         dynamic_cast<const ast::IdentifierExpr*>(&e)) &&
+        dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(e)) &&
+        common::isMoveOnlyValueType(ctx_.exprType(e), ctx_, moveOnly))
+        return OwnershipState::Owned;
     // §28.3 K3.4 (v0.209, #2080): a marked arm transfer `owned x` is an
     // OWNED producer — the K3.4 transfer hands the consumer the binding's
     // obligation on the path where its arm is selected (the arm-meet row's
@@ -8162,6 +8169,16 @@ void MethodOwnership::adoptStoredValue(LocalOwnership& local,
                                        const ast::Expr& value) {
     const bool wasOwned = local.isOwnedState();
     local.state = producerState(value);
+    // Reading an owning choice from a binding moves it here (§35.4).
+    const ast::Expr* source = lookThroughForceUnwrap(&value);
+    if (const auto* move = dynamic_cast<const ast::UnaryExpr*>(source);
+        move && move->op == "move")
+        source = lookThroughForceUnwrap(move->operand.get());
+    if (local.state == OwnershipState::Borrowed &&
+        dynamic_cast<const ast::IdentifierExpr*>(source) &&
+        common::classifyChoiceType(ctx_.exprType(value), ctx_) ==
+            common::ChoiceClassification::Owning)
+        local.state = OwnershipState::Owned;
     local.ownedNull = wasOwned && local.state == OwnershipState::PolyNull;
     local.takenByInlineLiteral = false;  // #11478
     local.holdsLoan = local.state == OwnershipState::Borrowed &&
@@ -8500,6 +8517,8 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
         if (dynamic_cast<const ast::ThrowExpr*>(arm)) continue;      // K7.5
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm)) continue;  // K7.5
         OwnershipState s = producerState(*arm);
+        if (dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*arm)))
+            continue;  // a payload-free case: the choice check below judges it
         if (s == OwnershipState::Owned) {
             ownedArm = true;
         } else if (s == OwnershipState::Borrowed &&
