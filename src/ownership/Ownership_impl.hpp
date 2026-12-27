@@ -3081,24 +3081,35 @@ private:
     // §28.2 (v0.357) holder rule, #7435 / #7441 — the four writers of
     // `LocalOwnership::heldBorrows`.
     //
-    // bindHeldBorrows: called once a `var` / `const` local declaration has
-    // registered `holder` in `states_`. Records the holder's source set when
-    // (a) the holder is never re-bound anywhere in the body (§28.2: "a holder
-    // re-bound to the variable's new value … takes a fresh borrow" — a
-    // re-bound holder is simply not tracked), and (b) the initializer is one
-    // of the two shapes whose source set the pass can name exactly:
-    //   - a plain local read (`a`, `a!`, `a as T`) of an OWNER variable, or of
-    //     another tracked holder (whose entries are inherited);
-    //   - `new R(args…)` of a positional borrow-bearing record with no
-    //     declared constructor, each borrow-capable argument being such a
-    //     plain local read (§9.7: a record's reference fields are borrows).
-    // Two more shapes (#7441): a lambda literal over tracked holders
-    // (`collectHeldBorrowsOfClosureCaptures`), and a builtin SPAN view a member
-    // call on such a plain local read returns (`xs.AsSpan()`, `s.Slice(…)`),
-    // whose every argument is a value that carries no borrow — §28.3 producers,
-    // the call result's sources are the receiver's and the plain arguments'.
-    // Anything else leaves the holder untracked. // per §28.2, §9.7
+    // bindHeldBorrows: called when a declaration or a `:=` has given `holder` the
+    // value `init`. Records the value's source set where the pass can name all
+    // of it (`nameHeldSources`), and leaves the holder untracked where it cannot,
+    // so that a use is refused only when every source is disposed. // per §39.3
     void bindHeldBorrows(sema::Symbol* holder, const ast::Expr* init);
+    void rebindHeldBorrows(const ast::AssignmentStmt& as);
+    // Adds what `value` borrows from to `out`. False where it may borrow from
+    // something the pass cannot name. // per §36.4, §36.5
+    bool nameHeldSources(const ast::Expr& value, const sema::Symbol* holder,
+                         std::vector<LocalOwnership::HeldBorrow>& out);
+    // As above, for an expression that a value is read through, whatever type
+    // the expression itself has.
+    bool nameReadSources(const ast::Expr& value, const sema::Symbol* holder,
+                         std::vector<LocalOwnership::HeldBorrow>& out);
+    // What the lambda's captures borrow from. A lambda that is not invoked in
+    // place reads its variables later.
+    bool nameCapturedSources(const ast::LambdaExpr& lambda,
+                             const sema::Symbol* holder, bool invokedNow,
+                             std::vector<LocalOwnership::HeldBorrow>& out);
+    // The owning collection whose elements `sequence` yields: `a.Xs` for
+    // `a.Xs.Where(p)` and `a.Xs.ToArray()`. Null when their owner is unknown.
+    const ast::Expr* ownerOfElements(const ast::Expr& sequence) const;
+    // The initializer of a binding atom's clause variable (§17.15), or null.
+    static const ast::Expr* atomClauseInitializer(const sema::Symbol* sym);
+    // §36.5 row 4: the declared return type makes the result a borrow from the
+    // receiver, whatever the body returns.
+    bool lendsFromReceiver(const ast::MethodDecl& method) const;
+    // The value is a class or interface borrow, or lends move-only storage.
+    bool readLends(const ast::Expr& value) const;
     // #7441 (§28.2, §27.6, §28.3.8, v0.357): the third shape `bindHeldBorrows`
     // names — a BOUND METHOD REFERENCE over a plain local read, `d.M` /
     // `d!.M` / `(d as T).M`. Returns the receiver's identifier, or null when

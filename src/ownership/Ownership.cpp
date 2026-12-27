@@ -2337,7 +2337,9 @@ bool sameState(const BlockState& a, const BlockState& b) {
         // Sources and the flag only: the kill sites are not compared.
         const auto& ha = la.heldBorrows;
         const auto& hb = it->second.heldBorrows;
-        if (ha.size() != hb.size()) return false;
+        if (ha.size() != hb.size() ||
+            la.heldBorrowsNamed != it->second.heldBorrowsNamed)
+            return false;
         for (std::size_t i = 0; i < ha.size(); ++i)
             if (ha[i].source != hb[i].source ||
                 ha[i].disposed != hb[i].disposed)
@@ -4415,8 +4417,8 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
         // owner. // per §39.3
         if (sema::Symbol* const local = findLocalSymbol(*ld);
             local && !ld->initializerHasOwnedMarker && ld->initializer &&
-            (!ld->isUsing || isFunctionTyped(*local) ||
-             isFrameValue(*ld->initializer)))
+            (!ld->isUsing || ld->usingVarSourceIsBorrow ||
+             isFunctionTyped(*local) || isFrameValue(*ld->initializer)))
             bindHeldBorrows(local, ld->initializer.get());
         return;
     }
@@ -5336,6 +5338,7 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         checkRedundantMoveOnOwnedFieldStore(*as);
         handleAssignment(*as);
+        rebindHeldBorrows(*as);
         noteStoredValues(*as);
         // fix #9865 (§28.3.8 provenance clause 1, v0.360): a lambda's borrow
         // write into this captured local outlives the enclosing assignment.
@@ -9951,6 +9954,10 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
     // below. Remaining recorded residual: interface-/virtual-dispatched reads
     // and calls (no statically resolved body → adoption, as before). // per
     // §28.10 v0.190, #2128, #2137
+    // `!` mints nothing (§17.8).
+    if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(&init))
+        if (dynamic_cast<const ast::CallExpr*>(bang->operand.get()))
+            return usingVarInitIsRecognizedBorrow(*bang->operand);
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&init)) {
         // #2146 — the builtin owning-collection `recv.Drain()` over a stable
         // named receiver: stdlib §4.5 (v0.195) "`Drain()` on `OwningArray<T>`
@@ -9964,6 +9971,7 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
         // NOT recognized — it keeps its frame adoption. // per §28.10, §28.11,
         // stdlib §4.5 v0.195, #2146
         if (common::isOwningCollectionDrainAliasCall(*ce, ctx_)) return true;
+        if (builtinCallResultIsStdlibBorrow(*ce)) return true;
         // §36.5, the function-value row: its type states the result's ownership.
         if (isFunctionValueCall(*ce))
             return !ctx_.exprType(*ce->callee)->funcReturnOwned &&
@@ -10036,8 +10044,16 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
             // callee's definition (§28.3 "Borrow lifetime rules" — "a borrowed
             // *local or parameter* with no source that outlives the call may
             // not be returned"). // per §28.10, §28.6, §26.7, #2137
+            // A class result lends from the receiver whatever the body returns
+            // (§36.5 row 4). An interface result may be a box, which has no owner.
+            const sema::TypeRef* result = ctx_.exprType(*ce);
+            const bool classResult =
+                result && result->kind == sema::TypeRef::Kind::Named &&
+                result->declaration &&
+                result->declaration->kind == ast::TypeDeclKind::Class;
             if (!isAsync && !isManualGetEnumeratorWrap && !md->returnOwned &&
-                methodReturnsOnlyReceiverSourcedBorrows(*md))
+                ((classResult && lendsFromReceiver(*md)) ||
+                 methodReturnsOnlyReceiverSourcedBorrows(*md)))
                 return true;
         }
     }
@@ -18453,8 +18469,8 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // holder, so `var y := x; _ := x; return y.tag;` compiled. // per §28.2
         if (sema::Symbol* const local = findLocalSymbol(*ld);
             local && !ld->initializerHasOwnedMarker && ld->initializer &&
-            (!ld->isUsing || isFunctionTyped(*local) ||
-             isFrameValue(*ld->initializer)))
+            (!ld->isUsing || ld->usingVarSourceIsBorrow ||
+             isFunctionTyped(*local) || isFrameValue(*ld->initializer)))
             bindHeldBorrows(local, ld->initializer.get());
         return;
     }

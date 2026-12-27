@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
@@ -34,11 +35,16 @@ public class H
   public constructor(d: D) this.Ref := d; this.Items.Add(new D()); end constructor;
   public property P: D => this.Inner;
   public method Get(): D => this.Inner;
+  public method Pick(o: D): D => (if o.N > 100 then o else this.Inner);
+  public property [i: int]: D get => this.Inner; end;
 end H;
 extension H
   public method Ext(): D => this.Inner;
 end extension;
+public record View(Item: D, Tag: int);
 public class Program
+  static method Id<T>(x: T): T => x;
+  static method Take(owned x: H) x.Dispose(); end Take;
   static method Run(c: bool): int
     using var d := new D();
     var h := new H(d);
@@ -144,4 +150,53 @@ BEZEL_TEST(member_read_holder_9404, guard_runs_before_the_arm_disposes_spec_19_4
         if (!r.ran || r.exitCode != 7) wrong += guard + "; ";
     }
     BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// §36.5: what a call lends is announced by its signature. An element comes from the
+// owning collection it is read from (§36.4).
+BEZEL_TEST(member_read_holder_9404, source_is_found_through_a_call_spec_36_5) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"bare type parameter", readAfter("Id(h.Inner)")},
+             {"method with an argument", readAfter("h.Pick(h.Items[0])")},
+             {"user indexer", readAfter("h[0]")},
+             {"lambda called in place", readAfter("(lambda(): D => h.Inner)()")},
+             {"first element", readAfter("h.Items.First()")},
+             {"element or null", readAfter("h.Items.FirstOrNull()!")},
+             {"element of a query", readAfter("h.Items.Where(lambda(x: D) => true).First()")},
+             {"element of a copy", readAfter("h.Items.ToArray()[0]")},
+             {"binding atom", readAfter("(var t := h.Inner; t)")}}),
+        std::string());
+}
+
+// A holder takes its sources from each assignment, not from its declaration only.
+BEZEL_TEST(member_read_holder_9404, assigned_holder_spec_39_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"after `null`",
+              program("var v: D? := null; v := h.Inner; h.Dispose(); return v!.N;")},
+             {"after another borrow",
+              program("var v := d; v := h.Inner; h.Dispose(); return v.N;")},
+             {"on both paths", program("var g := new H(d); var v := d; if c then v := h.Inner; "
+                                       "else v := g.Inner; end; h.Dispose(); g.Dispose(); "
+                                       "return v.N;")}}),
+        std::string());
+}
+
+// §39.2: consuming the owner while such a holder is read later.
+BEZEL_TEST(member_read_holder_9404, owner_is_frozen_while_the_holder_lives_spec_39_2) {
+    std::vector<std::pair<std::string, std::string>> programs;
+    for (const std::string value :
+         {"Id(h.Inner)", "h.Pick(h.Items[0])", "(lambda(): D => h.Inner)()"}) {
+        programs.push_back({"moved " + value,
+                            program("var v := " + value + "; Take(move h); return v.N;")});
+        programs.push_back({"record " + value,
+                            program("var v := new View(" + value +
+                                    ", 1); Take(move h); return v.Item.N;")});
+        programs.push_back({"inline array " + value,
+                            program("var v: [1]D := [" + value +
+                                    "]; Take(move h); return v[0].N;")});
+    }
+    BEZEL_EXPECT_EQ(bezel::test::notRefused(programs, "cannot consume `h` here"),
+                    std::string());
 }

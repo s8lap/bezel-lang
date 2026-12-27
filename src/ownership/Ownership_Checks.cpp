@@ -4794,6 +4794,8 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
                   "path"
                 : "borrows one of those values or was read through one (§36.4), "
                   "and every one of them is disposed on every path to this use";
+        else if (isBorrowPin(sym))
+            msg += "is a `using var` pin of that value's borrow (§37.4)";
         else
             msg += "is a local borrow of that value, taken before the "
                    "disposal, and the disposal reaches this use on every path";
@@ -4921,7 +4923,7 @@ bool MethodOwnership::collectHeldBorrowsOfLocalRead(
     // alias, a record built over an alias, a copy of a record value). Its
     // entries are inherited as they stand — `disposed` included, so a holder
     // taken from an already-dead holder is dead too.
-    if (!so.heldBorrows.empty()) {
+    if (so.heldBorrowsNamed) {
         for (const auto& hb : so.heldBorrows) add(hb);
         return true;
     }
@@ -4947,17 +4949,33 @@ bool MethodOwnership::collectHeldBorrowsOfLocalRead(
 static bool isMintAnnouncingFrameType(const sema::TypeRef* rt);
 
 // fix #9404 (§39.3, §36.4, v0.377): see the declaration.
-const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
-        const ast::Expr& init) const {
-    const ast::Expr* e = peelTopCastBang(&init);
+bool MethodOwnership::lendsFromReceiver(const ast::MethodDecl& method) const {
+    if (method.returnOwned || !method.returnType) return false;
+    for (std::string_view mod : method.modifiers)
+        if (mod == "static" || mod == "async") return false;
+    const sema::TypeRef* declared = ctx_.resolvedType(*method.returnType);
+    return declared && !declared->isResolvedTypeParam() &&
+           (isBorrowableOwnedSinkType(declared) ||
+            isBorrowBearingRecordOrSpan(declared) ||
+            isBorrowBearingChoiceHere(declared)) &&
+           !isMintAnnouncingFrameType(declared);
+}
+
+bool MethodOwnership::readLends(const ast::Expr& value) const {
     // A method group (`h.Dispose`) has no value type and is no read.
+    const ast::Expr* e = peelTopCastBang(&value);
     const sema::TypeRef* read = e ? ctx_.exprType(*e) : nullptr;
     const char* moveOnlyKind = nullptr;
-    const bool lends = common::isMoveOnlyValueType(read, ctx_, moveOnlyKind)
-                           ? lendsStorage(init)
-                           : read && read->kind == sema::TypeRef::Kind::Named &&
-                                 isBorrowableOwnedSinkType(read);
-    if (!lends) return nullptr;
+    return common::isMoveOnlyValueType(read, ctx_, moveOnlyKind)
+               ? lendsStorage(value)
+               : read && read->kind == sema::TypeRef::Kind::Named &&
+                     isBorrowableOwnedSinkType(read);
+}
+
+const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
+        const ast::Expr& init) const {
+    if (!readLends(init)) return nullptr;
+    const ast::Expr* e = peelTopCastBang(&init);
     while (e) {
         if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
             return id;
@@ -4997,21 +5015,206 @@ const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
             const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
             const auto* callee = dynamic_cast<const ast::MemberAccessExpr*>(
                 call->callee.get());
-            if (!md || !callee || md->returnOwned || !md->returnType)
-                return nullptr;
-            for (std::string_view mod : md->modifiers)
-                if (mod == "static" || mod == "async") return nullptr;
-            const sema::TypeRef* declared = ctx_.resolvedType(*md->returnType);
-            if (!declared || declared->isResolvedTypeParam() ||
-                !isBorrowableOwnedSinkType(declared) ||
-                isMintAnnouncingFrameType(declared))
-                return nullptr;
+            if (!md || !callee) return nullptr;
+            if (!lendsFromReceiver(*md)) return nullptr;
             e = peelTopCastBang(callee->target.get());
         } else {
             return nullptr;
         }
     }
     return nullptr;
+}
+
+const ast::Expr* MethodOwnership::atomClauseInitializer(
+        const sema::Symbol* sym) {
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    if (!local) return nullptr;
+    // LOCALDECL-ONLY: a binding atom's clauses are `var` declarations (§17.15).
+    const auto* clause = dynamic_cast<const ast::LocalDecl*>(local->decl);
+    return clause && clause->isBindAtomClause &&
+                   !clause->initializerHasOwnedMarker
+               ? clause->initializer.get()
+               : nullptr;
+}
+
+const ast::Expr* MethodOwnership::ownerOfElements(const ast::Expr& sequence) const {
+    static constexpr std::string_view kKeepElements[] = {
+        "Where",       "OrderBy", "OrderByDescending", "Take",    "Skip",
+        "TakeWhile",   "SkipWhile", "Distinct",        "Reverse", "ToArray"};
+    const ast::Expr* e = peelTopCastBang(&sequence);
+    while (const auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+        const auto* callee =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        if (!callee || common::calleeMethodDecl(*call, ctx_) ||
+            std::find(std::begin(kKeepElements), std::end(kKeepElements),
+                      callee->member) == std::end(kKeepElements))
+            return nullptr;
+        e = peelTopCastBang(callee->target.get());
+    }
+    // A borrowing collection's elements are owned elsewhere (§36.4).
+    const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+    const bool owns =
+        t && ((t->kind == sema::TypeRef::Kind::InlineArray && t->arrayOwned) ||
+              (t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
+               isOwningTypeNameHead(t->headName())));
+    return owns ? e : nullptr;
+}
+
+bool MethodOwnership::nameCapturedSources(
+        const ast::LambdaExpr& lambda, const sema::Symbol* holder,
+        bool invokedNow, std::vector<LocalOwnership::HeldBorrow>& out) {
+    std::vector<const ast::IdentifierExpr*> names;
+    collectLambdaIdentifiers(lambda, names);
+    const auto* own = ctx_.lambdaParams(&lambda);
+    for (const ast::IdentifierExpr* id : names) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (own && std::find(own->begin(), own->end(), sym) != own->end())
+            continue;
+        if (sym && sym->decl &&
+            sym->decl->span.begin.offset >= lambda.span.begin.offset &&
+            sym->decl->span.begin.offset < lambda.span.end.offset)
+            continue;
+        if (dynamic_cast<const sema::TypeSymbol*>(sym) ||
+            dynamic_cast<const sema::EnumConstantSymbol*>(sym) ||
+            dynamic_cast<const sema::ChoiceCaseSymbol*>(sym))
+            continue;
+        if (!dynamic_cast<const sema::LocalSymbol*>(sym) &&
+            !dynamic_cast<const sema::ParameterSymbol*>(sym))
+            return false;
+        // A later step reads what the variable holds by then.
+        if (!invokedNow && scopedAssignedSyms_.count(sym)) return false;
+        if (!nameHeldSources(*id, holder, out)) return false;
+    }
+    return true;
+}
+
+bool MethodOwnership::nameHeldSources(
+        const ast::Expr& value, const sema::Symbol* holder,
+        std::vector<LocalOwnership::HeldBorrow>& out) {
+    const ast::Expr* read = peelTopCastBang(&value);
+    if (dynamic_cast<const ast::NullLiteralExpr*>(read)) return true;
+    if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(read))
+        return nameCapturedSources(*lambda, holder, /*invokedNow=*/false, out);
+    const auto allNamed = [&](const std::vector<ast::CallArgument>& args) {
+        return std::all_of(args.begin(), args.end(),
+                           [&](const ast::CallArgument& arg) {
+                               return arg.value && !arg.isDiscard &&
+                                      arg.modifier.empty() &&
+                                      nameHeldSources(*arg.value, holder, out);
+                           });
+    };
+    // A choice value holds what its payload does (§35.4).
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(read);
+    if (call && call->callee &&
+        dynamic_cast<sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*call->callee)))
+        return allNamed(call->args);
+    const sema::TypeRef* const type = ctx_.exprType(value);
+    // A `new R(args…)` of a positional record with no declared constructor holds
+    // what its arguments do (§9.7).
+    if (const auto* built = dynamic_cast<const ast::NewExpr*>(read);
+        built && type && type->kind == sema::TypeRef::Kind::Named &&
+        type->declaration && type->declaration->kind == ast::TypeDeclKind::Record) {
+        const auto components = sema::recordPositionalFieldSymbols(type->declaration);
+        if (components.empty() || components.size() != built->args.size())
+            return false;
+        for (const sema::Symbol* m : type->declaration->members)
+            if (dynamic_cast<const sema::ConstructorSymbol*>(m)) return false;
+        return allNamed(built->args);
+    }
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(read))
+        return nameReadSources(*name, holder, out) ||
+               (!usingPinTypeHoldsBorrow(type) &&
+                (!type || type->kind != sema::TypeRef::Kind::Function));
+    if (!type || type->kind == sema::TypeRef::Kind::Function) return false;
+    return !usingPinTypeHoldsBorrow(type) || nameReadSources(*read, holder, out);
+}
+
+bool MethodOwnership::nameReadSources(
+        const ast::Expr& value, const sema::Symbol* holder,
+        std::vector<LocalOwnership::HeldBorrow>& out) {
+    const ast::Expr* read = peelTopCastBang(&value);
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(read)) {
+        const sema::Symbol* sym = ctx_.exprSymbol(*name);
+        if (!sym || sym == holder) return false;
+        if (const ast::Expr* bound = atomClauseInitializer(sym))
+            return nameReadSources(*bound, holder, out);
+        if (const auto match = matchBindingScrutinee_.find(sym);
+            match != matchBindingScrutinee_.end())
+            return nameReadSources(*match->second, holder, out);
+        return collectHeldBorrowsOfLocalRead(*name, out);
+    }
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(read))
+        return member->target && nameReadSources(*member->target, holder, out);
+    if (const auto* member = dynamic_cast<const ast::NullCondMemberExpr*>(read))
+        return member->target && nameReadSources(*member->target, holder, out);
+    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(read)) {
+        if (!index->target) return false;
+        // What a user indexer returns is sourced at the receiver, and a slot of a
+        // local inline array carries the array's whole set (§15.1.2).
+        const sema::TypeRef* t = ctx_.exprType(*index->target);
+        const bool fromTarget =
+            (t && t->kind == sema::TypeRef::Kind::Named && t->declaration) ||
+            (isBorrowBearingInlineArray(t) &&
+             dynamic_cast<const ast::IdentifierExpr*>(
+                 peelTopCastBang(index->target.get())));
+        const ast::Expr* owner =
+            fromTarget ? index->target.get() : ownerOfElements(*index->target);
+        return owner && nameReadSources(*owner, holder, out);
+    }
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(read);
+    if (!call) {
+        // A join carries the union of its arms' sources (K7.2).
+        bool join = false;
+        bool named = true;
+        forEachValueArm(*read, [&](const ast::Expr& arm) {
+            if (&arm == read) return;
+            join = true;
+            named = named && nameHeldSources(arm, holder, out);
+        });
+        return join && named;
+    }
+    if (const ast::Expr& root = common::builderFluentRoot(*read, ctx_);
+        &root != read)
+        return nameReadSources(root, holder, out);
+    const auto* const callee =
+        dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+    const ast::MethodDecl* const method = common::calleeMethodDecl(*call, ctx_);
+    bool named = true;
+    if (!method) {
+        // §36.5, the function-value row: the captures and the arguments.
+        if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(
+                peelTopCastBang(call->callee.get()))) {
+            named = !ctx_.exprType(*call->callee)->funcReturnOwned &&
+                    nameCapturedSources(*lambda, holder, /*invokedNow=*/true, out);
+            for (const ast::CallArgument& arg : call->args)
+                named = named && arg.value && !arg.isDiscard &&
+                        nameHeldSources(*arg.value, holder, out);
+            return named;
+        }
+        static constexpr std::string_view kElement[] = {
+            "First", "FirstOrNull", "Last", "LastOrNull",
+            "Single", "SingleOrNull", "ElementAt"};
+        if (!callee || !callee->target ||
+            std::find(std::begin(kElement), std::end(kElement),
+                      callee->member) == std::end(kElement))
+            return false;
+        const ast::Expr* owner = ownerOfElements(*callee->target);
+        return owner && nameReadSources(*owner, holder, out);
+    }
+    if (forEachLentArgument(*call, [&](const ast::Expr& arg) {
+            named = named && nameHeldSources(arg, holder, out);
+        }))
+        return named;
+    // Row 5: the receiver and each argument whose parameter mentions `T`.
+    if (forEachBareReturnSource(*call, *method, [&](const ast::Expr* source,
+                                                    bool isReceiver) {
+            named = named && source &&
+                    (isReceiver ? nameReadSources(*source, holder, out)
+                                : nameHeldSources(*source, holder, out));
+        }))
+        return named;
+    return callee && callee->target && lendsFromReceiver(*method) &&
+           nameReadSources(*callee->target, holder, out);
 }
 
 void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
@@ -5021,17 +5224,22 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     if (hit == states_.end()) return;
     hit->second.heldBorrows.clear();
     hit->second.heldBorrowsInRecord = false;
+    hit->second.heldBorrowsNamed = false;
+    for (auto* wording :
+         {&heldBorrowMethodRefHolders_, &heldBorrowClosureHolders_,
+          &heldBorrowSpanHolders_, &heldBorrowMemberHolders_,
+          &heldBorrowFrameHolders_})
+        wording->erase(holder);
     // The holder borrows; it does not own. (An Owned-state local — a `new`,
     // a marked transfer — is a source, not a holder. The `using var` of a function
     // value is recorded as owned.)
-    if (hit->second.state != OwnershipState::Borrowed &&
-        !isFunctionTyped(*holder) && !isFrameValue(*init))
+    if (heldBorrowOpaqueSyms_.count(holder)) return;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(peelTopCastBang(init))) {
+        hit->second.heldBorrowsNamed = true;
         return;
-    // §28.2: "a holder re-bound to the variable's new value (`b := a;` after
-    // `a := new …;`) takes a fresh borrow". A holder that is an assignment
-    // target ANYWHERE in the body (an `out` / `ref` argument and a lambda body
-    // included — `scopedAssignedSyms_`) is not tracked at all.
-    if (scopedAssignedSyms_.count(holder) || heldBorrowOpaqueSyms_.count(holder))
+    }
+    if (hit->second.state != OwnershipState::Borrowed && !isBorrowPin(holder) &&
+        !isFunctionTyped(*holder) && !isFrameValue(*init))
         return;
     std::vector<LocalOwnership::HeldBorrow> out;
     bool inRecord = false;
@@ -5040,32 +5248,8 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     bool inSpan = false;
     bool inMember = false;
     bool inFrame = false;
-    const auto choiceConstruction = [&](const ast::Expr& value) {
-        const auto* call = dynamic_cast<const ast::CallExpr*>(&value);
-        return call && call->callee &&
-                       dynamic_cast<sema::ChoiceCaseSymbol*>(
-                           ctx_.exprSymbol(*call->callee))
-                   ? call
-                   : nullptr;
-    };
-    // False where `value` may carry a borrow the pass cannot name.
-    std::function<bool(const ast::Expr&)> nameHeldBorrowsOf =
-        [&](const ast::Expr& value) {
-        const ast::Expr* read = peelTopCastBang(&value);
-        if (dynamic_cast<const ast::NullLiteralExpr*>(read)) return true;
-        // A choice value holds what its payload does (§35.4).
-        if (const auto* built = choiceConstruction(*read))
-            return std::all_of(built->args.begin(), built->args.end(),
-                               [&](const ast::CallArgument& arg) {
-                                   return arg.value && nameHeldBorrowsOf(*arg.value);
-                               });
-        // A tracked local read — an owner or a holder. A local the pass does not
-        // track at all (a number, a string) carries no borrow when its type
-        // cannot hold one.
-        if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(read);
-            name && collectHeldBorrowsOfLocalRead(*name, out))
-            return true;
-        return !usingPinTypeHoldsBorrow(ctx_.exprType(value));
+    const auto nameHeldBorrowsOf = [&](const ast::Expr& value) {
+        return nameHeldSources(value, holder, out);
     };
     // A frame reads a variable that its callback captured at each step, so one
     // that is assigned anywhere is not named.
@@ -5079,30 +5263,9 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
                 return named;
             if (const auto* mref = boundMethodReferenceOverLocal(part))
                 return collectHeldBorrowsOfLocalRead(*mref, out);
-            if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(part)) {
-                std::vector<const ast::IdentifierExpr*> names;
-                collectLambdaIdentifiers(*lambda, names);
-                const auto* own = ctx_.lambdaParams(lambda);
-                for (const ast::IdentifierExpr* id : names) {
-                    sema::Symbol* sym = ctx_.exprSymbol(*id);
-                    if (own && std::find(own->begin(), own->end(), sym) != own->end())
-                        continue;
-                    if (sym && sym->decl &&
-                        sym->decl->span.begin.offset >= lambda->span.begin.offset &&
-                        sym->decl->span.begin.offset < lambda->span.end.offset)
-                        continue;
-                    if (dynamic_cast<const sema::TypeSymbol*>(sym) ||
-                        dynamic_cast<const sema::EnumConstantSymbol*>(sym) ||
-                        dynamic_cast<const sema::ChoiceCaseSymbol*>(sym))
-                        continue;
-                    if (!dynamic_cast<const sema::LocalSymbol*>(sym) &&
-                        !dynamic_cast<const sema::ParameterSymbol*>(sym))
-                        return false;
-                    if (scopedAssignedSyms_.count(sym) || !nameHeldBorrowsOf(*id))
-                        return false;
-                }
-                return true;
-            }
+            if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(part))
+                return nameCapturedSources(*lambda, holder, /*invokedNow=*/false,
+                                           out);
             return !dynamic_cast<const ast::MemberAccessExpr*>(part) &&
                    nameHeldBorrowsOf(*part);
         };
@@ -5110,27 +5273,23 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     // carries what each of them does (§36.5).
     const auto* const holderLocal = dynamic_cast<const sema::LocalSymbol*>(holder);
     const sema::TypeRef* initType = ctx_.exprType(*init);
-    bool lent = false;
-    bool lentNamed = true;
-    if (isBorrowBearingRecordOrSpan(initType) || isBorrowBearingChoiceHere(initType))
-        lent = forEachLentArgument(
-            *peelTopCastBang(init), [&](const ast::Expr& argument) {
-                const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(
-                    peelTopCastBang(&argument));
-                lentNamed =
-                    lentNamed &&
-                    (lambda ? collectHeldBorrowsOfClosureCaptures(*lambda, holder,
-                                                                  out)
-                            : nameHeldBorrowsOf(argument));
-            });
+    const ast::Expr* const top = peelTopCastBang(init);
+    const bool bearsBorrows =
+        isBorrowBearingRecordOrSpan(initType) || isBorrowBearingChoiceHere(initType);
+    const auto* const built = dynamic_cast<const ast::CallExpr*>(top);
+    const bool isConstruction =
+        built && built->callee &&
+        dynamic_cast<sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*built->callee));
     if (isFrameValue(*init)) {
         if (!nameFrameSourcesOf(*init)) return;
         inFrame = true;
-    } else if (lent) {
-        if (!lentNamed || heldBorrowMemberStoreRoots_.count(holder)) return;
-        inRecord = true;
-    } else if (choiceConstruction(*peelTopCastBang(init))) {
+    } else if (isConstruction) {
         if (!nameHeldBorrowsOf(*init)) return;
+        inRecord = true;
+    } else if (bearsBorrows && built && common::calleeMethodDecl(*built, ctx_)) {
+        // What a method lends carries what its sources do (§36.5).
+        if (heldBorrowMemberStoreRoots_.count(holder) || !nameHeldBorrowsOf(*init))
+            return;
         inRecord = true;
     } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
             peelTopCastBang(init))) {
@@ -5143,32 +5302,9 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
             inRecord = sit->second.heldBorrowsInRecord;
         inClosure = heldBorrowClosureHolders_.count(ctx_.exprSymbol(*id)) != 0;
         inSpan = heldBorrowSpanHolders_.count(ctx_.exprSymbol(*id)) != 0;
-    } else if (const ast::IdentifierExpr* root =
-                   receiverSourcedReadRoot(*init)) {
-        // The member read or call: `var v := a.F;`, `var v := a.Get();`.
-        if (ctx_.exprSymbol(*root) == holder) return;
-        if (!collectHeldBorrowsOfLocalRead(*root, out)) return;
-        inMember = true;
-    } else if (const ast::Expr* join = peelTopCastBang(init);
-               ctx_.exprType(*init) &&
-               isBorrowableOwnedSinkType(ctx_.exprType(*init)) &&
-               (dynamic_cast<const ast::ConditionalExpr*>(join) ||
-                dynamic_cast<const ast::CaseExpr*>(join) ||
-                dynamic_cast<const ast::BinaryExpr*>(join) ||
-                common::peelBindAtomToBody(join) != join)) {
-        // A join carries the union of its arms' sources (K7.2), so the holder is
-        // dead once every one of them is. An arm the pass cannot name leaves the
-        // holder untracked; `null` carries no borrow.
-        bool named = true;
-        forEachValueArm(*join, [&](const ast::Expr& arm) {
-            const ast::Expr* read = peelTopCastBang(&arm);
-            if (dynamic_cast<const ast::NullLiteralExpr*>(read)) return;
-            const auto* root = dynamic_cast<const ast::IdentifierExpr*>(read);
-            if (!root) root = receiverSourcedReadRoot(arm);
-            named = named && root && ctx_.exprSymbol(*root) != holder &&
-                    collectHeldBorrowsOfLocalRead(*root, out);
-        });
-        if (!named) return;
+    } else if (readLends(*init)) {
+        // What a read or a call lends, and the arms of a join (K7.2).
+        if (!nameHeldBorrowsOf(*init)) return;
         inMember = true;
     } else if (const auto* mref = boundMethodReferenceOverLocal(init)) {
         // The BOUND METHOD REFERENCE (§27.6): `var f := d.M;`. §27.6: "the
@@ -5224,9 +5360,6 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
         if (head != "Span" && head != "ReadOnlySpan" && head != "ArraySpan" &&
             head != "ReadOnlyArraySpan")
             return;
-        const auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
-            peelTopCastBang(cma->target.get()));
-        if (!rid || ctx_.exprSymbol(*rid) == holder) return;
         for (const auto& a : call->args) {
             if (!a.value || a.isDiscard || !a.modifier.empty()) return;
             const sema::TypeRef* at = ctx_.exprType(*a.value);
@@ -5234,7 +5367,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
                 usingPinTypeHoldsBorrow(at))
                 return;  // a borrow the pass cannot name: untracked
         }
-        if (!collectHeldBorrowsOfLocalRead(*rid, out)) return;
+        if (!nameReadSources(*cma->target, holder, out)) return;
         inSpan = true;
     } else if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                    peelTopCastBang(init))) {
@@ -5271,30 +5404,11 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
             return;  // a value component: the alias borrows nothing
         out = rit->second.heldBorrows;
     } else if (auto* ne = dynamic_cast<const ast::NewExpr*>(init)) {
-        // The borrow-bearing record (§9.7): `new R(args…)` of a POSITIONAL
-        // record with no declared constructor, so the value's components are
-        // exactly the arguments (a declared constructor could bind a component
-        // to something other than its argument, and the pass would then name a
-        // source set the value does not have).
-        if (heldBorrowMemberStoreRoots_.count(holder)) return;
-        const sema::TypeRef* rt = ctx_.exprType(*ne);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
-            rt->declaration->kind != ast::TypeDeclKind::Record)
+        // The borrow-bearing record (§9.7).
+        if (heldBorrowMemberStoreRoots_.count(holder) ||
+            !isBorrowBearingRecordOrSpan(ctx_.exprType(*ne)) ||
+            !nameHeldBorrowsOf(*ne))
             return;
-        if (!isBorrowBearingRecordOrSpan(rt)) return;
-        // Both facts are read off the SYMBOL, so an imported record — which
-        // has no `ast::TypeDecl` here — answers the same as a local one: the
-        // positional fields through `recordPositionalFieldSymbols`, a declared
-        // constructor as a `ConstructorSymbol` member.
-        const auto posFields =
-            sema::recordPositionalFieldSymbols(rt->declaration);
-        if (posFields.empty() || posFields.size() != ne->args.size()) return;
-        for (const sema::Symbol* m : rt->declaration->members)
-            if (dynamic_cast<const sema::ConstructorSymbol*>(m)) return;
-        for (const auto& a : ne->args) {
-            if (!a.value || a.isDiscard || !a.modifier.empty()) return;
-            if (!nameHeldBorrowsOf(*a.value)) return;
-        }
         inRecord = true;
     } else if (const auto* literal =
                    dynamic_cast<const ast::CollectionLiteralExpr*>(init);
@@ -5308,9 +5422,10 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     } else {
         return;
     }
-    if (out.empty()) return;
     for (const auto& hb : out)
         if (hb.source == holder) return;
+    hit->second.heldBorrowsNamed = true;
+    if (out.empty()) return;
     // `collectHeldBorrowsOfLocalRead` only reads `states_`, so `hit` is still
     // valid here.
     hit->second.heldBorrows = std::move(out);
@@ -5321,6 +5436,21 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     if (inMember) heldBorrowMemberHolders_.insert(holder);
     if (inFrame) heldBorrowFrameHolders_.insert(holder);
     anyHeldBorrows_ = true;
+}
+
+void MethodOwnership::rebindHeldBorrows(const ast::AssignmentStmt& as) {
+    const auto* target = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    if (!target) return;
+    sema::Symbol* const holder = ctx_.exprSymbol(*target);
+    const auto held = states_.find(holder);
+    if (held == states_.end()) return;
+    if (as.op == ":=") {
+        bindHeldBorrows(holder, as.value.get());
+        return;
+    }
+    held->second.heldBorrows.clear();
+    held->second.heldBorrowsInRecord = false;
+    held->second.heldBorrowsNamed = false;
 }
 
 // §28.2 / §28.3.8 (v0.357), #7441: see the declaration.
@@ -5382,6 +5512,8 @@ bool MethodOwnership::collectHeldBorrowsOfClosureCaptures(
         // A tracked holder: the closure borrows what it borrows.
         if (auto sit = states_.find(sym);
             sit != states_.end() && !sit->second.heldBorrows.empty()) {
+            // An assigned one is read as it is at the invocation.
+            if (scopedAssignedSyms_.count(sym)) return false;
             for (const auto& hb : sit->second.heldBorrows) add(hb);
             continue;
         }
@@ -5490,6 +5622,7 @@ void MethodOwnership::dropHeldBorrowsOnSourceStore(
         if (live) {
             lo.heldBorrows.clear();
             lo.heldBorrowsInRecord = false;
+            lo.heldBorrowsNamed = false;
         }
     }
 }
@@ -13497,7 +13630,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 isBorrowableOwnedSinkType(ctx_.exprType(rhs));
             if (!isAsync && !md->returnOwned && ma && ma->target &&
                 mayBorrow &&
-                methodReturnsOnlyReceiverSourcedBorrows(*md))
+                (lendsFromReceiver(*md) ||
+                 methodReturnsOnlyReceiverSourcedBorrows(*md)))
                 return borrowSourceForExpr(*ma->target);
             // fix #5254 (§28.3, v0.313): an interface-dispatched call whose
             // resolved callee is an abstract method (no body) cannot be proven
@@ -13645,6 +13779,9 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 // `MethodDecl` to read `owned` from), so the state check
                 // alone misses it; the class-instance twin is caught by the
                 // state. // per §28.3, §28.3.8, §28.3.9, stdlib §9.6
+                if (const ast::Expr* bound = atomClauseInitializer(sym);
+                    bound && !states_.count(sym))
+                    return borrowSourceForExpr(*bound);
                 // A slot read carries the array's whole set (§15.1.2).
                 if (isBorrowBearingInlineArray(symbolTypeRef(sym)))
                     return carriedSource(*sym, rhs.span.begin.offset);
@@ -23844,6 +23981,7 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
         struct HeldBorrowJoin {
             LocalOwnership& st;
             std::vector<LocalOwnership::HeldBorrow> merged;
+            bool named = false;
             bool inRecord = false;
             // K7.2: what the value borrows from on either path.
             std::vector<sema::Symbol*> sources;
@@ -23853,8 +23991,9 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
                 for (sema::Symbol* s : sources) st.addSource(s);
                 st.heldBorrowsInRecord = !merged.empty() && inRecord;
                 st.heldBorrows = std::move(merged);
+                st.heldBorrowsNamed = named;
             }
-        } heldBorrowJoin{st, {}, false, {}, o.storedSources};
+        } heldBorrowJoin{st, {}, false, false, {}, o.storedSources};
         heldBorrowJoin.stored.insert(heldBorrowJoin.stored.end(),
                                      st.storedSources.begin(),
                                      st.storedSources.end());
@@ -23865,30 +24004,44 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
                                           side->otherSources.begin(),
                                           side->otherSources.end());
         }
-        if (!st.heldBorrows.empty() &&
-            st.heldBorrows.size() == o.heldBorrows.size()) {
-            bool same = true;
-            for (std::size_t i = 0; i < st.heldBorrows.size(); ++i)
-                if (st.heldBorrows[i].source != o.heldBorrows[i].source) {
-                    same = false;
-                    break;
-                }
-            if (same) {
-                heldBorrowJoin.merged = st.heldBorrows;
-                for (std::size_t i = 0; i < heldBorrowJoin.merged.size(); ++i) {
-                    heldBorrowJoin.merged[i].disposed =
-                        st.heldBorrows[i].disposed && o.heldBorrows[i].disposed;
-                    // Both paths killed: the fact stands for both kills.
-                    if (heldBorrowJoin.merged[i].disposed) {
-                        heldBorrowJoin.merged[i].killLo = std::min(
-                            st.heldBorrows[i].killLo, o.heldBorrows[i].killLo);
-                        heldBorrowJoin.merged[i].killHi = std::max(
-                            st.heldBorrows[i].killHi, o.heldBorrows[i].killHi);
+        // The union of what the two paths hold (K7.2). A source is disposed
+        // after the join only if it is on both.
+        if (st.heldBorrowsNamed && o.heldBorrowsNamed) {
+            heldBorrowJoin.named = true;
+            const auto merge = [&](const LocalOwnership& mine,
+                                   const LocalOwnership& theirs,
+                                   const auto& theirStates) {
+                for (const LocalOwnership::HeldBorrow& hb : mine.heldBorrows) {
+                    const auto same = [&](const LocalOwnership::HeldBorrow& e) {
+                        return e.source == hb.source;
+                    };
+                    auto& merged = heldBorrowJoin.merged;
+                    if (std::any_of(merged.begin(), merged.end(), same)) continue;
+                    LocalOwnership::HeldBorrow joined = hb;
+                    bool theirsHold = false;
+                    for (const LocalOwnership* side : {&mine, &theirs})
+                        for (const auto& e : side->heldBorrows) {
+                            if (!same(e)) continue;
+                            theirsHold |= side == &theirs;
+                            joined.disposed = joined.disposed && e.disposed;
+                            // Both paths killed: the fact stands for both kills.
+                            joined.killLo = std::min(joined.killLo, e.killLo);
+                            joined.killHi = std::max(joined.killHi, e.killHi);
+                        }
+                    if (!theirsHold) {
+                        const auto source = theirStates.find(hb.source);
+                        joined.disposed =
+                            joined.disposed && source != theirStates.end() &&
+                            source->second.state == OwnershipState::Disposed &&
+                            source->second.explicitlyDisposed;
                     }
+                    merged.push_back(joined);
                 }
-                heldBorrowJoin.inRecord =
-                    st.heldBorrowsInRecord && o.heldBorrowsInRecord;
-            }
+            };
+            merge(st, o, other);
+            merge(o, st, into);
+            heldBorrowJoin.inRecord =
+                st.heldBorrowsInRecord || o.heldBorrowsInRecord;
         }
         if (st.state == o.state) {
             // §28.3 (#1626): preserve the maybe-consumed marker across a
@@ -25776,6 +25929,13 @@ void MethodOwnership::collectRecordBorrowRoots(
     // An enumerator carries what its call's receiver and plain arguments do (§39.4).
     if (forEachFramePart(*value, collect)) return;
     if (forEachLentArgument(*value, collect)) return;
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value))
+        if (const ast::MethodDecl* method = common::calleeMethodDecl(*call, ctx_);
+            method && forEachBareReturnSource(
+                          *call, *method, [&](const ast::Expr* source, bool) {
+                              if (source) collect(*source);
+                          }))
+            return;
     // An inline array carries what its elements do (§15.1.2).
     if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(value)) {
         for (const auto& element : literal->elements)
@@ -25819,6 +25979,11 @@ void MethodOwnership::collectRecordBorrowRoots(
                        call->callee.get());
                    read && read->target) {
             collect(*read->target);
+        } else {
+            forEachValueArm(*call->callee, [&](const ast::Expr& function) {
+                if (dynamic_cast<const ast::LambdaExpr*>(&function))
+                    collectRecordBorrowRoots(function, self, srcs);
+            });
         }
         for (const ast::CallArgument& arg : call->args)
             if (arg.value) collect(*arg.value);

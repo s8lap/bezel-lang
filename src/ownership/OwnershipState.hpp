@@ -461,6 +461,8 @@ struct LocalOwnership {
         std::uint32_t killHi = 0;
     };
     std::vector<HeldBorrow> heldBorrows;
+    // `heldBorrows` is the whole source set, which `null` leaves empty.
+    bool heldBorrowsNamed = false;
     // The holder is a borrow-bearing record VALUE (§9.7) rather than an alias
     // of the source — the diagnostic's wording only. // per §28.2, §9.7
     bool heldBorrowsInRecord = false;
