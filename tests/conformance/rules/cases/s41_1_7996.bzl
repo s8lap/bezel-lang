@@ -2,8 +2,7 @@
 //! doc: spec
 //! section: 41.1
 //! title: the entries of a fresh dictionary of arrays may not be kept
-//! rule: the element, key or value type, nullable or not, is an interface or a trivial-dispose
-//!   class (§37.8), `Object` included
+//! rule: A key-value pair is read as both.
 //! cites: 41.1, 9.7
 //! expect: reject
 //! diagnostic: temporary

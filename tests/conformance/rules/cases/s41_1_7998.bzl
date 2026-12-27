@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 41.1
 //! title: a copy of a fresh array over a class with a destructor is admitted
-//! rule: What a copy takes from any other borrowing-family temporary is sourced where its
+//! rule: What a copy takes from a borrowing-family temporary otherwise is sourced where its
 //!   elements came from.
 //! cites: 41.1, 15.4
 //! expect: run

@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 41.1
 //! title: the elements of a fresh array of Object may not be kept
-//! rule: the element, key or value type, nullable or not, is an interface or a trivial-dispose
-//!   class (§37.8), `Object` included
+//! rule: the type of what is read is an interface or a trivial-dispose class (§37.8), nullable
+//!   or not, `Object` included
 //! cites: 41.1, 15.4
 //! expect: reject
 //! diagnostic: temporary

@@ -2,9 +2,8 @@
 //! doc: spec
 //! section: 41.1
 //! title: a copy of an awaited array of arrays may not be kept
-//! rule: what is read from an unbound borrowing-family temporary, directly, through a span or a
-//!   `Keys` or `Values` view over it, or through one of its elements, is sourced at the
-//!   temporary where both of these hold
+//! rule: The result of an `await` whose task is an unbound temporary is read as such a
+//!   temporary, because it ends with the task (§30.5).
 //! cites: 41.1, 30.5
 //! expect: reject
 //! diagnostic: temporary
