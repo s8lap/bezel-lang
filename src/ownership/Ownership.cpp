@@ -13524,12 +13524,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     const bool isBinding =
                         dynamic_cast<sema::LocalSymbol*>(rsym) ||
                         dynamic_cast<sema::ParameterSymbol*>(rsym);
-                    bool rhsOwnedUnmarked = false;
-                    if (dynamic_cast<sema::LocalSymbol*>(rsym)) {
-                        if (LocalOwnership* rst = lookupStateFor(*bid))
-                            rhsOwnedUnmarked =
-                                rst->state == OwnershipState::Owned;
-                    }
+                    const bool rhsOwnedUnmarked = isBinding && namesOwnedBinding(*bid);
                     const bool rhsBorrow =
                         isBinding && !rhsOwnedUnmarked &&
                         ownedArgSourceIsBorrow(*bid);
@@ -19015,12 +19010,8 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                             const bool isBinding =
                                 dynamic_cast<sema::LocalSymbol*>(orsym) ||
                                 dynamic_cast<sema::ParameterSymbol*>(orsym);
-                            bool rhsOwnedUnmarked = false;
-                            if (dynamic_cast<sema::LocalSymbol*>(orsym)) {
-                                if (LocalOwnership* rst = lookupStateFor(*orid))
-                                    rhsOwnedUnmarked =
-                                        rst->state == OwnershipState::Owned;
-                            }
+                            const bool rhsOwnedUnmarked =
+                                isBinding && namesOwnedBinding(*orid);
                             const bool rhsBorrow =
                                 isBinding && !rhsOwnedUnmarked &&
                                 ownedArgSourceIsBorrow(*orid);

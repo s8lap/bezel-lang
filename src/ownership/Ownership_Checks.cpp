@@ -24847,6 +24847,15 @@ LocalOwnership* MethodOwnership::lookupStateFor(const ast::IdentifierExpr& id,
     return nullptr;
 }
 
+bool MethodOwnership::namesOwnedBinding(const ast::IdentifierExpr& id) {
+    if (const LocalOwnership* const st = lookupStateFor(id))
+        return st->state == OwnershipState::Owned;
+    // A lambda body has no state for the parameters it captures.
+    const auto* const parameter =
+        dynamic_cast<const sema::ParameterSymbol*>(ctx_.exprSymbol(id));
+    return parameter && parameter->modifier == "owned";
+}
+
 // fix #4246 (§28.3 / §28.6, v0.298): see IdentifierExpr::disposeReclaims-
 // ReassignedBorrow's field comment for the full rationale. Reads `states_`
 // (via `lookupState`, non-mutating) for `id`'s CURRENT classification at

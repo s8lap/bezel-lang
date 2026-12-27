@@ -7376,6 +7376,8 @@ private:
     // outer binding's.
     LocalOwnership* lookupStateFor(const ast::IdentifierExpr& id,
                                    sema::Symbol** keyOut = nullptr);
+    // An owned local or parameter, read without `move`. // per §36.3
+    bool namesOwnedBinding(const ast::IdentifierExpr& id);
 
     void markDisposedByName(std::string_view name, SourceLocation loc,
                             const ast::IdentifierExpr* id = nullptr);
