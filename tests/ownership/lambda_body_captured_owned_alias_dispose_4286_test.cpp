@@ -49,12 +49,8 @@
 //
 // SCOPE (LANE_RULES §6, deliberate, matching #4283's own fence): only the two
 // DECLARATION sites are widened. `handleAssignment` and the lambda-body
-// reassignment arm are left untouched — `fix #4272` (banked in this same
-// batch) added reassignment-axis rows (`y := h.item; y.Dispose();`, and its
-// lambda-body twin `axis_member_access_rebind_after_reclaim_no_crash_28_3`)
-// that deliberately pin the CURRENT accept-and-runtime-protected reassignment
-// behavior; widening the reassignment sites too would flip those rows to a
-// compile-time rejection.
+// reassignment arm were left untouched by it. #7097 closed that axis: `y :=
+// h.item; y.Dispose();` is refused in a method body and in a lambda body.
 //
 // DEFERRED: a captured `owned` PARAMETER (rather than a local) is a sibling
 // gap this fix does NOT close — `isOwnedTrackedLocalInEnclosingFrame` is
@@ -276,19 +272,12 @@ BEZEL_TEST(lambda_body_captured_owned_alias_dispose_4286,
     if (r.ran) BEZEL_EXPECT_EQ(r.exitCode, 0);
 }
 
-// The FENCED reassignment axis, one scope further in than the method-level
-// #4272 row: `y := h.item; y.Dispose();` inside a LAMBDA BODY, mirroring the
-// already-banked
-// `lambda_reassign_explicit_dispose_reclaimed_slot_4270.axis_member_access_rebind_after_reclaim_no_crash_28_3`.
-// This fix touches NEITHER `handleAssignment` NOR the lambda-body
-// reassignment arm, so this shape must stay compiling and runtime-protected
-// exactly as it already is. Loop-amplified, more modestly than the banked
-// row (which already carries the full 150-iteration measurement) — this row
-// exists so a reader of #4286's OWN test file sees the fence held, without
-// needing to cross-reference #4270/#4272.
+// The reassignment axis: `y := h.item; y.Dispose();` inside a LAMBDA BODY. `h.item` is a
+// plain field, so `y` holds a borrow at the call and is no owner (§37.3). The lambda-body
+// reassignment arm records that since #7097, as `handleAssignment` does for a method body.
 BEZEL_TEST(lambda_body_captured_owned_alias_dispose_4286,
-           fenced_member_access_reassignment_inside_lambda_stays_accepted_28_3) {
-    auto r = runAotChecked(
+           member_access_reassignment_inside_lambda_dispose_rejected_37_3) {
+    auto r = runAot(
         "module M; "
         "class Res "
         "  public tag: int; "
@@ -316,6 +305,6 @@ BEZEL_TEST(lambda_body_captured_owned_alias_dispose_4286,
         "  end; "
         "  return 0; "
         "end Main; end C;");
-    BEZEL_EXPECT_TRUE(r.ran);
-    if (r.ran) BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagContains(r, "cannot call `Dispose()` on `y`"));
 }

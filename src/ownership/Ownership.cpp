@@ -19198,6 +19198,11 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     // above (~line 9364) for why this line was missing.
                     st.disposeAliasSource =
                         (aliasSrc && aliasSrc != sym) ? aliasSrc : nullptr;
+                    // What lent the value, too. A path that leaves a `try` early may
+                    // skip this store, so there the older value counts as well.
+                    // per §37.3
+                    st.elementReadBorrow = initIsMoveBorrowBinding(*as->value) ||
+                                           (lambdaInTry_ && st.elementReadBorrow);
                     // fix #7092 (§28.3, §15.4, §28.6, v0.340): the same
                     // re-derivation for the "this local's current value is an
                     // OWNED collection LITERAL" fact — SET when the RHS is a
@@ -19246,6 +19251,9 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 for (auto& [sym, st] : states_) {
                     if (!refersTo(sym, *tid)) continue;
                     if (refuseBorrowAtOwnedState(*as, *tid, sym, st)) break;
+                    // It may keep the older value, or store what is lent. // per §37.3
+                    if (as->value && initIsMoveBorrowBinding(*as->value))
+                        st.elementReadBorrow = true;
                     if (st.state == OwnershipState::PolyNull) {
                         // The assignment provably occurs; mirror the `:=` path's
                         // bare-identifier arm (§28.3, §28.7). recordMovesIn
@@ -19908,6 +19916,11 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // records the exit state at the `return` itself, so the end-of-body
         // exit join cannot be trusted for this body — turn it off.
         if (trys->hasFinally) lambdaExitUncertain_ = true;
+        const struct InTry {
+            bool& flag;
+            const bool outer;
+            ~InTry() { flag = outer; }
+        } inTry{lambdaInTry_, std::exchange(lambdaInTry_, true)};
         BlockState savedTryStates = states_;
         for (const auto& bs : trys->body)
             if (bs) applyUsingVarBorrowPinInLambdaStmt(*bs);

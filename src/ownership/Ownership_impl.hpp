@@ -3487,6 +3487,8 @@ private:
     void checkLambdaBodyOwnedLocalsAtExit(const ast::LambdaExpr& lam);
     std::vector<BlockState> lambdaExitStates_;
     bool lambdaExitUncertain_ = false;
+    // Whether the walk of a lambda body is inside a `try` statement.
+    bool lambdaInTry_ = false;
     // fix #9016 (§28.3.10 *Owned local discharge requirement*, §28.3 K3.9,
     // §17.13, §28.9, v0.359): the LAMBDA BODY's per-path scope-end
     // auto-drop decision. A lambda body has no `endState` — the METHOD

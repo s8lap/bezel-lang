@@ -70,3 +70,24 @@ BEZEL_TEST(dispose_of_lent_local_7097, owned_value_after_a_borrow_is_kept_spec_3
                     "10\n"}}),
         std::string{});
 }
+
+// A lambda body follows each assignment as a method body does.
+BEZEL_TEST(dispose_of_lent_local_7097, lambda_local_is_judged_by_its_last_value_spec_37_3) {
+    const auto inLambda = [](const std::string& statements) {
+        return withoutOwn(program("for var i in 0..<50 do var f := lambda() => do var b: "
+                                  "Array<int>? := " +
+                                  statements + " b?.Dispose(); end; f(); end;"));
+    };
+    BEZEL_EXPECT_EQ(notRefused({{"borrow last", inLambda("null; b := h.V;")},
+                                {"getter last", inLambda("null; b := h.P;")},
+                                {"set where null", inLambda("null; b ??= h.V;")},
+                                {"throw skips the copy",
+                                 inLambda("h.V; try if i < 90 then throw new Exception(\"x\"); "
+                                          "end; b := null; b := [1]; catch Exception => "
+                                          "Console.Write(\"\"); end;")}},
+                               "cannot call `Dispose()` on `b`"),
+                    std::string{});
+    BEZEL_EXPECT_EQ(wrongRuns({{"copy", inLambda("h.V; b := null; b := h.V.ToArray();"), "10\n"},
+                               {"literal", inLambda("h.P; b := null; b := [1, 2];"), "10\n"}}),
+                    std::string{});
+}
