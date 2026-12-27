@@ -244,9 +244,11 @@ end C;
 )BZL", "200\n");
 }
 
-// ACCEPT: return Fresh().Append(..): the chain roots at a fresh owned producer.
-BEZEL_TEST(owned_return_builtin_class_borrow_7825, fluent_on_owned_call_root_accepted_spec_28_3) {
-    expectClean(R"BZL(
+// REJECT (#7627): "When a chain originates from a `new` expression or another owned
+// producer ... bound to a `var`, stored, returned, or passed to an `owned` parameter it is
+// rejected as a borrow of a temporary" (§37.3, v0.377). Both rows were accepted before.
+BEZEL_TEST(owned_return_builtin_class_borrow_7825, fluent_on_owned_call_root_rejected_spec_37_3) {
+    expectRejected(R"BZL(
 class C
   public static method Fresh(): owned StringBuilder
     return new StringBuilder("ab");
@@ -263,12 +265,12 @@ class C
     return 0;
   end Main;
 end C;
-)BZL", "300\n");
+)BZL", "over an unbound owned temporary receiver");
 }
 
-// ACCEPT: return new StringBuilder(..).Append(..).
-BEZEL_TEST(owned_return_builtin_class_borrow_7825, fluent_on_new_root_accepted_spec_28_3) {
-    expectClean(R"BZL(
+// REJECT (#7627): return new StringBuilder(..).Append(..).
+BEZEL_TEST(owned_return_builtin_class_borrow_7825, fluent_on_new_root_rejected_spec_37_3) {
+    expectRejected(R"BZL(
 class C
   public static method Mk(): owned StringBuilder
     return new StringBuilder("ab").Append("x");
@@ -282,7 +284,7 @@ class C
     return 0;
   end Main;
 end C;
-)BZL", "300\n");
+)BZL", "over an unbound owned temporary receiver");
 }
 
 // ACCEPT: a plain (non-owned) StringBuilder return of a borrowed field is still a legal borrow.

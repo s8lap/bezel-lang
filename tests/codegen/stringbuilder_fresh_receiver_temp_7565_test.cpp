@@ -147,14 +147,16 @@ BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
 // heap-use-after-free and the row fails.
 BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
            result_aliasing_the_builder_is_not_disposed_spec_28_3) {
-    // Run 50x under generated-code ASan: `b` is the chain's own builder.
+    // Run 50x under generated-code ASan: `b` is the chain's own builder, which has a
+    // name since #7627 (§37.3 refuses `var b` over a new one).
     JitResult r = runAotCheckedLenient(
         "module M;\n"
         "class C\n"
         "  public static method Main(): int\n"
         "    var tot := 0;\n"
         "    for var i in 0..<50 do\n"
-        "      var b := new StringBuilder(\"a\").Append(\"xy\");\n"
+        "      using var root := new StringBuilder(\"a\");\n"
+        "      var b := root.Append(\"xy\");\n"
         "      tot := tot + b.Length;\n"
         "      Console.WriteLine(new StringBuilder(\"w\").Append(\"v\"));\n"
         "    end;\n"

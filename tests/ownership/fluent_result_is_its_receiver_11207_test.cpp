@@ -57,11 +57,15 @@ BEZEL_TEST(fluent_result_is_its_receiver_11207, owned_location_is_refused_spec_3
          {"owned field", program("public method Z() Eat(F!.Append(\"x\")); end Z;",
                                  "using var p := new Program(); p.Z();")},
          {"collection", program("", "using var a := new OwningArray<StringBuilder>(); "
-                                    "a.Add(s.Append(\"x\"));")}},
+                                    "a.Add(s.Append(\"x\"));")},
+         {"new builder", program("", "Eat(new StringBuilder().Append(\"x\"));")}},
         "a borrow cannot be passed where an `owned` value is required");
     wrong += notRefused(
         {{"field", program("public method Z(s: StringBuilder) F := s.Append(\"x\"); end Z;",
-                           "using var p := new Program(); p.Z(s);")}},
+                           "using var p := new Program(); p.Z(s);")},
+         {"field, new builder", program("public method Z() F := new "
+                                        "StringBuilder().Append(\"x\"); end Z;",
+                                        "using var p := new Program(); p.Z();")}},
         "a borrow cannot be stored into an `owned` field");
     wrong += notRefused({{"local", program("", "var q := new StringBuilder(); q := "
                                                "s.Append(\"x\"); q.Dispose();")}},

@@ -7980,9 +7980,8 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
     if (usingVarInitIsRecognizedBorrow(value) ||
         (call && builtinCallResultIsStdlibBorrow(*call)))
         return ValueOwnership::Borrowed;
-    // A fluent chain is what its receiver is (#11207).
-    if (&common::builderFluentRoot(value, ctx_) != &value &&
-        callResultIsAnnouncedBorrow(value))
+    // A fluent member returns its receiver, which is a borrow of it (#11207).
+    if (&common::builderFluentRoot(value, ctx_) != &value)
         return ValueOwnership::Borrowed;
     if (const ValueOwnership state = producer();
         state == ValueOwnership::Owned)
@@ -9732,6 +9731,13 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
                     return r;
         return nullptr;
     }
+    // "When a chain originates from a `new` expression or another owned producer
+    // … bound to a `var`, stored, returned, or passed to an `owned` parameter it
+    // is rejected as a borrow of a temporary". // per §37.3, v0.377 (#7627)
+    if (const ast::Expr& root = common::builderFluentRoot(*p, ctx_);
+        &root != p && isUnboundProducerExpr(root) &&
+        producerState(root) == OwnershipState::Owned)
+        return p;
     // The result must carry a borrow — the same gate #7687 applies: a value,
     // `string` or runtime-managed result is row 7 (no borrow), and an `owned`
     // or mint-announcing result is a fresh value of its own (rows 1-3), which
