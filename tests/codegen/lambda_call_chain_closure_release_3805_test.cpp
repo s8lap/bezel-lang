@@ -44,6 +44,7 @@
 // LSan-undetectable to LSan's resolution floor.
 
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 #include <string>
@@ -136,40 +137,13 @@ BEZEL_TEST(codegen_lambda_call_chain_3805,
 }
 
 // ============================================================================
-// Row 3 (SOUNDNESS): `outer` is called TWICE, producing two independent
-// inner closures that share the SAME boxed cell for `a`. `inner2` ESCAPES
-// by being RETURNED from `Run` (a function-typed return — a genuine escape
-// per ClosureEscapeWalker's own rules); `inner1` does not (called locally,
-// only its int result used). Critically, the read through the escaped
-// closure happens in `Main`, STRICTLY AFTER `Run` has returned — i.e. after
-// the point where `Run`'s OWN scope-end disposal would run, if `a` were
-// (wrongly) admitted into cellFreeEligible_. This is what makes the row
-// able to actually FAIL: a row that reads the escaped closure from WITHIN
-// the same scope as `a`'s disposal can never observe a wrongly-freed cell,
-// because the read always precedes that scope's own epilogue (measured:
-// an earlier draft of this row read `escaped()` from inside the same
-// method as `a`, and PASSED even with the count guard forced true — see
-// the "guard-disabled" experiment recorded below).
-//
-// GUARD-DISABLED EXPERIMENT (performed once, by hand, to justify this row):
-// with `collectCellFreeEligible`'s `cew3805.calleeCallCount == 1` conjunct
-// temporarily forced to `true` (i.e. accepting on `!escaped` alone), this
-// exact program aborts under ASan — heap-use-after-free reading through
-// `escaped()`'s env after `Run`'s frame (and `a`'s wrongly-freed cell) is
-// gone. With the guard restored, the program runs cleanly: `a` stays in
-// the pre-existing conservative-leak classification, Cell.n == 2 (never
-// disposed), and reading through the still-live (leaked) cell via
-// `escaped()` is safe. This row is therefore guard-LOAD-BEARING, not
-// guard-invariant.
-//
-// Asserts: the program runs cleanly under ASan (no UAF) AND the arithmetic
-// values match reading the (leaked, not disposed) cells: n == 3
-// (Cell(1).V + Cell(2).V), Cell.n == 2. ⚠ AOT exit status truncates to 8
-// bits (LANE_RULES) — the packed encoding stays well under 256.
+// Row 3: `outer` is called twice, and `Run` returns the second closure, which reads `a`
+// after `Run` has disposed it. The result of `outer` borrows what `outer` captures
+// (§36.5), so the return is refused (§39.1, v0.377). Before, `a` leaked.
 // ============================================================================
 BEZEL_TEST(codegen_lambda_call_chain_3805,
-           forwarding_lambda_called_twice_one_escapes_no_uaf) {
-    std::string src =
+           forwarding_lambda_called_twice_one_escapes_rejected_spec_39_1) {
+    const std::string src =
         std::string(kCell) +
         "class C "
         "  public static method Run(): () -> int "
@@ -182,45 +156,22 @@ BEZEL_TEST(codegen_lambda_call_chain_3805,
         "  end Run; "
         "  public static method Main(): int "
         "    var escaped := C.Run(); "
-        "    var n: int := escaped(); "
-        "    return n * 50 + Cell.n; "
+        "    return escaped(); "
         "  end Main; "
         "end C;";
-    auto r = runAotCheckedLenient(src);
-    BEZEL_EXPECT_TRUE(r.ran);  // ASan would have aborted on a UAF
-    BEZEL_EXPECT_EQ(r.exitCode, 3 * 50 + 2);  // n=3, leak=2 -> 152
+    BEZEL_EXPECT_EQ(bezel::test::notRefused(
+                        {{"returned", src}},
+                        "returned `inner2` carries a borrow of `a`"),
+                    "");
 }
 
 // ============================================================================
-// Row 5 (UNDERCOUNT REGRESSION): `outer` is called twice, but the SECOND
-// call's callee is not a bare identifier — it is a `(if … then … else …)`
-// atom (grammar A.7 `IfExpr`, no `end` — §20: "the matching `)` closes the
-// atom; there is no `end`"; `ClosureEscapeWalker`'s `ConditionalExpr` arm
-// forwards `safeRead` unchanged into both branches, so `(if true then
-// outer else outer)()` is a safe, non-escaping read of `outer` by the
-// walker's own existing rules — exactly like a bare `outer()`). A counter
-// that only recognizes `isTargetIdent(call->callee)` never increments for
-// this call, so it would report `calleeCallCount == 1` (only the row's
-// first, bare-identifier call counted) even though `outer` is reachable
-// through TWO distinct call sites. Same escaping shape as row 3 (`inner2`
-// returned from `Run`, read from `Main` after `Run` has returned).
-//
-// Same GUARD-DISABLED-style justification as row 3, this time targeting
-// the UNDERCOUNT specifically rather than the count conjunct itself: with
-// `scanCalleePosition`'s if-expression recursion removed (reverting to a
-// bare `isTargetIdent(c->callee.get())` check, i.e. the pre-fix counter),
-// this program's `calleeCallCount` reads 1 (the conditional call is never
-// seen), the guard wrongly admits, and the run aborts under ASan on the
-// same heap-use-after-free as row 3. With the fix (recursing into both
-// branches of the if-expression atom), `calleeCallCount` correctly reads 3
-// for this program (1 from `inner1`'s bare call, 2 from BOTH branches of
-// `inner2`'s if-expression naming `outer` — conservative over-counting in
-// the safe direction, never under), the guard declines, and the run is
-// clean with the same conservative leak as row 3 (Cell.n == 2, n == 3).
+// Row 5: row 3 with an `if` atom as the second callee. Both arms name `outer`, so the
+// result borrows the same captures and the return is refused (§36.5, §39.1, v0.377).
 // ============================================================================
 BEZEL_TEST(codegen_lambda_call_chain_3805,
-           forwarding_lambda_called_via_if_expr_callee_no_uaf) {
-    std::string src =
+           forwarding_lambda_called_via_if_expr_callee_rejected_spec_39_1) {
+    const std::string src =
         std::string(kCell) +
         "class C "
         "  public static method Run(): () -> int "
@@ -233,13 +184,13 @@ BEZEL_TEST(codegen_lambda_call_chain_3805,
         "  end Run; "
         "  public static method Main(): int "
         "    var escaped := C.Run(); "
-        "    var n: int := escaped(); "
-        "    return n * 50 + Cell.n; "
+        "    return escaped(); "
         "  end Main; "
         "end C;";
-    auto r = runAotCheckedLenient(src);
-    BEZEL_EXPECT_TRUE(r.ran);  // ASan would have aborted on a UAF
-    BEZEL_EXPECT_EQ(r.exitCode, 3 * 50 + 2);  // n=3, leak=2 -> 152
+    BEZEL_EXPECT_EQ(bezel::test::notRefused(
+                        {{"returned", src}},
+                        "returned `inner2` carries a borrow of `a`"),
+                    "");
 }
 
 // ============================================================================

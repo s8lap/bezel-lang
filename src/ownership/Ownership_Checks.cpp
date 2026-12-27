@@ -1648,8 +1648,8 @@ void MethodOwnership::recordDischargeOperandMoves(const ast::Expr& e,
             for (const auto& [sym, st] : states_) {
                 const auto pre = before.find(sym);
                 const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
-                // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
                 const auto* ld =
+                    // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
                     ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
                 const char* kind = nullptr;
                 if (ld && !ls->isUsing && st.state == OwnershipState::MovedFrom &&
@@ -10467,8 +10467,8 @@ bool MethodOwnership::enumeratorOwnsElements(const ast::Expr& iterable) const {
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(made))
         if (const auto* local =
                 dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
-            // LOCALDECL-ONLY: §21.1 admits no `const` over an owned production.
             if (const auto* decl =
+                    // LOCALDECL-ONLY: §21.1 admits no `const` over an owned production.
                     dynamic_cast<const ast::LocalDecl*>(local->decl);
                 decl && decl->initializer)
                 made = peelTopCastBang(decl->initializer.get());

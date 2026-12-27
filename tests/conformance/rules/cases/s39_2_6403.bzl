@@ -1,8 +1,7 @@
 //! case: s39_2_6403
 //! doc: spec
 //! section: 39.2
-//! title: a holder that is set anew before each inner loop does not keep the collection that the
-//!   next round replaces
+//! title: a holder set anew before each inner loop does not keep the collection the next round replaces
 //! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 39.2, 41.1

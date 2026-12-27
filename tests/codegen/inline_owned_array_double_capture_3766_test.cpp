@@ -45,6 +45,7 @@
 // as Cell.n == 1000 (2 slots × 500 iterations).
 
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 #include <string>
@@ -209,34 +210,26 @@ BEZEL_TEST(codegen_inline_owned_3766,
 }
 
 // ============================================================================
-// Row 5 (SOUNDNESS, escaping-nested-lambda): if the fix were TOO aggressive
-// — reclassifying a nested lambda as non-escaping when it ACTUALLY escapes
-// the outer lambda — the captured cell would be freed too early while the
-// escaped lambda's env still holds it → use-after-free. This row exercises
-// that shape: `var h := lambda() => a[1]!.V` inside `g`'s body, where `h`
-// is RETURNED from `g` and stored in an outer var `escaped`. The outer's
-// `escaped()` is then called AFTER the array's scope ended — if the fix
-// were unsound, ASan would flag a freed-memory access on `escaped()`. With
-// the fix, ClosureEscapeWalker reports escaped=true, the reclassification
-// is skipped, and the conservative leak holds: both slots leak (Cell.n
-// == 2), and the read through `escaped()` sees the still-live cell. The
-// row asserts both: Cell.n == 2 (the leak, exit code) AND ran == true
-// (the program completed; ASan would have aborted a UAF on read).
+// Row 5 (escaping nested lambda): `h`, inside `g`'s body, reads `a`; `g` returns it and
+// `escaped` keeps it past the scope of `a`. The borrow outlives its source, so the
+// program is refused (§39.1, §36.5, v0.377). Before, both slots leaked.
 // ============================================================================
 BEZEL_TEST(codegen_inline_owned_3766,
-           escaped_nested_lambda_conservative_leak_no_uaf) {
-    auto r = runAotCheckedLenient(prog(
-        "var escaped: () -> int := lambda() => -1; "
-        "do "
-        "  var a: [2 owned]Cell? := [new Cell(1), new Cell(2)]; "
-        "  var g := lambda() => do "
-        "    var h := lambda() => a[1]!.V; "
-        "    return h; "
-        "  end; "
-        "  escaped := g(); "
-        "end; "
-        "var n: int := escaped(); "
-        "return n * 100 + Cell.n; "));  // n == 2 → exit 200 + 2 = 202
-    BEZEL_EXPECT_TRUE(r.ran);  // ASan would have aborted on a UAF
-    BEZEL_EXPECT_EQ(r.exitCode, 202);  // n == 2 (Cell.n == 2 conservative leak)
+           escaped_nested_lambda_rejected_spec_39_1) {
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused(
+            {{"escaped", prog(
+                "var escaped: () -> int := lambda() => -1; "
+                "do "
+                "  var a: [2 owned]Cell? := [new Cell(1), new Cell(2)]; "
+                "  var g := lambda() => do "
+                "    var h := lambda() => a[1]!.V; "
+                "    return h; "
+                "  end; "
+                "  escaped := g(); "
+                "end; "
+                "var n: int := escaped(); "
+                "return n * 100 + Cell.n; ")}},
+            "borrow held by `escaped` would outlive its source `a`"),
+        "");
 }

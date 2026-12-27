@@ -44,18 +44,15 @@ int run(const std::string& program) {
     return r.ran ? r.exitCode : -999;
 }
 
-// The exact #1261 repro: a generic-class method whose `() -> T` return captures
-// a class-typed argument; the result's field is read. Before the fix this
-// returned 0 (the field access failed to lower against the unresolved T).
-std::string classTypedProgram(int payloadVal, int expected) {
+// The #1261 repro: a generic-class method whose `() -> T` return captures its
+// argument; the result's component is read. Before the fix this returned 0 (the
+// access failed to lower against the unresolved T). The payload is a record: a
+// closure over a class-typed parameter may not leave the call (§39.1, v0.377).
+std::string recordTypedProgram(int payloadVal, int expected) {
     (void)expected;
     return std::string(
         "module M; "
-        "class Payload "
-        "  public _v: int := 0; "
-        "  public constructor(v: int) _v := v; end constructor; "
-        "  destructor end destructor; "
-        "end Payload; "
+        "record Payload(_v: int); "
         "class Wrapper<T> "
         "  public constructor() end constructor; "
         "  public method Lift(x: T): () -> T "
@@ -64,7 +61,7 @@ std::string classTypedProgram(int payloadVal, int expected) {
         "  destructor end destructor; "
         "end Wrapper; "
         "class C public static method Main(): int "
-        "  using var p := new Payload(") +
+        "  var p := new Payload(") +
         std::to_string(payloadVal) + "); "
         "  using var w := new Wrapper<Payload>(); "
         "  var f := w.Lift(p); "
@@ -76,15 +73,15 @@ std::string classTypedProgram(int payloadVal, int expected) {
 } // namespace
 
 // §14.1 / §27.5 — the headline #1261 case: `Wrapper<Payload>.Lift(p)` captures
-// a class-typed `T`, the closure returns it, and `result._v` reads the field.
+// a record-typed `T`, the closure returns it, and `result._v` reads the component.
 // Before the fix: 0 (unresolved inner T → member access did not lower).
-BEZEL_TEST(codegen_1261, lambda_generic_capture_class_t_spec_27_5_14_1) {
-    BEZEL_EXPECT_EQ(run(classTypedProgram(42, 42)), 42);
+BEZEL_TEST(codegen_1261, lambda_generic_capture_record_t_spec_27_5_14_1) {
+    BEZEL_EXPECT_EQ(run(recordTypedProgram(42, 42)), 42);
 }
 
 // §14.1 / §27.5 — a different field value guards against a hard-coded result.
-BEZEL_TEST(codegen_1261, lambda_generic_capture_class_t_alt_value_spec_27_5_14_1) {
-    BEZEL_EXPECT_EQ(run(classTypedProgram(99, 99)), 99);
+BEZEL_TEST(codegen_1261, lambda_generic_capture_record_t_alt_value_spec_27_5_14_1) {
+    BEZEL_EXPECT_EQ(run(recordTypedProgram(99, 99)), 99);
 }
 
 // §14.1 control — value-type T (int): `Wrapper<int>.Lift(42)` capturing+returning
@@ -113,11 +110,8 @@ BEZEL_TEST(codegen_1261, lambda_generic_capture_value_t_control_spec_14_1) {
 BEZEL_TEST(codegen_1261, lambda_generic_capture_method_call_spec_27_5_14_1) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "class Payload "
-        "  public _v: int := 0; "
-        "  public constructor(v: int) _v := v; end constructor; "
-        "  public method GetV(): int return _v; end GetV; "
-        "  destructor end destructor; "
+        "record Payload(_v: int) "
+        "  public method GetV(): int => _v; "
         "end Payload; "
         "class Wrapper<T> "
         "  public constructor() end constructor; "
@@ -127,7 +121,7 @@ BEZEL_TEST(codegen_1261, lambda_generic_capture_method_call_spec_27_5_14_1) {
         "  destructor end destructor; "
         "end Wrapper; "
         "class C public static method Main(): int "
-        "  using var p := new Payload(42); "
+        "  var p := new Payload(42); "
         "  using var w := new Wrapper<Payload>(); "
         "  var f := w.Lift(p); "
         "  var result := f(); "
@@ -163,15 +157,11 @@ BEZEL_TEST(codegen_1261, lambda_generic_funcparam_funcret_spec_27_14_1) {
 }
 
 // §14.1 — multi-param generic `Pair<A, B>` returning `() -> B`: the NON-first
-// type parameter (B) must substitute to the concrete class type.
+// type parameter (B) must substitute to the concrete type.
 BEZEL_TEST(codegen_1261, lambda_generic_second_param_spec_14_1) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "class Payload "
-        "  public _v: int := 0; "
-        "  public constructor(v: int) _v := v; end constructor; "
-        "  destructor end destructor; "
-        "end Payload; "
+        "record Payload(_v: int); "
         "class Pair<A, B> "
         "  public constructor() end constructor; "
         "  public method SecondGetter(b: B): () -> B "
@@ -180,9 +170,8 @@ BEZEL_TEST(codegen_1261, lambda_generic_second_param_spec_14_1) {
         "  destructor end destructor; "
         "end Pair; "
         "class C public static method Main(): int "
-        "  using var p := new Payload(77); "
         "  using var pr := new Pair<int, Payload>(); "
-        "  var f := pr.SecondGetter(p); "
+        "  var f := pr.SecondGetter(new Payload(77)); "
         "  var result := f(); "
         "  return result._v; "
         "end Main; end C;"), 77);

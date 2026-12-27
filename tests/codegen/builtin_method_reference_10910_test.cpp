@@ -478,11 +478,12 @@ BEZEL_TEST(codegen_builtin_method_reference_10910,
 }
 
 // narrow #10910: a reference is refused where it is formed when its receiver is
-// read through a loop variable or a captured view, when the receiver is no
-// binding, and when the reference is the value of a conditional arm. Each of
-// these was accepted and lowered to nothing.
+// read through a captured view, when the receiver is no binding, and when the
+// reference is the value of a conditional arm. Each of these was accepted and
+// lowered to nothing. A loop variable is a borrow of its element (§39.1, #11398),
+// so a reference through one is formed.
 BEZEL_TEST(codegen_builtin_method_reference_10910,
-           reference_through_a_loop_or_captured_view_refused_spec_27_6) {
+           reference_through_a_loop_or_captured_view_spec_27_6) {
     const auto view = [](const std::string& body, const std::string& name) {
         return firstError(
                    "    using var c := new CancellationTokenSource();\n"
@@ -491,9 +492,12 @@ BEZEL_TEST(codegen_builtin_method_reference_10910,
                    .find("a reference to a built-in type's method through `" +
                          name + "` is not yet supported") != std::string::npos;
     };
-    BEZEL_EXPECT_TRUE(
-        view("    for var d in xs do var f: () -> () := d.Cancel; end for;\n",
-             "d"));
+    BEZEL_EXPECT_EQ(
+        run("    using var xs := new OwningArray<CancellationTokenSource>();\n"
+            "    xs.Add(new CancellationTokenSource());\n"
+            "    for var d in xs do var f: () -> () := d.Cancel; f(); end for;\n"
+            "    Console.WriteLine(xs[0].IsCancellationRequested);\n"),
+        "True\n");
     BEZEL_EXPECT_TRUE(
         view("    var d := c; var g := lambda() => do\n"
              "      var f: () -> () := d.Cancel; f(); end;\n",

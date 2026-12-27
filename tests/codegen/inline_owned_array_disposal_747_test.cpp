@@ -224,20 +224,19 @@ BEZEL_TEST(codegen_inline_owned_747, captured_array_null_slot_skipped_782) {
         "return Cell.n;")), 0);  // the one Cell disposed; null slot a no-op
 }
 
-// #782 (soundness boundary): an ESCAPING closure captures the array (stored in an
-// outer var that outlives the do-block). The array is NOT in cellFreeEligible_,
-// so it is NOT disposed at scope end (the escaped closure still references it) —
-// a conservative leak (counter 2), NEVER a use-after-free / double-free (which
-// would drive the live counter negative). The escaped closure reads valid memory.
-BEZEL_TEST(codegen_inline_owned_747, captured_array_escaping_not_disposed_782) {
-    BEZEL_EXPECT_EQ(run(prog(
+// #782 (soundness boundary): an ESCAPING closure over the array (stored in an outer
+// closure variable) outlives the slots that it reads, so it is refused (§39.1, v0.377).
+// Before that rule the slots were leaked.
+BEZEL_TEST(codegen_inline_owned_747, captured_array_escaping_rejected_782_spec_39_1) {
+    BEZEL_EXPECT_TRUE(rejectedWith(prog(
         "var captured: () -> int := lambda() => 0; "
         "do "
         "  var a: [2 owned]Cell? := [new Cell(1), new Cell(2)]; "
         "  captured := lambda() => a.Length; "
         "end; "
         "var n := captured(); "
-        "return Cell.n;")), 2);  // leaked (escaping), no double-free
+        "return Cell.n;"),
+        "closure capturing `a` is assigned to `captured`, which outlives it"));
 }
 
 // #806 (fixed): the array is declared inside a LOOP body and captured by a

@@ -121,24 +121,23 @@ BEZEL_TEST(codegen_string_optional_hole_borrow_5291,
     }
 }
 
-// #5291: chain `a?.b?.c` (runL: the `move`d nullable-class field leaks with no
-// hole at all, a separate defect).
+// #5291: chain `a?.b?.c`.
 BEZEL_TEST(codegen_string_optional_hole_borrow_5291,
            safe_nav_chain_hole_spec_18_5_28_9) {
     for (std::string ty : {"string?", "string"}) {
-        BEZEL_EXPECT_EQ(runL(prog(
+        BEZEL_EXPECT_EQ(runC(prog(
             "public class Leaf "
             "  public property C: " + ty + "; "
             "  public constructor() " + init(ty, "C") + " end constructor; "
             "end Leaf; "
             "public class Mid "
-            "  public property B: Leaf?; "
+            "  public owned B: Leaf?; "
             "  public constructor() end constructor; "
             "end Mid; ",
             "      var leaf := new Leaf(); "
             "      leaf.C := \"w\" + i.ToString(); "
             "      using var mid := new Mid(); "
-            "      mid.B := move leaf; "
+            "      mid.B := leaf; "
             "      var a: Mid? := mid; "
             "      var s := $\"{a?.B?.C}-x\"; "
             "      t := t + s.Length + (mid.B?.C ?? \"\").Length; ")),
