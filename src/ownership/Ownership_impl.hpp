@@ -8715,6 +8715,8 @@ private:
     // the local auto-drop obligation; that exclusion does not apply here).
     // // per §28.3
     bool isUnboundOwnedTempArg(const ast::Expr& arg);
+    // Or a call that lends such an argument on, at a bare type parameter (§36.6).
+    bool lendsUnboundTemporary(const ast::Expr& value);
 
     // True when argument `pos` of the deferred-activation call `ce` sits at a
     // PLAIN (non-`owned`) reference-typed parameter of a USER method/ctor — the

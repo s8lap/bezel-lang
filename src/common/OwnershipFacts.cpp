@@ -1368,7 +1368,8 @@ bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
     const ast::Expr* value = throughForceUnwrap(&e);
     if (const auto* read = dynamic_cast<const ast::IndexExpr*>(value)) {
         const sema::TypeRef* source = ctx.exprType(*read->target);
-        return source && !source->declaration && !ctx.exprSymbol(*read);
+        return source && !source->declaration && !ctx.exprSymbol(*read) &&
+               !isBuiltinArrayRangeSliceIndex(*read, ctx);
     }
     const ast::Expr* first = nullptr;
     const ast::Expr* second = nullptr;

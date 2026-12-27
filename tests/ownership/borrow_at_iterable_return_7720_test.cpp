@@ -127,8 +127,11 @@ BEZEL_TEST(borrow_at_iterable_return_7720, call_that_announces_nothing_lends_spe
           "g.Current; end;",
           "var s := new Stack<IEnumerable<int>>(); s.Push(e); for var x in s.Peek()" + loop,
           "var d := new Dictionary<int, IEnumerable<int>>(); d[1] := e; for var x in "
-          "d.GetOrNull(1)!" + loop}) {
-        const auto r = runAotChecked(program("", body + " sum := sum + e.Count() - 3;"));
+          "d.GetOrNull(1)!" + loop,
+          "for var x in Program.Id(Program.G()).Where(lambda(z) => z > 0)" + loop}) {
+        const auto r = runAotChecked(program(
+            "static method G(): IEnumerable<int> yield return 2; yield return 4; end G;",
+            body + " sum := sum + e.Count() - 3;"));
         if (checkedToolchainSkipped(r) || r.exitCode != 0 || r.stdoutText != "300 3\n")
             wrong += body + " " + r.stdoutText + "; ";
     }

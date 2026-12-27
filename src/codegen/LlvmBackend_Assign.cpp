@@ -22710,6 +22710,26 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     buildCollectionTempDisposal(cslot, at));
             }
         }
+        // §36.6 *Calls mint*, clause 8: `Id(Make())` lends the temporary it was given,
+        // so whoever reads the result leaves it alone, and it is released here. #7720
+        const auto* const lender = dynamic_cast<const ast::MethodDecl*>(argBoxCallee);
+        const sema::TypeRef* const lent =
+            lender && lender->returnType ? ctx_.resolvedType(*lender->returnType) : nullptr;
+        if (av && lent && lent->isResolvedTypeParam() && params[idx].modifier.empty() &&
+            !argWrapperMinted && !disposeStack_.empty() && v->getType()->isPointerTy() &&
+            dynamic_cast<const ast::CallExpr*>(peelForInSourceBang(av)) &&
+            isVtableBackedIEnumerableType(ctx_.exprType(*av)) &&
+            !common::lendsIterable(*av, ctx_) &&
+            // A query beside it makes the result one, which its reader takes.
+            std::none_of(args.begin(), args.end(), [&](const ast::CallArgument& other) {
+                return isLazyEnumerableType(ctx_.exprType(*other.value));
+            })) {
+            llvm::AllocaInst* const slot = allocCleanupSlot();
+            builder_.CreateStore(v, slot);
+            Disposal frame{slot, nullptr};
+            frame.iterEnumDispose = true;
+            disposeStack_.back().push_back(frame);
+        }
         // fix #7278 (§28.3.11 *Unbound owned temporaries*, stdlib §9.6,
         // v0.355): an UNBOUND fresh `owned Array<T>` call result at a
         // non-`owned` parameter — `CountC(t.ToCharArray())`,

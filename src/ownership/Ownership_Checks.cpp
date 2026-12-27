@@ -34529,6 +34529,23 @@ bool MethodOwnership::isUnboundOwnedTempArg(const ast::Expr& arg) {
            isBorrowableType(ctx_.exprType(arg));
 }
 
+// §36.6 *Calls mint*, clause 8: `Id(Make())` lends the temporary it was given.
+bool MethodOwnership::lendsUnboundTemporary(const ast::Expr& value) {
+    if (isUnboundOwnedTempArg(value)) return true;
+    const ast::Expr* core = &value;
+    while (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(core))
+        core = bang->operand.get();
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(core);
+    if (!call || !isDeferredActivationCallResult(*call) ||
+        !common::lendsIterable(*call, ctx_))
+        return false;
+    for (std::size_t i = 0; i < call->args.size(); ++i)
+        if (call->args[i].value && deferredActivationArgIsPlainRefParam(*call, i) &&
+            lendsUnboundTemporary(*call->args[i].value))
+            return true;
+    return false;
+}
+
 // #1526 (§28.3): true when argument `pos` of the deferred-activation call `ce`
 // flows into a PLAIN (non-`owned`) reference-typed parameter of a USER method
 // or constructor — the ONLY positions whose borrow the returned frame can hold
@@ -35471,7 +35488,7 @@ void MethodOwnership::checkDeferredActivationTempSitesExpr(const ast::Expr& e,
                     ++pos;
                     continue;
                 }
-                if (!isUnboundOwnedTempArg(*a.value)) { ++pos; continue; }
+                if (!lendsUnboundTemporary(*a.value)) { ++pos; continue; }
                 report(
                     Severity::Error, a.value->span.begin,
                     "an unbound owned temporary passed as a plain argument "
