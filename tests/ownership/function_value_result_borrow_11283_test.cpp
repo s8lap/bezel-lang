@@ -81,11 +81,21 @@ public record Sq(S: int): IShape
 end Sq;
 public class Make
   public static method Lam(): () -> IShape => lambda() => new Sq(3);
+  public method Own(): () -> IShape => lambda() => new Sq(3);
+  public static method Named(): () -> IShape
+    return lambda() => do var z: IShape := new Sq(3); return z; end;
+  end Named;
+  public static method Rec(n: int): () -> IShape
+    if n > 0 then return Rec(n - 1); end;
+    return lambda() => new Sq(3);
+  end Rec;
 end Make;)";
     std::string wrong;
     for (const std::string function :
          {"var h: () -> IShape := lambda() => do var k := new Sq(3); return k; end;",
-          "var h := Make.Lam();"}) {
+          "var h := Make.Lam();", "using var m := new Make(); var h := m.Own();",
+          "var h := Make.Named();", "var h := Make.Rec(2);",
+          "const h: () -> IShape := lambda() => new Sq(3);"}) {
         const auto r = bezel::test::runAotChecked(
             program("var t := 0; for var i in 0..<50 do " + function +
                         " using var x: IShape := h(); t := t + x.Area(); end; "

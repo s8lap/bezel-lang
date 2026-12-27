@@ -15775,6 +15775,113 @@ static void collectAssignedLocalDeclsDeep(
     walkList(stmts);
 }
 
+// What a body gives back: its expression, or the value of each `return`.
+static std::vector<const ast::Expr*> returnedValues(
+    const ast::Expr* exprBody, const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+    std::vector<const ast::Expr*> values;
+    if (exprBody) values.push_back(exprBody);
+    for (const auto& s : stmts)
+        if (s)
+            forEachNestedStmt(*s, [&](const ast::Stmt& part) {
+                if (const auto* ret = dynamic_cast<const ast::ReturnStmt*>(&part))
+                    values.push_back(ret->value.get());
+            });
+    return values;
+}
+
+bool MethodOwnership::lambdasCalled(const ast::Expr* callee, CalledLambdas& called,
+                                    const std::set<const ast::Node*>* assigned) const {
+    const ast::Expr* const value = callee ? peelTopCastBang(callee) : nullptr;
+    if (!value) return false;
+    const auto allFrom = [&](const std::vector<const ast::Expr*>& values,
+                             const std::set<const ast::Node*>* assignedThere) {
+        return !values.empty() &&
+               std::all_of(values.begin(), values.end(), [&](const ast::Expr* v) {
+                   return lambdasCalled(v, called, assignedThere);
+               });
+    };
+    if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(value)) {
+        called.found.push_back(lam);
+        return true;
+    }
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+        if (isFunctionValueCall(*call)) {
+            CalledLambdas makers{{}, called.entered};
+            return lambdasCalled(call->callee.get(), makers, assigned) &&
+                   std::all_of(makers.found.begin(), makers.found.end(),
+                               [&](const ast::LambdaExpr* maker) {
+                                   return allFrom(returnedValues(maker->exprBody.get(),
+                                                                 maker->stmts),
+                                                  assigned);
+                               });
+        }
+        const ast::MethodDecl* const maker = common::calleeMethodDecl(*call, ctx_);
+        // A member of an interface may be implemented elsewhere.
+        const auto* const member =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        const sema::TypeRef* const receiver =
+            member && member->target ? ctx_.exprType(*member->target) : nullptr;
+        if (receiver && receiver->declaration &&
+            receiver->declaration->kind == ast::TypeDeclKind::Interface)
+            return false;
+        if (!maker || std::any_of(maker->modifiers.begin(), maker->modifiers.end(),
+                                  [](std::string_view m) {
+                                      return m == "virtual" || m == "override" ||
+                                             m == "abstract";
+                                  }))
+            return false;
+        // A recursive call gives what the other returns give.
+        if (!called.entered.insert(maker).second) return true;
+        std::set<const ast::Node*> assignedThere;
+        collectAssignedLocalDeclsDeep(maker->stmts, ctx_, assignedThere);
+        return allFrom(returnedValues(maker->exprBody.get(), maker->stmts),
+                       &assignedThere);
+    }
+    const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(value);
+    sema::Symbol* const held = id ? ctx_.exprSymbol(*id) : nullptr;
+    if (!held || (assigned ? assigned->count(held->decl) != 0
+                           : scopedAssignedSyms_.count(held) != 0))
+        return false;
+    return lambdasCalled(initializerOf(held), called, assigned);
+}
+
+bool MethodOwnership::functionValueBoxesItsResult(const ast::Expr& callee) const {
+    CalledLambdas called;
+    if (!lambdasCalled(&callee, called, nullptr) || called.found.empty()) return false;
+    return std::all_of(
+        called.found.begin(), called.found.end(), [&](const ast::LambdaExpr* lam) {
+            std::set<const ast::Node*> assigned;
+            collectAssignedLocalDeclsDeep(lam->stmts, ctx_, assigned);
+            const std::function<bool(const ast::Expr*)> boxed =
+                [&](const ast::Expr* value) {
+                    const sema::TypeRef* const type =
+                        value ? ctx_.exprType(*value) : nullptr;
+                    if (type && type->kind == sema::TypeRef::Kind::Named &&
+                        type->declaration &&
+                        type->declaration->kind != ast::TypeDeclKind::Class &&
+                        type->declaration->kind != ast::TypeDeclKind::Interface)
+                        return true;
+                    // `var z: IShape := new Sq(3); return z;` gives its box away.
+                    const auto* const id =
+                        dynamic_cast<const ast::IdentifierExpr*>(value);
+                    const sema::Symbol* const held = id ? ctx_.exprSymbol(*id) : nullptr;
+                    if (!held || assigned.count(held->decl)) return false;
+                    bool own = false;
+                    for (const auto& s : lam->stmts)
+                        if (s)
+                            forEachNestedStmt(*s, [&](const ast::Stmt& part) {
+                                own = own || &part == held->decl;
+                            });
+                    return own && boxed(initializerOf(held));
+                };
+            auto values = returnedValues(lam->exprBody.get(), lam->stmts);
+            std::erase_if(values, [](const ast::Expr* v) {
+                return dynamic_cast<const ast::NullLiteralExpr*>(v);
+            });
+            return !values.empty() && std::all_of(values.begin(), values.end(), boxed);
+        });
+}
+
 // fix #4720 (§28.3 K8.3/K8.4, §35.5, v0.307): see the declarations in
 // Ownership_impl.hpp.
 //
