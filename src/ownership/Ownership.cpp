@@ -12391,6 +12391,23 @@ void MethodOwnership::refuseStoreFromTemporary(const ast::AssignmentStmt& as,
     if (!borrowAlreadyFlagged) refuseFreshStoreThatLends(as);
 }
 
+// Does a read of this binding carry a classification, so that §36.3's state match
+// applies to it? An `Object` local may hold a box, which carries none: only what the
+// local is known to hold decides. A parameter is a borrowed-state binding.
+// // per §36.3, v0.377 (#8342)
+bool MethodOwnership::holdsClassifiedValue(const ast::IdentifierExpr& read) {
+    const sema::TypeRef* t = ctx_.exprType(read);
+    if (isBorrowableOwnedSinkType(t)) return true;
+    if (!t || t->kind != sema::TypeRef::Kind::Primitive ||
+        t->primitive != sema::PrimitiveType::Object)
+        return false;
+    if (dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(read))) return true;
+    const LocalOwnership* st = lookupStateFor(read);
+    return st && (st->state == OwnershipState::Owned ||
+                  (st->state == OwnershipState::Borrowed &&
+                   (st->source || st->holdsLoan)));
+}
+
 void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // Slice O4: `x := EXPR` where x is a tracked local updates x's
     // state to match the producer of EXPR.
@@ -13435,7 +13452,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 const auto* bid = dynamic_cast<const ast::IdentifierExpr*>(
                     lookThroughForceUnwrap(common::peelBindAtomToBody(rhs)));
                 if (!selfRead && !moveOnlyTarget && bid &&
-                    isBorrowableOwnedSinkType(ctx_.exprType(*bid))) {
+                    holdsClassifiedValue(*bid)) {
                     sema::Symbol* rsym = ctx_.exprSymbol(*bid);
                     const bool isBinding =
                         dynamic_cast<sema::LocalSymbol*>(rsym) ||
@@ -18911,7 +18928,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                             !(old && old->isUsing) &&
                             !common::isMoveOnlyValueType(ctx_.exprType(*tid), ctx_,
                                                          moKind2) &&
-                            isBorrowableOwnedSinkType(ctx_.exprType(*orid))) {
+                            holdsClassifiedValue(*orid)) {
                             sema::Symbol* orsym = ctx_.exprSymbol(*orid);
                             const bool isBinding =
                                 dynamic_cast<sema::LocalSymbol*>(orsym) ||

@@ -3148,6 +3148,8 @@ private:
     bool heldBorrowKillPrecedesFinally(const LocalOwnership::HeldBorrow& hb,
                                        std::uint32_t useOffset) const;
 
+    // §36.3: is what this binding holds subject to the state match (#8342)?
+    bool holdsClassifiedValue(const ast::IdentifierExpr& read);
     void handleAssignment(const ast::AssignmentStmt& as);
     // fix #8935 (§28.3.7, v0.359): the `move`-marker-on-an-owned-field-store
     // spelling error. Shared by visitStmt (method bodies) and
