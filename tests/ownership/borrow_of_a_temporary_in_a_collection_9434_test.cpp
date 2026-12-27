@@ -11,6 +11,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
@@ -72,4 +73,18 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, copy_or_query_is_refused_
                                         "1);")}},
         "this query reads a temporary collection");
     BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// K8.4: a literal that is an argument of a plain parameter ends with the same full
+// expression as the temporary. A generic call lends what it is given (§36.5, row 5).
+BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, argument_literal_is_kept_spec_k8_4) {
+    const std::string members =
+        "static method Same<T>(x: T): T => x; static method Total(xs: Array<Item>): int => "
+        "xs[0].N; static method Size(xs: Set<Item>): int => xs.Count;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"array", program("Console.WriteLine(Total([Same<Item>(new Item())]));",
+                                     members), "7\n0\n"},
+                   {"set", program("Console.WriteLine(Size([Same<Item>(new Item())]));", members),
+                    "1\n0\n"}}),
+        std::string());
 }

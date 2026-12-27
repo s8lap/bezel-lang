@@ -1681,6 +1681,9 @@ public:
     const ast::Expr* builtinMemberReceiver(const ast::Expr& e) const;
     // Is `e` an owned built-in collection that no name holds?
     bool isUnboundOwnedCollection(const ast::Expr& e);
+    // The sequence whose elements `e` yields unchanged: `xs` for
+    // `xs.Where(p).ToArray()`, and `e` itself for anything else.
+    const ast::Expr& elementsPassedOnFrom(const ast::Expr& e) const;
     // Are the elements read from `e` borrows of what such a collection owns?
     bool lendsElementsOfTemporary(const ast::Expr& e);
     // Does the value of `e` outlive such a collection that it depends on: a lazy
@@ -3941,6 +3944,11 @@ private:
     bool disposalWalkIsStructural_ = false;
     // Whether that walk is inside a construction that §9.7 refuses.
     bool inRefusedConstruction_ = false;
+    // The collection literals that walk met as arguments of a plain parameter. They end
+    // with the call's full expression, as a temporary their elements borrow from does.
+    // per K8.4, #9434
+    std::unordered_set<const ast::Expr*> callBoundedLiterals_;
+    void noteCallBoundedLiterals(const ast::CallExpr& call);
     // True while that walk is in a body no dataflow judges: an expression body,
     // an initializer or a getter, with the lambdas they contain.
     bool localsHaveNoDataflow_ = false;

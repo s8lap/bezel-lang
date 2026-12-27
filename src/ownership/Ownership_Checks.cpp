@@ -17262,6 +17262,17 @@ void MethodOwnership::scanFieldReadArgsInArgs(
         if (a.value) scanFieldReadArgsInExpr(*a.value);
 }
 
+void MethodOwnership::noteCallBoundedLiterals(const ast::CallExpr& call) {
+    const CalleeFormals formals = calleeOrChainFormals(call.callee.get(), call.args);
+    if (!formals.valid()) return;
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const std::size_t at = boundParamIndex(call.args, i, formals);
+        if (at < formals.size() && formals.modifier(at).empty() &&
+            dynamic_cast<const ast::CollectionLiteralExpr*>(call.args[i].value.get()))
+            callBoundedLiterals_.insert(call.args[i].value.get());
+    }
+}
+
 // Every sub-expression of `e`, a lambda literal's body included, classifying
 // an inner call before the outer call that consumes it. The shape mirrors
 // `collectBodyLambdasExpr`, plus the atoms it omits that carry sub-expressions
@@ -17272,6 +17283,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     };
     if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
         sub(call->callee);
+        if (disposalWalkIsStructural_) noteCallBoundedLiterals(*call);
         scanFieldReadArgsInArgs(call->args);
         scanFieldReadArgsInCall(call->callee.get(), call->args, nullptr);
         // §37.3 (#11139, #11138): the dataflow judges a disposal only where it
@@ -17384,7 +17396,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         for (const auto& el : cl->elements) sub(el);
         // K8.4: a slot keeps no borrow of a temporary (#9434). An owning slot
         // refuses every borrow.
-        if (disposalWalkIsStructural_) {
+        if (disposalWalkIsStructural_ && !callBoundedLiterals_.contains(&e)) {
             const sema::TypeRef* type = ctx_.exprType(e);
             const bool owns =
                 type && (type->kind == sema::TypeRef::Kind::InlineArray
@@ -31980,7 +31992,7 @@ bool MethodOwnership::isUnboundOwnedCollection(const ast::Expr& e) {
            !isDeferredActivationCallResult(e);
 }
 
-bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
+const ast::Expr& MethodOwnership::elementsPassedOnFrom(const ast::Expr& e) const {
     const ast::Expr* value = peelTopCastBang(&e);
     // What these members pass on are the elements they read.
     while (const ast::Expr* from = builtinMemberReceiver(*value)) {
@@ -31997,6 +32009,11 @@ bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
             break;
         value = from;
     }
+    return *value;
+}
+
+bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
+    const ast::Expr* const value = &elementsPassedOnFrom(e);
     const sema::TypeRef* const type = ctx_.exprType(*value);
     return isUnboundOwnedCollection(*value) &&
            isOwningCollectionNameHead(type->headName()) &&
@@ -32013,6 +32030,8 @@ const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e) {
         if (!isDeferredActivationCallResult(*value))
             return type && type->kind == sema::TypeRef::Kind::Named &&
                            !type->declaration && type->genericArgs.size() == 1 &&
+                           // The result of `st.Pop()` is the value itself.
+                           &elementsPassedOnFrom(*value) != value &&
                            lendsElementsOfTemporary(*value)
                        ? "the elements of this copy are borrows from"
                        : nullptr;
