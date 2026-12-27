@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.378 — December 2026**
+**Companion to the Bezel Language Specification, v0.379 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17277,5 +17277,53 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Compiler tests that hold the old reading of §13.7, to change with the implementation: `nested_local_head_variance_6369` (a `public` interface over a `public` type nested in an `internal` class), `math_ref_constrained_typeparam_6295` (an `internal` interface in the constraint of a `public` method), and 16 lit tests that declare a type without `public` beside a `public class Program`. More gtest programs have that last shape.
 
   Rule corpus: 33 new cases: `s7_5_7801`–`7804`, `s7_6_7801`, `s9_2_7801`, `s12_9_7801`–`7812` and `s13_7_7801`–`7815`. 42 programs broke §13.7 beside the rule they test. Their type is now `public`, and their expectations are unchanged: `l2_2_5301`, `s10_2_0002`, `s10_2_0003`, `s14_5_0026`, `s14_5_4825`, `s19_2_9911`, `s19_7_0005`, `s19_7_0006`, `s22_12_0004`, `s22_12_0006`, `s26_5_0044`, `s27_3_2003`, `s27_3_2004`, `s27_3_2017`, `s28_14_9987`, `s28_1_0004`, `s28_2_0002`, `s28_3_10_9903`, `s28_6_0060`, `s28_6_0061`, `s28_6_0062`, `s28_6_0063`, `s28_6_0065`, `s28_6_0067`, `s28_6_0069`, `s28_9_8008`, `s29_11_9940`, `s29_11_9941`, `s29_11_9944`, `s29_11_9946`, `s29_11_9947`, `s30_1_0012`, `s30_1_0015`, `s3_2_8904`, `s3_2_8905`, `s7_5_7640`, `s9_7_6436`, `s9_7_6901`, `s9_7_6902`, `s9_7_6903`, `s9_7_6905`, `s9_7_6906`. Requoted: `s7_5_0007`, `s7_5_0008`, `s7_5_4704`, `s7_5_7053`, `s7_5_9942`, `s13_7_0003` and `s13_7_6301`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.379 changelog (v0.378 → v0.379)
+
+**Thirteen rulings, ten of them on borrowing and disposal (2026-12-27).** Most confirm what the text implied and state it where a reader looks for it. Four change what a program may do: [#11612](https://github.com/s8lap/bezel-lang/issues/11612), [#11613](https://github.com/s8lap/bezel-lang/issues/11613), [#11615](https://github.com/s8lap/bezel-lang/issues/11615) and [#11434](https://github.com/s8lap/bezel-lang/issues/11434).
+
+Temporaries:
+
+- **§9.7: a record that would keep a fresh value is rejected wherever it is built (ruling; [#11614](https://github.com/s8lap/bezel-lang/issues/11614)).** The section gave a wrong reason, that a temporary ends with the construction. It ends with the full expression. The construction is rejected because a record's field announces that the borrow is kept (K8.4), so `Show(new Pair(new Item(4), 5))` is an error too. Declined: admitting a record that is used up in the same expression.
+- **§9.7: a value that only carries borrows is no temporary (ruling; [#11615](https://github.com/s8lap/bezel-lang/issues/11615)).** `new Box(new G(src), log)` over named sources is admitted, and so is a record built from a fresh span over a named array. The record takes over the sources. Declined: asking for a name.
+- **§15.4: a fresh element in a borrowing literal is rejected in a call argument too (ruling; [#11620](https://github.com/s8lap/bezel-lang/issues/11620)).** An element that borrows from a temporary is admitted where the collection is a temporary of the same full expression, and rejected where the collection outlives the statement. Declined: admitting the first, and rejecting the second everywhere.
+- **§39.4, §37.6, K6: the receiver of a query counts as an argument does (ruling; [#11616](https://github.com/s8lap/bezel-lang/issues/11616)).** `for var x in Make().Where(p) do` is rejected, and the array is bound first. A new clause, *Chained queries*, keeps `xs.Where(p).Select(f)` legal in a loop and in a declaration: a query operator takes over the unbound frame that is its receiver. The sentence of §37.6 that a full expression includes the loop's `__source` is replaced. Deferred: temporaries of a `for` source that live as long as the loop.
+
+Moves and states:
+
+- **§39.2: the receiver counts in the same-call rule (ruling; [#11617](https://github.com/s8lap/bezel-lang/issues/11617)).** `x.Eat(move x)` and `x.Child().Eat(move x)` are rejected, and so is `x.Next := x;`. Declined: counting the arguments in parentheses only.
+- **§36.3, §19.3: the state match covers pattern bindings, loop variables and caught exceptions (ruling; [#11618](https://github.com/s8lap/bezel-lang/issues/11618)).** An owned value may not be assigned to one that is a borrow. Declined: letting the binding adopt the value, and forbidding every assignment.
+- **§38.1: an expression body is a `return` for the marker rule (ruling; [#11621](https://github.com/s8lap/bezel-lang/issues/11621)).** `=> move x` under an `owned` return is a spelling error, and `=> x` is the form. Taking a value out of a field, `=> move _child;`, is not affected. Declined: an exception for expression bodies.
+- **§39.2: a list walk that hands on a node is rejected as intended (ruling; [#11619](https://github.com/s8lap/bezel-lang/issues/11619)).** The section shows the walk and two remedies: store over the node, or take it out in a method of its own. Declined: telling the places of one iteration from those of another.
+- **§39.3: a null test and a `move` count as a read of a disposed field (ruling; [#11622](https://github.com/s8lap/bezel-lang/issues/11622)).** The disposal does not empty the field. Declined: admitting them.
+- **§41.1: a borrow read from a borrowing collection is checked against the collection (ruling; [#11623](https://github.com/s8lap/bezel-lang/issues/11623)).** The section now agrees with §36.4, and says that a store freezes nothing. Deferred: counting a use of the collection as a use of the borrows it holds.
+
+Declarations:
+
+- **§12.9: a `ref` parameter is an input and an output position (ruling; [#11612](https://github.com/s8lap/bezel-lang/issues/11612)).** Neither an `in` nor an `out` parameter may stand there, nor at a `ref` slot of a function type. Before, a `Dog` variable could end up holding an `Animal`. Declined: input only.
+- **§13.7: the visibility rule covers everything a declaration shows (ruling; [#11613](https://github.com/s8lap/bezel-lang/issues/11613)).** New in the text are the payload fields of a choice, the interfaces that a record, an enum, a choice or an interface lists, the type arguments written there, and the constraints of a generic type. Local types are left out. Declined: the shorter list.
+- **§23.3: an accessor body written `;` belongs to interfaces and `abstract` members (ruling; [#11434](https://github.com/s8lap/bezel-lang/issues/11434)).** Elsewhere it is a compile error. The section's `OwningArray<T>` example showed the library's own declaration and is replaced by a class that a program can write. The standard library document says that the form is a shorthand there. Declined: reading `get; set;` as an auto-property.
+
+**Classification.** Kernel: K6 clause 5 gains a sentence about a frame that another query takes over; no other contact. Body-locality: all rulings are local. The ruling on §12.9 closes a hole in type safety, and those on §36.3 and §39.2 close leaks.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §9.7, §12.9, §13.7, §15.4, §19.3, §23.3, §36.3, §37.6, §38.1, §39.2, §39.3, §39.4, §41.1, Appendix C.1, C.2 and F (K6). Rationale §5.24, §8.6 and §10.4.3. The conventions table of the standard library document. The code-generation reference. Fourteen rows in the decline index.
+
+**Migration.**
+
+  Newly rejected: an `in` or `out` parameter at a `ref` position (remove the marker); an internal type in a payload field of a `public` choice, or in the interface arguments or constraints of a `public` type (write `public` on it); and a property of a concrete class whose accessors are written `get; set;` (write `property P: int;`, or give the accessors bodies).
+
+  Newly admitted: a record or choice built from a nested record or a span over named sources.
+
+  Rejected by the text before and after, and accepted by the prerelease: a query over a temporary receiver that is bound or looped over (`using var all := Make();` first); a record or a borrowing literal built from a fresh value in an argument; an owned value assigned to a pattern binding or a loop variable; `x.Eat(move x)` and `x.Next := x;`; `=> move x` in a method or a lambda (write `=> x`); and a null test or a `move` of a field after its disposal (assign `null` to the field first).
+
+  Implementation, measured on the prerelease `r48-25714df8`: it follows none of the new rejections except an `out` parameter at a `ref` parameter and a `public` interface that extends an internal one, and it still refuses the nested record of #11615. Five programs that are legal run with a wrong disposal: a temporary that a literal argument or a finished query borrows from is not disposed (`s15_4_7951`, `s39_4_7953`), an owning literal in an argument is disposed at the end of the scope (`s15_4_7953`), a loop variable's old value is not disposed when an owned value is assigned to it (`s36_3_7952`), and an `owned` parameter of a method with an expression body is not disposed (`s39_2_7955`).
+
+  Compiler tests to change with the implementation: `call_arg_move_test`, `generic_owned_type_param_return_string_11005_test` and `move_iter_format_field_bare_take_7977_test` write `=> move x`; `new_on_choice_rejected_4163` has a `public` choice over an internal class; and `owned_local_lambda_body_escape_3727_test` builds a choice from a fresh exception over a plain payload.
+
+  Rule corpus: 50 new cases, numbered from 7950 in the sections 9.7, 12.9, 13.7, 15.4, 19.3, 23.3, 36.3, 38.1, 39.2, 39.3, 39.4 and 41.1. One case changes its verdict: `s9_7_7804` now runs. `s29_2_9811` keeps its verdict and names its array first. Requoted: `s13_7_7806`–`7808`, `s39_4_0001` and `s39_4_0002`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

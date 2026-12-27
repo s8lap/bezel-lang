@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 13.7
 //! title: a public constructor of a public class may not take an internal type
-//! rule: It covers the parameters of constructors and operators and the positional fields of a
-//!   record in the same way.
+//! rule: It covers the parameters of constructors and operators, the positional fields of a record
+//!   and the payload fields of a choice in the same way.
 //! cites: 13.7
 //! expect: reject
 //! diagnostic: as visible

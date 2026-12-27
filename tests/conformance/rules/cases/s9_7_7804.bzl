@@ -1,11 +1,12 @@
 //! case: s9_7_7804
 //! doc: spec
 //! section: 9.7
-//! title: a record built from a temporary nested record that carries a borrow is rejected
-//! rule: has a lifetime that ends at the construction expression, so the record would immediately outlive that borrow's source
-//! cites: 9.7
-//! expect: reject
-//! diagnostic: temporary
+//! title: a record may be built from a nested record made in place, whose borrow has a named source
+//! rule: `new Box(new G(src), log)` over the locals `src` and `log` is admitted
+//! cites: 9.7, 36.5
+//! expect: run
+//! output: 5
+//! issue: 11615
 module Conf;
 
 public class Disp
