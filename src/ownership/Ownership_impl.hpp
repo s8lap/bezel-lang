@@ -3984,6 +3984,20 @@ private:
     // per K8.4, #9434
     std::unordered_set<const ast::Expr*> callBoundedLiterals_;
     void noteCallBoundedLiterals(const ast::CallExpr& call);
+    // The expressions whose value is only read on, down to a value that borrows nothing
+    // or to the end of a statement: where the expression that yields that value begins,
+    // the innermost one if there are several.
+    std::unordered_map<const ast::Expr*, std::uint32_t> readInPlace_;
+    void noteReadInPlace(const ast::Expr& e);
+    void markReadIn(const ast::Expr* e, std::uint32_t root);
+    void markOperandsReadIn(const ast::Expr& e, std::uint32_t root);
+    // A clause that later clauses and the body only read in place is read in place too.
+    void noteAtomClausesReadInPlace(const ast::BindExpr& atom);
+    bool isReadInPlaceAfter(const ast::Expr& e, std::uint32_t begin) const;
+    // Whether the value of `e` may hold a borrow, a method group or closure included.
+    bool mayCarryBorrowOn(const ast::Expr& e) const;
+    // Whether a call may give such a value to a `ref` or `out` location.
+    bool lendsByLocation(const std::vector<ast::CallArgument>& args) const;
     // True while that walk is in a body no dataflow judges: an expression body,
     // an initializer or a getter, with the lambdas they contain.
     bool localsHaveNoDataflow_ = false;

@@ -17461,12 +17461,159 @@ void MethodOwnership::scanFieldReadArgsInArgs(
         if (a.value) scanFieldReadArgsInExpr(*a.value);
 }
 
+bool MethodOwnership::mayCarryBorrowOn(const ast::Expr& e) const {
+    const sema::TypeRef* const type = ctx_.exprType(e);
+    // A call that returns an `owned` object or collection lends nothing (§36.5), its elements
+    // apart. A frame or a task still reads what the call was given.
+    if (dynamic_cast<const ast::CallExpr*>(&e) && common::producesFreshOwnedValue(e, ctx_) &&
+        type && type->kind == sema::TypeRef::Kind::Named &&
+        (type->declaration ? type->declaration->kind == ast::TypeDeclKind::Class
+                           : common::isPlainBuiltinCollectionHead(type->headName()) ||
+                                 isOwningTypeNameHead(type->headName())))
+        return std::any_of(type->genericArgs.begin(), type->genericArgs.end(),
+                           [&](const sema::TypeRef* argument) {
+                               return usingPinTypeHoldsBorrow(argument);
+                           });
+    return usingPinTypeHoldsBorrow(type) || type->kind == sema::TypeRef::Kind::Function;
+}
+
+bool MethodOwnership::lendsByLocation(const std::vector<ast::CallArgument>& args) const {
+    return std::any_of(args.begin(), args.end(), [&](const ast::CallArgument& a) {
+        return !a.modifier.empty() && a.value && mayCarryBorrowOn(*a.value);
+    });
+}
+
+void MethodOwnership::noteReadInPlace(const ast::Expr& e) {
+    if (!mayCarryBorrowOn(e)) markOperandsReadIn(e, e.span.begin.offset);
+}
+
+void MethodOwnership::markReadIn(const ast::Expr* e, std::uint32_t root) {
+    if (!e) return;
+    forEachValueArm(*e, [&](const ast::Expr& arm) {
+        // An expression in an interpolation hole has no position of its own.
+        if (root != 0 || !readInPlace_.count(&arm)) readInPlace_[&arm] = root;
+        markOperandsReadIn(arm, root);
+    });
+}
+
+void MethodOwnership::markOperandsReadIn(const ast::Expr& e, std::uint32_t root) {
+    const auto call = [&](const ast::Expr& callee, const std::vector<ast::CallArgument>& args,
+                          bool isFunctionValue) {
+        if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(&callee))
+            markReadIn(member->target.get(), root);
+        // A built-in member may store its argument, a `ref` or `out` location takes it out.
+        const sema::Symbol* const called = ctx_.exprSymbol(callee);
+        if (lendsByLocation(args) ||
+            (!isFunctionValue && !dynamic_cast<const sema::MethodSymbol*>(called) &&
+             !dynamic_cast<const sema::ChoiceCaseSymbol*>(called)))
+            return;
+        for (const ast::CallArgument& a : args) markReadIn(a.value.get(), root);
+    };
+    if (const auto* x = dynamic_cast<const ast::CallExpr*>(&e)) {
+        call(*x->callee, x->args, isFunctionValueCall(*x));
+    } else if (const auto* x = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        call(*x->callee, x->args, false);
+        if (const auto* member =
+                dynamic_cast<const ast::NullCondMemberExpr*>(x->callee.get()))
+            markReadIn(member->target.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        markReadIn(x->target.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
+        markReadIn(x->target.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        markReadIn(x->target.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        markReadIn(x->left.get(), root);
+        markReadIn(x->right.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        markReadIn(x->operand.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::TypeTestExpr*>(&e)) {
+        markReadIn(x->operand.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
+        for (const auto& hole : x->parts) markReadIn(hole.expr.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        for (const auto& element : x->elements) markReadIn(element.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::NewExpr*>(&e)) {
+        const sema::TypeRef* const type = ctx_.exprType(e);
+        if (type && type->declaration &&
+            type->declaration->kind == ast::TypeDeclKind::Record)
+            for (const ast::CallArgument& a : x->args) markReadIn(a.value.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        // The scrutinee lives as long as the arms (K8.3), so only what they give on counts.
+        bool readIn = true;
+        const auto use = [&](const ast::Expr& part) {
+            const sema::Symbol* const local = ctx_.exprSymbol(part);
+            if (dynamic_cast<const ast::IdentifierExpr*>(&part) && local && local->decl &&
+                local->decl->span.begin.offset >= x->span.begin.offset &&
+                local->decl->span.begin.offset < part.span.begin.offset)
+                readIn = readIn && isReadInPlaceAfter(part, x->span.begin.offset);
+        };
+        const auto onExpr = [&](const ast::Expr& part) {
+            noteReadInPlace(part);
+            use(part);
+        };
+        auto onStmt = [](const ast::Stmt&) {};
+        for (const ast::CaseArm& arm : x->arms) {
+            readIn = readIn && arm.bodyKind == ast::CaseArmBodyKind::Expression;
+            for (const ast::Expr* part : {arm.guard.get(), arm.exprBody.get()})
+                if (part) walkExprDeep(*part, onExpr, onStmt);
+        }
+        if (readIn) markReadIn(x->scrutinee.get(), root);
+    } else if (const auto* x = dynamic_cast<const ast::WithExpr*>(&e)) {
+        markReadIn(x->source.get(), root);
+        for (const auto& a : x->assigns) markReadIn(a.value.get(), root);
+    }
+}
+
+void MethodOwnership::noteAtomClausesReadInPlace(const ast::BindExpr& atom) {
+    for (std::size_t i = atom.clauses.size(); i-- > 0;) {
+        const ast::LocalDecl* const clause = atom.clauses[i].get();
+        if (!clause || !clause->initializer || !mayCarryBorrowOn(*clause->initializer))
+            continue;
+        const sema::Symbol* const local = findLocalSymbol(*clause);
+        bool readIn = local != nullptr;
+        std::vector<const ast::Expr*> uses;
+        auto onExpr = [&](const ast::Expr& e) {
+            noteReadInPlace(e);
+            if (dynamic_cast<const ast::IdentifierExpr*>(&e) &&
+                ctx_.exprSymbol(e) == local)
+                uses.push_back(&e);
+        };
+        auto onStmt = [](const ast::Stmt&) {};
+        for (std::size_t j = i + 1; j < atom.clauses.size(); ++j)
+            if (atom.clauses[j]) walkStmtDeep(*atom.clauses[j], onExpr, onStmt);
+        if (atom.body) walkExprDeep(*atom.body, onExpr, onStmt);
+        const std::uint32_t begin = clause->span.begin.offset;
+        for (const ast::Expr* use : uses) readIn = readIn && isReadInPlaceAfter(*use, begin);
+        if (readIn) markReadIn(clause->initializer.get(), begin);
+    }
+}
+
+bool MethodOwnership::isReadInPlaceAfter(const ast::Expr& e, std::uint32_t begin) const {
+    const auto root = readInPlace_.find(&e);
+    return root != readInPlace_.end() && root->second >= begin;
+}
+
 void MethodOwnership::noteCallBoundedLiterals(const ast::CallExpr& call) {
+    // The result may carry the borrow out of the call (§36.5), and out of the full
+    // expression where that is read no further.
+    // A `ref` or `out` location carries it out as well (K8.4).
+    if ((mayCarryBorrowOn(call) && !readInPlace_.count(&call)) || lendsByLocation(call.args))
+        return;
     const CalleeFormals formals = calleeOrChainFormals(call.callee.get(), call.args);
-    if (!formals.valid()) return;
+    const sema::TypeRef* const function =
+        isFunctionValueCall(call) ? functionValueCalleeType(call.callee.get(), ctx_)
+                                  : nullptr;
+    const auto isPlain = [&](std::size_t i) {
+        if (function)
+            return i < function->funcParams.size() &&
+                   function->funcParams[i].modifier.empty();
+        const std::size_t at =
+            formals.valid() ? boundParamIndex(call.args, i, formals) : 0;
+        return formals.valid() && at < formals.size() && formals.modifier(at).empty();
+    };
     for (std::size_t i = 0; i < call.args.size(); ++i) {
-        const std::size_t at = boundParamIndex(call.args, i, formals);
-        if (at < formals.size() && formals.modifier(at).empty() &&
+        if (isPlain(i) &&
             dynamic_cast<const ast::CollectionLiteralExpr*>(call.args[i].value.get()))
             callBoundedLiterals_.insert(call.args[i].value.get());
     }
@@ -17480,6 +17627,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     auto sub = [this](const std::unique_ptr<ast::Expr>& p) {
         if (p) scanFieldReadArgsInExpr(*p);
     };
+    if (disposalWalkIsStructural_) noteReadInPlace(e);
     if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
         sub(call->callee);
         if (disposalWalkIsStructural_) noteCallBoundedLiterals(*call);
@@ -17623,6 +17771,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         return;
     }
     if (auto* bx = dynamic_cast<const ast::BindExpr*>(&e)) {
+        if (disposalWalkIsStructural_) noteAtomClausesReadInPlace(*bx);
         for (const auto& cl : bx->clauses)
             if (cl) sub(cl->initializer);
         sub(bx->body);
@@ -17660,6 +17809,8 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+        if (disposalWalkIsStructural_ && es->expr)
+            markReadIn(es->expr.get(), es->expr->span.begin.offset);
         ex(es->expr);
         return;
     }
@@ -17688,6 +17839,11 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
+        // The loop holds its source to its end, and no element carries a borrow on.
+        if (const sema::LocalSymbol* const element =
+                disposalWalkIsStructural_ && fs->iterable ? findLocalSymbol(*fs) : nullptr;
+            element && element->declType && !usingPinTypeHoldsBorrow(element->declType))
+            markReadIn(fs->iterable.get(), fs->iterable->span.begin.offset);
         ex(fs->iterable);
         ex(fs->withExpr);
         scanFieldReadArgsInStmts(fs->body);
@@ -17705,6 +17861,8 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
         // §17.13: the discard of a named owned binding disposes it.
         if (disposalWalkIsStructural_ && ds->value)
             rejectOutOwnedSlot(*ds->value, "cannot discard");
+        if (disposalWalkIsStructural_ && ds->value)
+            markReadIn(ds->value.get(), ds->value->span.begin.offset);
         ex(ds->value);
         return;
     }

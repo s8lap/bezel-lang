@@ -21,6 +21,7 @@ import System.Collections.Generic;
 import System.Collections.Linq;
 public class Item
   public N: int := 7;
+  public method Me(): Item => this;
 end Item;
 public class Box
   private owned item: Item := new Item();
@@ -80,11 +81,53 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, copy_or_query_is_refused_
 BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, argument_literal_is_kept_spec_k8_4) {
     const std::string members =
         "static method Same<T>(x: T): T => x; static method Total(xs: Array<Item>): int => "
-        "xs[0].N; static method Size(xs: Set<Item>): int => xs.Count;";
+        "xs[0].N; static method Size(xs: Set<Item>): int => xs.Count; static method "
+        "Lent<T>(ys: Array<T>): T => ys[0]; static method Use(x: Item): int => x.N; static method "
+        "Get(ys: Array<Item>, out r: Item) r := ys[0]; end Get; static method Each(ys: "
+        "Array<Item>): IEnumerable<int> for var y in ys do yield return y.N; end; end Each;";
     BEZEL_EXPECT_EQ(
         wrongRuns({{"array", program("Console.WriteLine(Total([Same<Item>(new Item())]));",
                                      members), "7\n0\n"},
                    {"set", program("Console.WriteLine(Size([Same<Item>(new Item())]));", members),
-                    "1\n0\n"}}),
+                    "1\n0\n"},
+                   {"function value",
+                    program("var f: (Array<Item>) -> int := lambda(ys) => ys[0].N; "
+                            "Console.WriteLine(f([Same<Item>(new Item())]));", members),
+                    "7\n0\n"},
+                   {"result read in place",
+                    program("Console.WriteLine(Lent<Item>([Same<Item>(new Item())]).N);",
+                            members),
+                    "7\n0\n"},
+                   {"result as an argument",
+                    program("Console.WriteLine(Use(Lent<Item>([Same<Item>(new Item())])));", members),
+                    "7\n0\n"},
+                   {"`owned` result",
+                    program("using var k := Count([Same<Item>(new Item())]); "
+                            "Console.WriteLine(k[0]);",
+                            members + "static method Count(xs: Array<Item>): owned Array<int> => "
+                                      "[xs[0].N];"),
+                    "7\n0\n"},
+                   {"result compared",
+                    program("using var k := new Item(); Console.WriteLine(Lent<Item>([Same<Item>("
+                            "new Item())]) = k);", members),
+                    "False\n0\n"},
+                   {"`for` source",
+                    program("for var n in Each([Same<Item>(new Item())]) do Console.WriteLine(n); "
+                            "end;", members),
+                    "7\n0\n"}}),
+        std::string());
+    // The result carries the borrow on.
+    BEZEL_EXPECT_EQ(
+        notRefused({{"lent on", program("var a := xs.FirstOrNull(); if xs.Count = 0 then a := "
+                                        "Lent<Item>([Same<Item>(new Item())]); end; "
+                                        "Console.WriteLine(a!.N);", members)},
+                    {"lent on by a method of the result",
+                     program("using var k := new Item(); var a := k; if xs.Count = 0 then a := "
+                             "Lent<Item>([Same<Item>(new Item())]).Me(); end; "
+                             "Console.WriteLine(a.N);", members)},
+                    {"`out` argument",
+                     program("using var k := new Item(); var a := k; Get([Same<Item>(new Item())], "
+                             "out a); Console.WriteLine(a.N);", members)}},
+                   "a freshly-produced owned value passed as an argument"),
         std::string());
 }
