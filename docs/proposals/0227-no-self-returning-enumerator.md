@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — 2026-12-27; the decisions are in §7 |
+| **Status** | accepted — 2026-12-27, with the decisions in §7; not yet in the spec |
 | **Tracking issue** | none yet; one is filed for the compiler when the rule lands. Related: [#3255](https://github.com/s8lap/bezel-lang/issues/3255), [#11035](https://github.com/s8lap/bezel-lang/issues/11035) |
 | **Target documents** | spec §29.1, §29.2, §36.5 (the callee side of rows 2 and 3), §36.6 (*Calls mint*, clauses 5 and 6), Appendix C.1 and F (K6.3, the register). rationale §5.26. code-generation reference §4.3 (one row). `DECLINED.md` (two rows changed, two added). The rule cases that §4 lists. No grammar change and no library member. |
 | **Written against** | spec v0.380 |
@@ -131,11 +131,13 @@ The probes and the counting script are in [`docs/research/self-returning-enumera
 - MEASURED: the prerelease rejects the form when the member is declared `owned IEnumerator<T>`, as the interface spells it. Only the shorter spelling compiles.
 - MEASURED: the cursor and the two iterator methods of §3 run, and dispose every object once and in order.
 
-## 7. Decisions asked for
+## 7. Decisions
 
-1. Accept the rule of §2 and retire A15. Recommended.
-2. Reject the form at once, with no period in which it only warns. Recommended: there are no external users, and the compiler's tests move with the check.
-3. Settle the gap in §40.2 as a question of its own, before stage 2 of proposal 0212, and not in this rule. Recommended: nothing depends on it until then.
+Decided on 2026-12-27, all as recommended:
+
+1. The rule of §2 is accepted, and A15 is retired.
+2. The form is rejected at once, with no period in which it only warns. There are no external users, and the compiler's tests move with the check.
+3. The gap in §40.2 (§5) is a question of its own, to be settled before stage 2 of proposal 0212.
 
 ## 8. Critique record
 
