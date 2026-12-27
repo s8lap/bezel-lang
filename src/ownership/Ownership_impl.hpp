@@ -1677,6 +1677,16 @@ public:
     // span or choice `e` the result of a call that does?
     bool lendsTemporary(const ast::Expr& argument);
     bool carriesTemporaryArgument(const ast::Expr& e);
+    // The receiver of a call of a standard-library member, null for any other call.
+    const ast::Expr* builtinMemberReceiver(const ast::Expr& e) const;
+    // Is `e` an owned built-in collection that no name holds?
+    bool isUnboundOwnedCollection(const ast::Expr& e);
+    // Are the elements read from `e` borrows of what such a collection owns?
+    bool lendsElementsOfTemporary(const ast::Expr& e);
+    // Does the value of `e` outlive such a collection that it depends on: a lazy
+    // query over it, or a copy of borrows from it (§39.4, §41.1)? The start of
+    // the message, or null.
+    const char* holdsTemporaryCollection(const ast::Expr& e);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
     bool exprIsTemporary(const ast::Expr& e) const;

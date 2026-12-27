@@ -371,29 +371,21 @@ BEZEL_TEST(lazy_terminal_unbound_owned_source_reclaim_6380,
     BEZEL_EXPECT_TRUE(r.stdoutText.find("303") != std::string::npos);
 }
 
-// A PIPELINE bound to a local: the unbound temporary is owned by the lazy (the
-// binding owns the LAZY, not the collection), and disposing the lazy at the
-// terminal frees the source. The value read back here is the terminal's RESULT,
-// which outlives the dispose — if the reclaim reached past the snapshot into the
-// result, this row is the one that would catch it.
+// A PIPELINE over the temporary may not be bound to a local (#9434). §39.4 *Temporaries as
+// sources*: "Where the frame outlives the expression — bound to a name ... the program is
+// rejected". It ran before.
 BEZEL_TEST(lazy_terminal_unbound_owned_source_reclaim_6380,
-           bound_pipeline_read_back_after_the_dispose_is_reclaimed_spec_28_3) {
+           bound_pipeline_over_the_temporary_is_refused_spec_39_4) {
     JitResult r = runAotChecked(
         std::string("module M6380L; ") + makeArray() +
         "public class M "
         "  public static method Main(): int "
         "    var f := new F(); "
-        "    var acc := 0; "
-        "    for var i in 0 .. 100 do "
-        "      var q := f.Make().Where(lambda(x) => x > 0); "
-        "      acc := acc + q.ToArray().Count; "
-        "    end; "
-        "    Console.WriteLine($\"{acc}\"); "
-        "    return acc mod 100; "
+        "    var q := f.Make().Where(lambda(x) => x > 0); "
+        "    return q.ToArray().Count; "
         "  end Main; end M;");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 3);  // 303 mod 100 = 3
-    BEZEL_EXPECT_TRUE(r.stdoutText.find("303") != std::string::npos);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "this query reads a temporary collection"));
 }
 
 // THE OPT-OUT. `ToDictionary` is the one consumer that reclaims the source

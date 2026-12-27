@@ -6422,6 +6422,13 @@ void MethodOwnership::checkBareBorrowTempLaunder(const ast::Expr& e) {
                    "rejected, never lifetime-extended); bind the receiver to "
                    "a name first (`using var h := <producer>;`), then read "
                    "through `h`");
+        } else if (const char* holds = holdsTemporaryCollection(e)) {
+            reportOnce(Severity::Error, e.span.begin,
+                       std::string(holds) +
+                           " a temporary collection, which is disposed at the end of "
+                           "this full expression, so it may not be bound, stored, or "
+                           "returned (K8.4, §39.4, §41.1); bind the collection to a "
+                           "name first");
         } else if (carriesTemporaryArgument(e)) {
             report(Severity::Error, e.span.begin,
                    "the result borrows an argument that is a temporary, which is "

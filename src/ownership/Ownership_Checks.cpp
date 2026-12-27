@@ -17266,6 +17266,20 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         for (const auto& k : cl->keys) sub(k);
         for (const auto& el : cl->elements) sub(el);
+        // K8.4: a slot keeps no borrow of a temporary (#9434). An owning slot
+        // refuses every borrow.
+        if (disposalWalkIsStructural_) {
+            const sema::TypeRef* type = ctx_.exprType(e);
+            const bool owns =
+                type && (type->kind == sema::TypeRef::Kind::InlineArray
+                             ? type->arrayOwned
+                             : isOwningCollectionNameHead(type->headName()));
+            if (!owns)
+                for (const auto& el : cl->elements)
+                    if (el) checkBareBorrowTempLaunder(*el);
+            for (const auto& k : cl->keys)
+                if (k) checkBareBorrowTempLaunder(*k);
+        }
         return;
     }
     if (auto* isx = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
@@ -22300,7 +22314,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
     // family (the `OwningDictionary` key returned above, through the same
     // helper). Run BEFORE the `RecvKind::Unknown` bail below on purpose: the
     // rule is not conditioned on the receiver's scope. // per §15.4, §28.11
-    if (storing) checkSec154FreshStoreCall(call);
+    checkSec154FreshStoreCall(call);
 
     if (kind == RecvKind::Unknown) {
         // §28.3 *Diagnostics* "The trust-admission report" (v0.307, #4605):
@@ -23120,10 +23134,24 @@ void MethodOwnership::checkSec154FreshStoreCall(const ast::CallExpr& call) {
                          m == "AddBefore" || m == "AddAfter" || m == "Push" ||
                          m == "Enqueue" || m == "GetOrAdd" ||
                          m == "Increment";
-    if (!storing) return;
+    // §41.1 *Value-copy members*, shape (ii): "`_all.AddRange(LoadAll())` and
+    // `_all.AddRange(LoadAll().Where(p))`" are refused (#9434).
+    const bool copying = m == "AddRange" || m == "UnionWith" || m == "CopyFrom";
+    if (!storing && !copying) return;
     const sema::TypeRef* tt = ctx_.exprType(*ma->target);
     if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
         return;
+    if (copying) {
+        if (isOwningCollectionNameHead(tt->headName())) return;
+        for (const auto& a : call.args)
+            if (a.value && lendsElementsOfTemporary(*a.value))
+                reportOnce(Severity::Error, a.value->span.begin,
+                           "the elements stored here are borrows from a temporary "
+                           "collection, which is disposed with them at the end of "
+                           "this full expression (K8.4, §41.1); bind the "
+                           "collection to a name first");
+        return;
+    }
     if (m == "Increment" && !tt->counterView) return;
     const std::string_view cn = tt->headName();
     // The Counter view is the Dictionary machinery (its key position is the
@@ -23188,7 +23216,12 @@ void MethodOwnership::rejectSec154FreshStore(const ast::Expr& arg,
     const bool fresh =
         producerState(arg) == OwnershipState::Owned ||
         dynamic_cast<const ast::CollectionLiteralExpr*>(&arg) != nullptr;
-    if (!fresh) return;
+    if (!fresh) {
+        // K8.4: nor does the slot keep a borrow of a temporary (#9434). The value
+        // of an indexer-set has been asked by the assignment.
+        if (storeSpelling != "`coll[i] := …` store") checkBareBorrowTempLaunder(arg);
+        return;
+    }
 
     // §15.4: "The stated hazard splits by family." Three arms, in the spec's
     // own order of specificity.
@@ -31699,6 +31732,80 @@ bool MethodOwnership::carriesTemporaryArgument(const ast::Expr& e) {
         });
     });
     return temporary;
+}
+
+const ast::Expr* MethodOwnership::builtinMemberReceiver(const ast::Expr& e) const {
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(peelTopCastBang(&e));
+    const auto* const member =
+        call ? dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())
+             : nullptr;
+    if (!member || !member->target || common::calleeMethodDecl(*call, ctx_) ||
+        !ctx_.exprType(*member->target))
+        return nullptr;
+    return peelTopCastBang(member->target.get());
+}
+
+bool MethodOwnership::isUnboundOwnedCollection(const ast::Expr& e) {
+    const sema::TypeRef* const type = ctx_.exprType(e);
+    return type && type->kind == sema::TypeRef::Kind::Named && !type->declaration &&
+           isUnboundProducerExpr(e) && producerState(e) == OwnershipState::Owned &&
+           !isDeferredActivationCallResult(e);
+}
+
+bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
+    const ast::Expr* value = peelTopCastBang(&e);
+    // What these members pass on are the elements they read.
+    while (const ast::Expr* from = builtinMemberReceiver(*value)) {
+        const std::string_view name =
+            static_cast<const ast::MemberAccessExpr*>(
+                static_cast<const ast::CallExpr*>(value)->callee.get())
+                ->member;
+        static constexpr std::string_view kPassOn[] = {
+            "Where", "TakeWhile", "SkipWhile", "OrderBy", "OrderByDescending",
+            "ThenBy", "ThenByDescending", "Take", "Skip", "Reverse", "Distinct",
+            "ToArray", "ToSet", "Sorted", "Reversed"};
+        if (std::find(std::begin(kPassOn), std::end(kPassOn), name) ==
+            std::end(kPassOn))
+            break;
+        value = from;
+    }
+    const sema::TypeRef* const type = ctx_.exprType(*value);
+    return isUnboundOwnedCollection(*value) &&
+           isOwningCollectionNameHead(type->headName()) &&
+           type->genericArgs.size() == 1 && isBorrowableType(type->genericArgs[0]);
+}
+
+const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e) {
+    const ast::Expr* const value = peelTopCastBang(&e);
+    if (const ast::Expr* from = builtinMemberReceiver(*value)) {
+        const sema::TypeRef* const type = ctx_.exprType(*value);
+        // An enumerator over a temporary is not judged here: the corpus has programs
+        // that return one (s11_2_0163).
+        if (type && type->headName().ends_with("Enumerator")) return nullptr;
+        if (!isDeferredActivationCallResult(*value))
+            return type && type->kind == sema::TypeRef::Kind::Named &&
+                           !type->declaration && type->genericArgs.size() == 1 &&
+                           lendsElementsOfTemporary(*value)
+                       ? "the elements of this copy are borrows from"
+                       : nullptr;
+        while (from && isDeferredActivationCallResult(*from))
+            from = builtinMemberReceiver(*from);
+        return from && isUnboundOwnedCollection(*from) ? "this query reads" : nullptr;
+    }
+    const auto* const made = dynamic_cast<const ast::NewExpr*>(value);
+    const sema::TypeRef* const type = made ? ctx_.exprType(*made) : nullptr;
+    if (!type || type->kind != sema::TypeRef::Kind::Named || type->declaration)
+        return nullptr;
+    // `Shared<T>` and its like take the collection itself.
+    static constexpr std::string_view kCopying[] = {
+        "Array", "Set", "SortedSet", "Stack", "Queue", "LinkedList"};
+    if (std::find(std::begin(kCopying), std::end(kCopying), type->headName()) ==
+        std::end(kCopying))
+        return nullptr;
+    for (const auto& arg : made->args)
+        if (arg.value && lendsElementsOfTemporary(*arg.value))
+            return "the elements of this copy are borrows from";
+    return nullptr;
 }
 
 const ast::Expr& MethodOwnership::lendingReceiver(const ast::Expr& e) const {
