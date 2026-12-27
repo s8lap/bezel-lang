@@ -80,6 +80,11 @@ const char* kResWithArgFactory =
     "  end Make; "
     "end Factory; ";
 
+// §36.3 *State match on reassignment* (v0.377, #9707): "Assigning ... an owned value to a
+// borrowed-state LHS, is rejected". The rows that expect it ran before; what the comments
+// above them measured is what their programs did then.
+const char* kOwnedIntoBorrow = "cannot assign an owned value to `";
+
 }  // namespace
 
 // ===========================================================================
@@ -92,7 +97,7 @@ const char* kResWithArgFactory =
 // (measured on r18-c7 HEAD 7c735181): rejected with kFreezeWording at the
 // `x := new Res(9);` line. PASS-WITH: no errors. // per §28.3, #4424
 BEZEL_TEST(reassign_call_expr_freeze_4424,
-           method_static_factory_reassign_after_consume_accepted_4424) {
+           method_static_factory_reassign_after_consume_refused_spec_36_3) {
     std::string src =
         std::string(kResAndFactory) +
         "class C "
@@ -108,7 +113,8 @@ BEZEL_TEST(reassign_call_expr_freeze_4424,
         "  end Main; "
         "end C;";
     OwnershipResult r = parseAndCheckOwnership(src);
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // Row 2 (real execution, ASan-clean): same shape as row 1, executed through
@@ -118,7 +124,7 @@ BEZEL_TEST(reassign_call_expr_freeze_4424,
 // PASS-WITH: compiles, runs, ASan-clean, returns `Factory.Make().tag` = 42.
 // // per §28.3, #4424
 BEZEL_TEST(reassign_call_expr_freeze_4424,
-           method_static_factory_reassign_after_consume_runs_4424) {
+           method_static_factory_reassign_refused_in_a_whole_program_spec_36_3) {
     std::string src =
         std::string(kResAndFactory) +
         "class C "
@@ -133,9 +139,9 @@ BEZEL_TEST(reassign_call_expr_freeze_4424,
         "    return t; "
         "  end Main; "
         "end C;";
-    JitResult r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 42);
+    OwnershipResult r = parseAndCheckOwnership(src);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // Row 3 (negative control, real execution): the SAME wording still fires with
@@ -173,7 +179,7 @@ BEZEL_TEST(reassign_call_expr_freeze_4424,
 // kFreezeWording. PASS-WITH: compiles, runs, ASan-clean, returns 99. // per
 // §28.3, #4424
 BEZEL_TEST(reassign_call_expr_freeze_4424,
-           method_static_factory_with_arg_runs_4424) {
+           method_static_factory_with_arg_refused_spec_36_3) {
     std::string src =
         std::string(kResWithArgFactory) +
         "class C "
@@ -188,9 +194,9 @@ BEZEL_TEST(reassign_call_expr_freeze_4424,
         "    return t; "
         "  end Main; "
         "end C;";
-    JitResult r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 99);
+    OwnershipResult r = parseAndCheckOwnership(src);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // Row 5 (negative control, real execution, the

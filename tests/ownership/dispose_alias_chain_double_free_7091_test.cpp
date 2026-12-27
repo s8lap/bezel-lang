@@ -59,6 +59,7 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::failedAtCompileTimeWithRealLocation;
@@ -261,41 +262,22 @@ BEZEL_TEST(ownership_dispose_alias_chain_7091,
     if (r.ran) BEZEL_EXPECT_EQ(r.exitCode, 0);
 }
 
-// (c) The alias REBOUND to a fresh owned value — the §28.3 re-derivation
-//     (fix #4269) must still clear the alias fact, so the dispose of the
-//     REBOUND slot is legal. This is the control that the chain-root
-//     recording does not survive a rebind.
+// (c) An alias, one or two hops from the owner, takes no fresh owned value: §36.3 *State
+//     match on reassignment* (v0.377, #9707), "Assigning ... an owned value to a
+//     borrowed-state LHS, is rejected". Both programs ran before.
 BEZEL_TEST(ownership_dispose_alias_chain_7091,
-           one_hop_alias_rebound_to_fresh_owner_still_disposes_28_6) {
-    auto r = runAotChecked(prog(
-        "var i := 0; "
-        "while i < 200 do "
-        "  var a: Array<int> := new Array<int>(2); "
-        "  var b: Array<int> := a; "
-        "  b := new Array<int>(3); "
-        "  b.Dispose(); "
-        "  i := i + 1; "
-        "end; "
-        "return 0;"));
-    BEZEL_EXPECT_TRUE(r.ran);
-    if (r.ran) BEZEL_EXPECT_EQ(r.exitCode, 0);
-}
-
-// (d) The same rebind control, TWO hops deep — the chain-root fact must be
-//     re-derived (cleared) at the rebind exactly like the one-hop fact.
-BEZEL_TEST(ownership_dispose_alias_chain_7091,
-           two_hop_alias_rebound_to_fresh_owner_still_disposes_28_6) {
-    auto r = runAotChecked(prog(
-        "var i := 0; "
-        "while i < 200 do "
-        "  var a: Array<int> := new Array<int>(2); "
-        "  var b: Array<int> := a; "
-        "  var c: Array<int> := b; "
-        "  c := new Array<int>(3); "
-        "  c.Dispose(); "
-        "  i := i + 1; "
-        "end; "
-        "return 0;"));
-    BEZEL_EXPECT_TRUE(r.ran);
-    if (r.ran) BEZEL_EXPECT_EQ(r.exitCode, 0);
+           alias_is_not_rebound_to_a_fresh_owner_spec_36_3) {
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused(
+            {{"one hop", prog("var a: Array<int> := new Array<int>(2); "
+                              "var b: Array<int> := a; "
+                              "b := new Array<int>(3); "
+                              "return 0;")},
+             {"two hops", prog("var a: Array<int> := new Array<int>(2); "
+                               "var b: Array<int> := a; "
+                               "var c: Array<int> := b; "
+                               "c := new Array<int>(3); "
+                               "return 0;")}},
+            "cannot assign an owned value to `"),
+        std::string());
 }

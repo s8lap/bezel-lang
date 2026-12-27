@@ -13563,10 +13563,22 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // rc=0 with zero ownership diagnostics, and the local then
             // disposes a frame it does not own.
             //
-            // SCOPE. As above: the GENERAL mirror half is issue #4846's.
-            // // per §28.3.3, §28.3, v0.355
+            // The rule is the same at every class or interface type (#9707). An
+            // interface local with no source may hold a boxed record, which is
+            // runtime-managed and so no borrow (§8.6, §37.8).
+            // // per §36.3, v0.377
+            const sema::TypeRef* const slot = ctx_.exprType(*id);
+            const bool mayHoldBox =
+                !(slot && slot->declaration &&
+                  slot->declaration->kind == ast::TypeDeclKind::Class) &&
+                !st.source && st.otherSources.empty() && !st.holdsLoan &&
+                !st.elementReadBorrow;
             if (st.state == OwnershipState::Borrowed && !as.valueHasOwnedMarker &&
-                isEnumeratorHeadType(ctx_.exprType(*id)) &&
+                as.op == ":=" &&
+                (isEnumeratorHeadType(ctx_.exprType(*id)) ||
+                 (isBorrowableOwnedSinkType(ctx_.exprType(*id)) && !mayHoldBox &&
+                  !isOwnedCollectionLiteralLocal(sym) &&
+                  !holdsOwnedCollectionLiteral(sym, states_))) &&
                 producerState(*as.value) == OwnershipState::Owned) {
                 report(Severity::Error, as.value->span.begin,
                        ownedIntoBorrowedStateMessage(std::string(id->name)));
@@ -13896,6 +13908,21 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // own comment.
             st.ownsCollectionLiteral =
                 assignmentInstallsOwnedCollectionLiteral(sym, as.value.get());
+            return;
+        }
+        // §36.3 *State match on reassignment*: a plain parameter and the variable of a
+        // borrowing loop hold a borrow, though the flow does not track them (#9707).
+        const sema::Symbol* const target = ctx_.exprSymbol(*id);
+        const auto* const parameter = dynamic_cast<const sema::ParameterSymbol*>(target);
+        const auto* const loop =
+            target ? dynamic_cast<const ast::ForStmt*>(target->decl) : nullptr;
+        if (as.op == ":=" && !as.valueHasOwnedMarker &&
+            ((parameter && parameter->modifier.empty()) ||
+             (loop && loop->iterable && !enumeratorOwnsElements(*loop->iterable))) &&
+            isBorrowableOwnedSinkType(ctx_.exprType(*id)) &&
+            producerState(*as.value) == OwnershipState::Owned) {
+            report(Severity::Error, as.value->span.begin,
+                   ownedIntoBorrowedStateMessage(std::string(id->name)));
             return;
         }
         // §28.8.1 / #825: name not found in local states — this bare identifier

@@ -159,6 +159,11 @@ std::string wrapCounting(const std::string& body) {
     return std::string(kCountingPrelude) + body + kEpilogue;
 }
 
+// §36.3 *State match on reassignment* (v0.377, #9707): "Assigning ... an owned value to a
+// borrowed-state LHS, is rejected". The rows that expect it ran before; what the comments
+// above them measured is what their programs did then.
+const char* kOwnedIntoBorrow = "cannot assign an owned value to `";
+
 }  // namespace
 
 // ============================================================================
@@ -166,8 +171,8 @@ std::string wrapCounting(const std::string& body) {
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           issue_repro_borrow_declared_reassigned_owned_explicit_dispose_28_3) {
-    JitResult jr = runAotChecked(wrap(
+           issue_repro_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(wrap(
         "var i := 0; "
         "var acc := 0; "
         "while i < 100 do "
@@ -181,14 +186,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "  i := i + 1; "
         "end; "
         "return acc - 100;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // Pre-fix: LSan catches the leak (one `Res(1)` block per iteration, 100
-    // of them) and `jr.ran` becomes false. Post-fix: the explicit Dispose
-    // reclaims each block, LSan is silent, `jr.ran` stays true.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
-    // Two destructors per iteration — x's Res(5) and y's Res(1) — 200 total.
-    BEZEL_EXPECT_EQ(countOccurrences(jr.stdoutText, "D"), 200);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -198,8 +197,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           reclaim_is_exactly_once_counting_28_2) {
-    JitResult jr = runAot(wrapCounting(
+           reassign_in_a_loop_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(wrapCounting(
         "var i := 0; "
         "var acc := 0; "
         "while i < 50 do "
@@ -212,10 +211,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "  i := i + 1; "
         "end; "
         "return Counter.Dropped + (acc - 50);"));
-    BEZEL_EXPECT_TRUE(jr.ran);
-    // 100 destructions exactly (2 per iteration x 50). MEASURED (fixed
-    // compiler, probe harness): exit=100.
-    BEZEL_EXPECT_EQ(jr.exitCode, 100);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -224,8 +221,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           axis_reassign_to_owned_call_result_28_3) {
-    JitResult jr = runAotChecked(
+           axis_owned_call_result_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(
         "module M; "
         "class Res "
         "  public tag: int; "
@@ -255,9 +252,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "    return acc - 700; "
         "  end Main; "
         "end C; ");
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -290,7 +286,7 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           axis_missing_dispose_after_reassignment_still_rejected_28_3) {
+           axis_missing_dispose_after_reassignment_is_refused_spec_36_3) {
     OwnershipResult r = parseAndCheckOwnership(wrap(
         "var x := new Res(5); "
         "var y := x; "
@@ -299,8 +295,7 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "x.Dispose(); "
         "return t;"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(
-        hasErrorMessage(r, "would be dropped here without disposal"));
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -310,7 +305,7 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           ownership_check_stays_clean_28_3) {
+           ownership_check_refuses_the_reassignment_spec_36_3) {
     OwnershipResult r = parseAndCheckOwnership(wrap(
         "var x := new Res(5); "
         "var y := x; "
@@ -319,7 +314,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "y.Dispose(); "
         "x.Dispose(); "
         "return t;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -332,8 +328,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           double_dispose_after_reassignment_is_idempotent_not_a_crash_28_2) {
-    JitResult jr = runAotChecked(wrapCounting(
+           double_dispose_after_reassignment_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(wrapCounting(
         "var x := new Res(5); "
         "var y := x; "
         "y := new Res(1); "
@@ -341,11 +337,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "y.Dispose(); "
         "x.Dispose(); "
         "return Counter.Dropped;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    BEZEL_EXPECT_TRUE(jr.ran);
-    // MEASURED: exit=2 (Res(1) once via the first Dispose(), Res(5) once via
-    // x.Dispose(); the second y.Dispose() is a clean no-op).
-    BEZEL_EXPECT_EQ(jr.exitCode, 2);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -380,19 +373,16 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // `branch_join_mixed_reclaim_no_crash_no_double_free_28_3` below, both
 // similarly updated. // per §28.3, §28.6, v0.298, #4236, #4246
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           dispose_while_still_borrow_then_reassign_then_dispose_no_double_free_28_6) {
-    JitResult jr = runAotChecked(wrapCounting(
+           reassign_then_dispose_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(wrapCounting(
         "var x := new Res(5); "
         "var y := x; "
         "y := new Res(1); "
         "y.Dispose(); "
         "x.Dispose(); "
         "return Counter.Dropped;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    BEZEL_EXPECT_TRUE(jr.ran);
-    // MEASURED: exit=2 (Res(1) reclaimed via y.Dispose(); Res(5) reclaimed
-    // via x.Dispose()).
-    BEZEL_EXPECT_EQ(jr.exitCode, 2);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -422,8 +412,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // to a borrow stays clean" property) with an extra reclaim epoch on `y`
 // ahead of it. // per §28.3, §28.6, v0.298, #4236, #4246
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           reclaim_then_reassign_to_borrow_then_dispose_no_double_free_28_3) {
-    JitResult jr = runAotChecked(wrapCounting(
+           reassign_then_borrow_again_is_refused_spec_36_3) {
+    OwnershipResult jr = parseAndCheckOwnership(wrapCounting(
         "var x := new Res(5); "
         "var x2 := new Res(9); "
         "var y := x; "
@@ -433,11 +423,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "x.Dispose(); "
         "x2.Dispose(); "
         "return Counter.Dropped;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    BEZEL_EXPECT_TRUE(jr.ran);
-    // MEASURED: exit=3 (Res(1) reclaimed via y.Dispose(); x's Res(5)
-    // reclaimed via x.Dispose(); x2's Res(9) reclaimed via x2.Dispose()).
-    BEZEL_EXPECT_EQ(jr.exitCode, 3);
+    BEZEL_EXPECT_TRUE(jr.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(jr, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -524,7 +511,7 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "class C "
         "  public static method OneIteration(cond: bool): int "
         "    var x := new Res(5); "
-        "    var y := x; "
+        "    var y: Res? := null; "
         "    if cond then "
         "      y := new Res(1); "
         "      y.Dispose(); "
@@ -596,8 +583,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           branch_join_mixed_reclaim_via_member_access_borrow_no_crash_28_3_4272) {
-    JitResult jr = runAotChecked(
+           branch_join_with_member_access_borrow_is_refused_spec_36_3) {
+    OwnershipResult r = parseAndCheckOwnership(
         "module M; "
         "class Res "
         "  public tag: int; "
@@ -634,14 +621,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "    return acc - 300; "
         "  end Main; "
         "end C; ");
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // The load-bearing assertion: `jr.ran` false here means either a SIGSEGV
-    // (the null-guard regressed) or a leak/double-free (the AND-merge or the
-    // dispatch-only fallback regressed). MEASURED: exit=0 (each
-    // OneIteration returns 1, 300 calls, minus 300 — 150 reclaiming-arm
-    // calls and 150 borrow-arm calls, alternating, never crash).
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // ============================================================================
@@ -702,8 +683,8 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
 // ============================================================================
 
 BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
-           branch_join_mixed_reclaim_via_call_result_borrow_no_crash_28_3_4272) {
-    JitResult jr = runAotChecked(
+           branch_join_with_call_result_borrow_is_refused_spec_36_3) {
+    OwnershipResult r = parseAndCheckOwnership(
         "module M; "
         "class Res "
         "  public tag: int; "
@@ -743,9 +724,6 @@ BEZEL_TEST(explicit_dispose_borrow_became_owned_leak_4246,
         "    return acc - 300; "
         "  end Main; "
         "end C; ");
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // MEASURED: exit=0 (each OneIteration returns 1, 300 calls, minus 300;
-    // 150 reclaiming-arm + 150 borrow-arm calls, alternating, never crash).
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }

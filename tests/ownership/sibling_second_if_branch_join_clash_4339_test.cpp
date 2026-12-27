@@ -48,8 +48,8 @@ std::string wrap(const std::string& body) {
 BEZEL_TEST(own_join, sibling_second_if_does_not_suppress_branch_ownership_clash) {
     auto r = parseAndCheckOwnership(wrap(
         "var x := new Res(5); "
-        "var w := x; "
-        "if a then w := new Res(1); end; "
+        "var w: Res? := null; "
+        "if a then w := new Res(1); else w := x; end; "
         "var q := 1; "
         "var t := 0; "
         "if a then var u := 1; end; "  // any second sibling if, even one
@@ -70,10 +70,10 @@ BEZEL_TEST(own_join, sibling_second_if_does_not_suppress_branch_ownership_clash)
 BEZEL_TEST(own_join, sibling_second_if_touching_w_still_diagnoses_first_merge) {
     auto r = parseAndCheckOwnership(wrap(
         "var x := new Res(5); "
-        "var w := x; "
-        "if a then w := new Res(1); end; "  // FIRST merge: clash
+        "var w: Res? := null; "
+        "if a then w := new Res(1); else w := x; end; "  // FIRST merge: clash
         "var q := 1; "
-        "if a then w := new Res(2); end; "  // SECOND merge: another clash
+        "if a then w := new Res(2); else w := x; end; "  // SECOND merge: another clash
         "x.Dispose(); "
         "return 0;"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());

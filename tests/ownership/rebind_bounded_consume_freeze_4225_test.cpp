@@ -85,6 +85,11 @@ const char* kRes =
     "  end Take; "
     "end Sink; ";
 
+// §36.3 *State match on reassignment* (v0.377, #9707): "Assigning ... an owned value to a
+// borrowed-state LHS, is rejected". The rows that expect it ran before; what the comments
+// above them measured is what their programs did then.
+const char* kOwnedIntoBorrow = "cannot assign an owned value to `";
+
 }  // namespace
 
 // ===========================================================================
@@ -97,7 +102,7 @@ const char* kRes =
 // (measured on 6f46a73): rejected with kFreezeWording at the `x := new
 // Res(9);` line. PASS-WITH: no errors.
 BEZEL_TEST(rebind_bounded_consume_freeze_4225,
-           method_rebind_before_later_use_accepted_4225) {
+           method_rebind_to_an_owned_value_refused_spec_36_3) {
     std::string src =
         std::string(kRes) +
         "class C "
@@ -112,7 +117,8 @@ BEZEL_TEST(rebind_bounded_consume_freeze_4225,
         "  end Main; "
         "end C;";
     OwnershipResult r = parseAndCheckOwnership(src);
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kOwnedIntoBorrow));
 }
 
 // Row 2 (real execution, leak-safe rebind-to-existing-borrow shape — see the

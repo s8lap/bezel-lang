@@ -101,6 +101,7 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
@@ -481,12 +482,14 @@ BEZEL_TEST(owned_chain_call_not_handed_off_9138,
     expectClean(r, 0, "200\n");
 }
 
-// RED on the first cut (200 leaked allocations, count 0): the `:=` arm
-// handed the value off to a plain parameter, which disposes nothing.
+// §36.3 *State match on reassignment* (v0.377, #9707): "Assigning ... an owned value to a
+// borrowed-state LHS, is rejected". A plain parameter is such a binding; the program ran
+// before, and the value was disposed as the call's own temporary.
 BEZEL_TEST(owned_chain_call_not_handed_off_9138,
-           plain_parameter_assign_result_is_disposed_exactly_once) {
-    JitResult r = runAotChecked(plainParameterAssignProgram());
-    expectClean(r, 0, "600\n200\n");
+           plain_parameter_takes_no_owned_value_spec_36_3) {
+    BEZEL_EXPECT_EQ(bezel::test::notRefused({{"parameter", plainParameterAssignProgram()}},
+                                            "cannot assign an owned value to `p`"),
+                    std::string());
 }
 
 // ---------------------------------------------------------------------------
@@ -602,12 +605,12 @@ BEZEL_TEST(owned_chain_call_not_handed_off_9138,
     expectClean(r, 0, "200\n");
 }
 
-// RED on the first fix-forward (200 leaked allocations, count 0): the `:=` arm
-// treated the borrowing `for` element binding as an owning local.
+// So is the variable of a loop that lends its elements (§29.2).
 BEZEL_TEST(owned_chain_call_not_handed_off_9138,
-           for_element_binding_assign_result_is_disposed_exactly_once) {
-    JitResult r = runAotChecked(forElementAssignProgram());
-    expectClean(r, 0, "200\n200\n");
+           for_element_binding_takes_no_owned_value_spec_36_3) {
+    BEZEL_EXPECT_EQ(bezel::test::notRefused({{"loop", forElementAssignProgram()}},
+                                            "cannot assign an owned value to `w`"),
+                    std::string());
 }
 
 // RED on the first fix-forward (200 leaked allocations, count 0): the `:=` arm
