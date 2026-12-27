@@ -340,6 +340,50 @@ struct CalleeFormals {
     }
 };
 
+// §22.5 (v0.184, #1973): the parameter index the argument at source position
+// `argIdx` binds to — the SAME §22.5 binding sema itself performs
+// (bindArgsToParams). The owned-sink classification below must key off the
+// BOUND parameter's `owned` modifier, not the argument's source position: a
+// named argument `name := value` binds the parameter NAMED `name` regardless of
+// where it sits, so a call that REORDERS an owned/borrow pair by name
+// (`Sink(b := r, a := new R())`) otherwise mis-maps `params[pos]`. Mapping by
+// source position both OVER-REJECTS a sound borrow (a borrow at the owned slot's
+// source index wrongly reported as consuming) AND MISSES a consume (an owned
+// binding at a borrow slot's source index never marked moved-from → the callee
+// disposes it while the caller still believes it owns it → double-free / UAF).
+//
+// The §22.5 binding rule (bindArgsToParams): positional arguments (empty
+// `.name`) precede named ones and fill parameters left-to-right — the Nth
+// positional fills parameter N; a named argument fills the parameter whose name
+// matches. Returns `params.size()` when a named argument matches no parameter
+// (an already-diagnosed §22.5 error) — every caller treats an out-of-range
+// index exactly as it treats a positional overflow (not an owned sink).
+// §22.5 (v0.184, #1973 / #2659): the parameter slot argument `argIdx` binds to.
+// A named argument `name := value` binds the formal NAMED `name`, wherever it
+// sits, so an owned/borrow classification keyed on the source position
+// mis-reads a reordered call.
+//
+// fix #3176: there is now ONE overload, over `CalleeFormals`. The
+// `std::vector<ast::Param>` twin this replaces was identical apart from where a
+// formal's name came from, and its last caller went through the view.
+inline std::size_t boundParamIndex(const std::vector<ast::CallArgument>& args,
+                                   std::size_t argIdx, const CalleeFormals& params) {
+    const ast::CallArgument& a = args[argIdx];
+    if (a.name.empty()) {
+        // Positional: its parameter slot is the count of positional arguments
+        // before it (for a well-formed call — positionals precede named args —
+        // this equals argIdx; counting stays correct even for an already-
+        // diagnosed positional-after-named ordering).
+        std::size_t slot = 0;
+        for (std::size_t k = 0; k < argIdx; ++k)
+            if (args[k].name.empty()) ++slot;
+        return slot;
+    }
+    for (std::size_t j = 0; j < params.size(); ++j)
+        if (params.name(j) == a.name) return j;
+    return params.size();
+}
+
 // §28.3 K3.4 (#747 R42 / fix #3949 / fix #3971): is `e` a TOP-LEVEL consuming
 // form — the shape a read-checking walker must NOT run the broad `checkRead`
 // over, because a more specific move / await-consume check owns the diagnostic
@@ -1670,6 +1714,8 @@ public:
     // // per §27.6, §28.3.8, §9.4, v0.361
     const ast::IdentifierExpr* methodReferenceCapture(const ast::Expr& value,
                                                      std::string& why);
+    // Whether `record` builds a record in place of values that borrow nothing.
+    bool holdsNoBorrow(const ast::Expr& record) const;
     // The no-temporary-source rule of §9.7 at one field or payload slot.
     bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg,
                                 bool isCallArgument = false);
@@ -3998,6 +4044,8 @@ private:
     bool mayCarryBorrowOn(const ast::Expr& e) const;
     // Whether a call may give such a value to a `ref` or `out` location.
     bool lendsByLocation(const std::vector<ast::CallArgument>& args) const;
+    // The construction that §9.7 is asked about.
+    const ast::Expr* constructed_ = nullptr;
     // True while that walk is in a body no dataflow judges: an expression body,
     // an initializer or a getter, with the lambdas they contain.
     bool localsHaveNoDataflow_ = false;

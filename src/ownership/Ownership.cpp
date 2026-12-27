@@ -6196,16 +6196,18 @@ bool MethodOwnership::forEachBareReturnSource(
             dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
         fn(callee ? callee->target.get() : nullptr, /*isReceiver=*/true);
     }
-    for (std::size_t i = 0; i < signature->params.size() && i < call.args.size();
-         ++i) {
-        const ast::Param& p = signature->params[i];
+    CalleeFormals formals;
+    formals.declParams = &signature->params;
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const std::size_t at = boundParamIndex(call.args, i, formals);
+        if (at >= signature->params.size()) continue;
+        const ast::Param& p = signature->params[at];
         if (p.modifier.find("owned") != std::string_view::npos ||
             p.modifier.find("out") != std::string_view::npos || !p.type ||
             !bareReturnTypeMentionsParam(*p.type, returned))
             continue;
         const ast::CallArgument& arg = call.args[i];
-        fn(arg.name.empty() && !arg.isDiscard ? arg.value.get() : nullptr,
-           /*isReceiver=*/false);
+        fn(!arg.isDiscard ? arg.value.get() : nullptr, /*isReceiver=*/false);
     }
     return true;
 }
@@ -10550,8 +10552,10 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
     // value-typed (record) binding too, matching the handleReturn/handleAssignment
     // hooks for the other binding contexts.
     if (ld.initializer) {
+        // The walk over whole expressions judges one in a binding atom (§17.15).
         if (const auto* ne =
-                dynamic_cast<const ast::NewExpr*>(ld.initializer.get()))
+                dynamic_cast<const ast::NewExpr*>(ld.initializer.get());
+            ne && !ld.isBindAtomClause)
             checkRecordFromTemporary(*ne);
         // fix #4344 (§9.7 / §28.3, v0.298): the `with(...)` non-destructive-
         // update sibling of the `new Record(...)` check above. Same rule,
@@ -10559,7 +10563,8 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // temporary bound to one of its borrow-carrying fields. Pairs with
         // the matching arms in handleAssignment and handleReturn below.
         if (const auto* we =
-                dynamic_cast<const ast::WithExpr*>(ld.initializer.get()))
+                dynamic_cast<const ast::WithExpr*>(ld.initializer.get());
+            we && !ld.isBindAtomClause)
             checkRecordWithFromTemporary(*we);
         // fix #8852 (§9.7 / §28.3.8, v0.359): a record component whose
         // declared type is a function type admits only a capture-free function

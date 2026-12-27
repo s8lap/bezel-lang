@@ -644,50 +644,6 @@ CalleeFormals resolveCtorParams(const ast::NewExpr& ne, sema::SemaContext& ctx) 
                               /*exclude=*/nullptr, CtorSelect::NewSite, ctx);
 }
 
-// §22.5 (v0.184, #1973): the parameter index the argument at source position
-// `argIdx` binds to — the SAME §22.5 binding sema itself performs
-// (bindArgsToParams). The owned-sink classification below must key off the
-// BOUND parameter's `owned` modifier, not the argument's source position: a
-// named argument `name := value` binds the parameter NAMED `name` regardless of
-// where it sits, so a call that REORDERS an owned/borrow pair by name
-// (`Sink(b := r, a := new R())`) otherwise mis-maps `params[pos]`. Mapping by
-// source position both OVER-REJECTS a sound borrow (a borrow at the owned slot's
-// source index wrongly reported as consuming) AND MISSES a consume (an owned
-// binding at a borrow slot's source index never marked moved-from → the callee
-// disposes it while the caller still believes it owns it → double-free / UAF).
-//
-// The §22.5 binding rule (bindArgsToParams): positional arguments (empty
-// `.name`) precede named ones and fill parameters left-to-right — the Nth
-// positional fills parameter N; a named argument fills the parameter whose name
-// matches. Returns `params.size()` when a named argument matches no parameter
-// (an already-diagnosed §22.5 error) — every caller treats an out-of-range
-// index exactly as it treats a positional overflow (not an owned sink).
-// §22.5 (v0.184, #1973 / #2659): the parameter slot argument `argIdx` binds to.
-// A named argument `name := value` binds the formal NAMED `name`, wherever it
-// sits, so an owned/borrow classification keyed on the source position
-// mis-reads a reordered call.
-//
-// fix #3176: there is now ONE overload, over `CalleeFormals`. The
-// `std::vector<ast::Param>` twin this replaces was identical apart from where a
-// formal's name came from, and its last caller went through the view.
-std::size_t boundParamIndex(const std::vector<ast::CallArgument>& args,
-                            std::size_t argIdx, const CalleeFormals& params) {
-    const ast::CallArgument& a = args[argIdx];
-    if (a.name.empty()) {
-        // Positional: its parameter slot is the count of positional arguments
-        // before it (for a well-formed call — positionals precede named args —
-        // this equals argIdx; counting stays correct even for an already-
-        // diagnosed positional-after-named ordering).
-        std::size_t slot = 0;
-        for (std::size_t k = 0; k < argIdx; ++k)
-            if (args[k].name.empty()) ++slot;
-        return slot;
-    }
-    for (std::size_t j = 0; j < params.size(); ++j)
-        if (params.name(j) == a.name) return j;
-    return params.size();
-}
-
 // fix #3779 (§22.5 / §22.3 / §28.8, v0.286): ASK THE BOUND FORMAL, never the
 // source position. `boundParamIndex` above has existed since #1973 and states
 // the consequence of skipping it verbatim — mapping by source position
@@ -17649,6 +17605,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     const bool inRefused = inRefusedConstruction_;
     const auto constructs = [&](auto check) {
         if (!disposalWalkIsStructural_ || inRefused) return;
+        constructed_ = &e;
         check();
         inRefusedConstruction_ = refusedAt(e.span.begin, "may not be constructed from");
     };
@@ -32447,6 +32404,18 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
     bool temporary = false;
     forEachValueArm(*peelTopCastBang(&arg), [&](const ast::Expr& arm) {
         const ast::Expr* value = peelTopCastBang(&arm);
+        // The name of an atom's clause stands for what the clause made (§17.15).
+        if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(value))
+            if (const ast::Expr* bound = atomClauseInitializer(ctx_.exprSymbol(*name))) {
+                // Within the atom it is a named binding, unless the record leaves it.
+                if (constructed_ &&
+                    isReadInPlaceAfter(
+                        *constructed_,
+                        ctx_.exprSymbol(*name)->decl->span.begin.offset))
+                    return;
+                temporary |= bindsTemporaryToBorrow(slot, *bound, isCallArgument);
+                return;
+            }
         // What a static method lends is a temporary only where an argument is.
         if (forEachLentArgument(*value, [&](const ast::Expr& lent) {
                 temporary |= lendsTemporary(lent);
@@ -32488,10 +32457,24 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
             (isBorrowBearingRecordOrSpan(lenderType) &&
              (isCallArgument || !dynamic_cast<const ast::NewExpr*>(&lender))) ||
             isBorrowBearingChoiceHere(lenderType);
-        temporary |= !boxed && !copied && exprIsTemporary(lender) &&
-                     !isNullSourceExpr(*value);
+        temporary |= !boxed && !copied && !holdsNoBorrow(lender) &&
+                     exprIsTemporary(lender) && !isNullSourceExpr(*value);
     });
     return temporary;
+}
+
+bool MethodOwnership::holdsNoBorrow(const ast::Expr& record) const {
+    const auto* const built = dynamic_cast<const ast::NewExpr*>(&record);
+    const sema::TypeRef* const type = ctx_.exprType(record);
+    return built && type && type->declaration &&
+           type->declaration->kind == ast::TypeDeclKind::Record &&
+           std::all_of(built->args.begin(), built->args.end(),
+                       [&](const ast::CallArgument& a) {
+                           const ast::Expr* const value = peelTopCastBang(a.value.get());
+                           return value && (dynamic_cast<const ast::NullLiteralExpr*>(value) ||
+                                            !usingPinTypeHoldsBorrow(ctx_.exprType(*value)) ||
+                                            holdsNoBorrow(*value));
+                       });
 }
 
 bool MethodOwnership::lendsTemporary(const ast::Expr& argument) {

@@ -60,7 +60,16 @@ BEZEL_TEST(record_over_a_temporary_11186, every_position_is_refused_spec_9_7) {
              {"expression body", program("Console.WriteLine(Get());",
                                          "static method Get(): int => Use(new Pair(new Item(), "
                                          "1));")},
-             {"member read", program("Console.WriteLine(new Pair(new Item(), 1).K);")}},
+             {"member read", program("Console.WriteLine(new Pair(new Item(), 1).K);")},
+             {"named argument of a lending call",
+              program("Console.WriteLine(Use(new Pair(Same<Item>(x := new Item()), 1)));",
+                      "static method Same<T>(x: T): T => x;")},
+             {"clause of a binding atom",
+              program("Console.WriteLine(Use(new Pair((var z := new Item(); Same(z)), 1)));",
+                      "static method Same<T>(x: T): T => x;")},
+             {"record given out of an atom",
+              program("Console.WriteLine(Use((var z := new Item(); var p := new Pair(z, 1); "
+                      "p)));")}},
             "a borrow-bearing record may not be constructed from a temporary"),
         std::string());
 }
@@ -72,10 +81,16 @@ BEZEL_TEST(record_over_a_temporary_11186, record_over_a_named_object_is_kept_spe
     for (const std::string value :
          {"(if kept.N > 1 then kept else throw new Exception(\"x\"))",
           "(case kept.N of 7 => kept, _ => throw new Exception(\"x\"))",
-          "Same<Item>(kept)", "f(kept)"})
+          "Same<Item>(kept)", "Same<Item>(x := kept)", "f(kept)"})
         programs.push_back({value,
                             program("var f: (Item) -> Item := lambda(x) => x; "
                                     "Console.WriteLine(Use(new Pair(" + value + ", 1)));", same),
                             "7\n"});
+    // §17.15: within the atom the name of a clause is a named binding.
+    for (const std::string value :
+         {"Use(new Pair(z, 1))", "var p := new Pair(z, 1); Use(p)", "var p := new Pair(z, 1); p.It.N",
+          "(case new Pair(z, 1) of var p => p.It.N)"})
+        programs.push_back(
+            {value, program("Console.WriteLine((var z := new Item(); " + value + "));"), "7\n"});
     BEZEL_EXPECT_EQ(wrongRuns(programs), std::string());
 }
