@@ -26693,8 +26693,15 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
             if (sym->name == consumedName) { consumed = sym; break; }
     }
     if (!consumed) return;
+    // Several locals can hold the borrow. The message names the one declared last,
+    // whatever the order of the table is.
+    const sema::Symbol* named = nullptr;
+    const auto declaredAt = [](const sema::Symbol& local) {
+        return local.decl ? local.decl->span.begin.offset : 0;
+    };
     for (auto& [holder, st] : states_) {
         if (holder == consumed) continue;
+        if (named && declaredAt(*holder) <= declaredAt(*named)) continue;
         if (!st.borrowsFrom(consumed)) continue;
         // The check below reads a pin, over the pin's own range.
         if (st.implicitDischarge && !st.source) continue;
@@ -26709,10 +26716,12 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         const bool live =
             (st.implicitDischarge && !isFunctionTyped(*holder)) ||
             borrowHolderUsedAfter(holder, consumeLoc.offset, consumed);
-        if (!live) continue;
+        if (live) named = holder;
+    }
+    if (named) {
         report(Severity::Error, consumeLoc,
                std::string("cannot consume `") + std::string(consumedName) +
-                   "` here: the borrow held by `" + std::string(holder->name) +
+                   "` here: the borrow held by `" + std::string(named->name) +
                    "` is still live — its later use would read freed memory "
                    "(consume-site freeze, §28.3/§28.7/§30.14 v0.180)");
         return;  // one freeze diagnostic per consume site
