@@ -24,11 +24,16 @@ public class Item
   destructor N := -9; end destructor;
 end Item;
 public record Pair(It: Item, K: int);
+public choice Ch
+  One(A: Item),
+  None;
+end Ch;
 public class Holder(p: Pair)
   public N: int := p.K;
 end Holder;
 public class Program
   static method Use(p: Pair): int => p.It.N;
+  static method UseC(c: Ch): int => (case c of One(var a) => a.N, None => 0);
   )" + member + R"(
   public static method Main()
     using var kept := new Item();
@@ -72,6 +77,12 @@ BEZEL_TEST(record_over_a_temporary_11186, every_position_is_refused_spec_9_7) {
                       "p)));")}},
             "a borrow-bearing record may not be constructed from a temporary"),
         std::string());
+    // §35.3: the rule holds for a choice as well.
+    BEZEL_EXPECT_EQ(
+        notRefused({{"choice given out of an atom",
+                     program("Console.WriteLine(UseC((var z := new Item(); Ch.One(z))));")}},
+                   "a choice that holds borrows may not be constructed from a temporary"),
+        std::string());
 }
 
 // §36.4: a `throw` arm gives no value. §36.5: a call lends what its arguments are.
@@ -88,7 +99,8 @@ BEZEL_TEST(record_over_a_temporary_11186, record_over_a_named_object_is_kept_spe
                             "7\n"});
     // §17.15: within the atom the name of a clause is a named binding.
     for (const std::string value :
-         {"Use(new Pair(z, 1))", "var p := new Pair(z, 1); Use(p)", "var p := new Pair(z, 1); p.It.N",
+         {"Use(new Pair(z, 1))", "UseC(Ch.One(z))", "var p := new Pair(z, 1); Use(p)",
+          "var p := Ch.One(z); UseC(p)", "var p := new Pair(z, 1); p.It.N",
           "(case new Pair(z, 1) of var p => p.It.N)"})
         programs.push_back(
             {value, program("Console.WriteLine((var z := new Item(); " + value + "));"), "7\n"});

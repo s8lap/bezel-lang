@@ -2144,8 +2144,7 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         if (dynamic_cast<const ast::NullCondMemberExpr*>(call->callee.get())) {
             recordMovesInMaybeEvaluated(
                 [&] {
-                    recordMovesInArgs(call->args, call->callee.get(),
-                                      ctx_.exprType(e));
+                    recordMovesInArgs(call->args, call->callee.get());
                 },
                 /*absorbing=*/false, e.span.begin);
             return;
@@ -2155,7 +2154,7 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         if (auto* iife =
                 dynamic_cast<const ast::LambdaExpr*>(call->callee.get()))
             markBorrowOutWritesOfLambda(*iife);
-        recordMovesInArgs(call->args, call->callee.get(), ctx_.exprType(e));
+        recordMovesInArgs(call->args, call->callee.get());
         return;
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
@@ -2163,8 +2162,7 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         // callee evaluates none of its argument expressions.
         recordMovesInMaybeEvaluated(
             [&] {
-                recordMovesInArgs(nc->args, nc->callee.get(),
-                                  ctx_.exprType(e));
+                recordMovesInArgs(nc->args, nc->callee.get());
             },
             /*absorbing=*/false, e.span.begin);
         return;
@@ -2682,8 +2680,7 @@ static bool moveOnlyArgIsConsumed(const ast::Expr* callee,
                                   const ast::CallArgument& a);
 
 void MethodOwnership::recordMovesInArgs(const std::vector<ast::CallArgument>& args,
-                       const ast::Expr* callee,
-                       const sema::TypeRef* choiceInstTy) {
+                       const ast::Expr* callee) {
     // Resolve callee parameter list for implicit ownership transfer check.
     //
     // fix #3176 (§22.3 / §2.5, v0.254): through `resolveCalleeParams`, so an
@@ -2722,33 +2719,6 @@ void MethodOwnership::recordMovesInArgs(const std::vector<ast::CallArgument>& ar
     const sema::ChoiceCaseSymbol* calleeChoiceCase =
         callee ? dynamic_cast<sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee))
                : nullptr;
-    // §35.3 (v0.334): "An argument to a plain class- or interface-typed
-    // payload slot is a borrow, and §9.7's no-temporary-source rule applies
-    // verbatim: constructing a choice that holds borrows (§35.4's holds-borrows
-    // property — borrow-bearing or owning alike) from a temporary bound to a
-    // borrow-carrying payload is rejected (bind the source to a named local
-    // first)."
-    //
-    // The holds-borrows gate is §35.4's property read "whatever the
-    // classification" (§3.6's holds-borrows row). A choice that does NOT hold
-    // borrows (value-like, or every payload an owned marker / a value type)
-    // takes no such borrow, so §9.7's rule has nothing to say and a temporary
-    // bound to it is an ordinary unbound owned temporary — ADMITTED; that
-    // boundary is pinned by the ADMIT CONTROL rows.
-    //
-    // The instantiation is read from the CONSTRUCTION CallExpr's own stamped
-    // type rather than the `C.N` MemberAccess target: ExprTypecheck_Calls.cpp
-    // stamps that target only after the callee resolves, so in this pass
-    // `ctx_.exprType(*ma->target)` reads back NULL for every choice construction
-    // reaching here. The §28.1 erasure oracle gets away with the MemberAccess
-    // spelling only because it is gated on `userOwned`, so a plain slot never
-    // asks the question. This call's own type carries the concrete
-    // instantiation with its type arguments (§28.1 / §3.6 rule 2).
-    // // per §35.3, §35.4
-    if (calleeChoiceCase && choiceInstTy) {
-        if (isBorrowBearingChoice(choiceInstTy))
-            checkChoiceCaseFromTemporary(*calleeChoiceCase, args, choiceInstTy);
-    }
     std::size_t pos = 0;
     for (const auto& a : args) {
         if (!a.value) { ++pos; continue; }
@@ -17617,6 +17587,15 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
         sub(call->callee);
         if (disposalWalkIsStructural_) noteCallBoundedLiterals(*call);
+        // §35.3: §9.7's rule applies verbatim to a choice that holds borrows. The type of
+        // the call carries the instantiation (§3.6).
+        const auto* const made =
+            dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*call->callee));
+        if (const sema::TypeRef* const type = made ? ctx_.exprType(e) : nullptr;
+            type && isBorrowBearingChoice(type) && disposalWalkIsStructural_) {
+            constructed_ = &e;
+            checkChoiceCaseFromTemporary(*made, call->args, type);
+        }
         scanFieldReadArgsInArgs(call->args);
         scanFieldReadArgsInCall(call->callee.get(), call->args, nullptr);
         // §37.3 (#11139, #11138): the dataflow judges a disposal only where it

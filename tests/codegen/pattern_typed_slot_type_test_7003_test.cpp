@@ -213,16 +213,17 @@ class C
   public static method Main(): int
     using var circle := new Circle();
     using var sq := new Sq();
+    using var big := new Big();
     Console.WriteLine(T(Ch.Hold(circle, 4)));
     Console.WriteLine(T(Ch.Hold(circle, null)));
     Console.WriteLine(T(Ch.Hold(sq, null)));
     Console.WriteLine(T(Ch.Hold(null, 8)));
     Console.WriteLine(T(Ch.Hold(null, null)));
-    Console.WriteLine(T(Ch.Two(new Sq(), new Circle())));
-    Console.WriteLine(T(Ch.Two(new Sq(), new Sq())));
-    Console.WriteLine(T(Ch.Two(new Circle(), null)));
-    Console.WriteLine(T(Ch.Two(new Big(), "x")));
-    Console.WriteLine(T(Ch.Two(new Sq(), "x")));
+    Console.WriteLine(T(Ch.Two(sq, circle)));
+    Console.WriteLine(T(Ch.Two(sq, sq)));
+    Console.WriteLine(T(Ch.Two(circle, null)));
+    Console.WriteLine(T(Ch.Two(big, "x")));
+    Console.WriteLine(T(Ch.Two(sq, "x")));
     Console.WriteLine(T(Ch.Nope));
     return 0;
   end Main;
@@ -507,8 +508,10 @@ class C
     return (case o of W(A(var s: Circle)) => "wac", W(A(var s: Sq)) => "was", W(B(var n: int)) => "wb" + n.ToString(), W(_) => "wother", V(var x: Inner) => "vinner", V(var x: int) => "vint", _ => "none");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(Outer.W(Inner.A(new Circle()))));
-    Console.WriteLine(T(Outer.W(Inner.A(new Sq()))));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    Console.WriteLine(T(Outer.W(Inner.A(circle))));
+    Console.WriteLine(T(Outer.W(Inner.A(sq))));
     Console.WriteLine(T(Outer.W(Inner.A(null))));
     Console.WriteLine(T(Outer.W(Inner.B(4))));
     Console.WriteLine(T(Outer.W(Inner.B(null))));

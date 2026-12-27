@@ -3007,8 +3007,7 @@ private:
     void recordDischargeOperandMoves(const ast::Expr& e, bool isArgument);
 
     void recordMovesInArgs(const std::vector<ast::CallArgument>& args,
-                           const ast::Expr* callee = nullptr,
-                           const sema::TypeRef* choiceInstTy = nullptr);
+                           const ast::Expr* callee = nullptr);
 
     // fix #4095 (§9.7 / §22.7 / §22.8, v0.295): a record constructor's leading
     // `this(...)` chain argument that is a fresh owned producer (`new T(...)`)
