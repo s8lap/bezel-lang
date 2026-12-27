@@ -80,3 +80,30 @@ BEZEL_TEST(passed_closure_over_disposed_8709,
             "which may have already been disposed on another branch, and a call it is passed to may invoke it here"),
         std::string{});
 }
+
+BEZEL_TEST(passed_closure_over_disposed_8709,
+           query_enumerated_after_the_kill_is_refused_spec_39_3) {
+    const std::string gen =
+        "public class G public static method Of(f: () -> int): IEnumerable<int> "
+        "yield return f(); end Of; end G;";
+    const std::string begin =
+        "var d := new R(7); var h := lambda() => d.N; var xs: Array<int> := [3, 1]; "
+        "d.Dispose(); ";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"loop", program(begin + "for var x in xs.Where(lambda(a) => d.N > a) do "
+                                      "Console.WriteLine(x); end;")},
+             {"loop over a call of a closure",
+              program(begin + "for var x in xs.Select(lambda(a) => h() + a) do "
+                              "Console.WriteLine(x); end;")},
+             {"terminal operator",
+              program(begin + "Console.WriteLine(xs.Where(lambda(a) => d.N > a)"
+                              ".Select(lambda(a) => a).Count());")},
+             {"named query",
+              program(begin + "using var q := xs.Where(lambda(a) => d.N > a); "
+                              "Console.WriteLine(q.Count());")},
+             {"iterator", program(begin + "for var x in G.Of(h) do Console.WriteLine(x); end;",
+                                  gen)}},
+            "captures `d` which was disposed before this invocation"),
+        std::string{});
+}

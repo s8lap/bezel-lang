@@ -7342,6 +7342,17 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
     }
 }
 
+// The receiver of a call of a built-in member, `xs.Count()` or `xs?.Count()`.
+static const ast::Expr* builtinReceiver(const ast::Expr* callee,
+                                        const sema::SemaContext& ctx) {
+    if (!callee || ctx.exprSymbol(*callee)) return nullptr;
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        return member->target.get();
+    if (const auto* member = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        return member->target.get();
+    return nullptr;
+}
+
 // §39.3: "Passing such a closure — a local that holds it, or a lambda literal
 // written as the argument — after the kill, with no such reassignment between them,
 // is a use of the variable too, where the parameter is call-bounded (§40.1) and the
@@ -7349,8 +7360,8 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
 // frame".
 void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     const ast::Expr& call, const ast::Expr* callee,
-    const std::vector<ast::CallArgument>& args) {
-    if (isDeferredActivationCallResult(call)) return;
+    const std::vector<ast::CallArgument>& args, bool enumerated) {
+    if (!enumerated && isDeferredActivationCallResult(call)) return;
     // A choice case stores its payload, as a record its component (§35.4).
     if (callee && dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee)))
         return;
@@ -7359,7 +7370,11 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
                                       ? resolveCtorParams(*construction, ctx_)
                                       : calleeOrChainFormals(callee, args);
     const sema::TypeRef* const calleeType = callee ? ctx_.exprType(*callee) : nullptr;
-    const auto* const member = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    const ast::Expr* const receiver = builtinReceiver(callee, ctx_);
+    const auto* const access = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    const auto* const nullCond = dynamic_cast<const ast::NullCondMemberExpr*>(callee);
+    const std::string_view name =
+        access ? access->member : nullCond ? nullCond->member : std::string_view();
     const auto isCallBounded = [&](std::size_t arg) {
         if (formals.valid()) {
             // A primary constructor keeps its function-typed argument in a field.
@@ -7378,12 +7393,11 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
                    calleeType->funcParams[arg].type &&
                    calleeType->funcParams[arg].type->kind ==
                        sema::TypeRef::Kind::Function;
-        if (!member || ctx_.exprSymbol(*callee)) return false;
+        if (!receiver) return false;
         // A comparer or a factory (stdlib §3, §4), and a query that runs before it
         // returns, `xs.Any(f)` (stdlib §5).
-        return member->member == "Sort" || member->member == "Sorted" ||
-               (member->member == "GetOrAdd" && arg == 1) ||
-               sema::stdlibLinqCallbackLookup(member->member, args.size(), arg);
+        return name == "Sort" || name == "Sorted" || (name == "GetOrAdd" && arg == 1) ||
+               sema::stdlibLinqCallbackLookup(name, args.size(), arg);
     };
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (!args[i].value) continue;
@@ -7399,6 +7413,56 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
         checkTransitiveCapturesDisposed(*literal, visited, value.span.begin,
                                         /*passed=*/true);
     }
+}
+
+// §39.3: the invocation of a closure after the kill is a use. An iterator or a lazy query
+// (§29.11) makes it where it is enumerated.
+void MethodOwnership::checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& source) {
+    const sema::TypeRef* const type = ctx_.exprType(source);
+    if (!type || type->kind != sema::TypeRef::Kind::Named) return;
+    // The type of a built-in query has no name.
+    if (const std::string_view head = type->headName();
+        !head.empty() && !common::isIterableInterfaceHead(head))
+        return;
+    common::forEachValueLeaf(&source, ctx_, [&](const ast::Expr& leaf) {
+        const ast::Expr* query = peelTopCastBang(&leaf);
+        // LOCALDECL-ONLY: a frame is no compile-time constant (§21.1).
+        if (sema::Symbol* s = ctx_.exprSymbol(*query);
+            s && !scopedAssignedSyms_.count(s))
+            if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(s->decl);
+                ld && ld->initializer)
+                query = peelTopCastBang(ld->initializer.get());
+        const ast::Expr* callee = nullptr;
+        const std::vector<ast::CallArgument>* args = nullptr;
+        if (const auto* call = dynamic_cast<const ast::CallExpr*>(query)) {
+            callee = call->callee.get();
+            args = &call->args;
+        } else if (const auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(query)) {
+            callee = nc->callee.get();
+            args = &nc->args;
+        }
+        if (!callee) return;
+        checkPassedClosuresOverDisposedCaptures(*query, callee, *args,
+                                                /*enumerated=*/true);
+        if (const ast::Expr* receiver = builtinReceiver(callee, ctx_)) {
+            checkEnumeratedQueryOverDisposedCaptures(*receiver);
+            for (const auto& arg : *args)  // `xs.Concat(ys)`
+                if (arg.value) checkEnumeratedQueryOverDisposedCaptures(*arg.value);
+        }
+    });
+}
+
+// A terminal operator enumerates its receiver, and a call may enumerate its arguments.
+void MethodOwnership::checkQueriesEnumeratedByCall(
+    const ast::Expr& call, const ast::Expr* callee,
+    const std::vector<ast::CallArgument>& args) {
+    if (isDeferredActivationCallResult(call) ||
+        (callee && dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee))))
+        return;
+    if (const ast::Expr* receiver = builtinReceiver(callee, ctx_))
+        checkEnumeratedQueryOverDisposedCaptures(*receiver);
+    for (const auto& arg : args)
+        if (arg.value) checkEnumeratedQueryOverDisposedCaptures(*arg.value);
 }
 
 // The explicitly disposed local or `owned` parameter that a function value captures.
@@ -8539,6 +8603,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*call, call->callee.get(),
                                                     call->args);
+            checkQueriesEnumeratedByCall(*call, call->callee.get(), call->args);
             checkArgumentConsumeFreeze(call->args);
         }
         for (const auto& a : call->args)
@@ -8575,6 +8640,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         }
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*nc, nc->callee.get(), nc->args);
+            checkQueriesEnumeratedByCall(*nc, nc->callee.get(), nc->args);
             checkArgumentConsumeFreeze(nc->args);
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
@@ -8638,6 +8704,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         }
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*ne, nullptr, ne->args);
+            if (!resolveCtorParams(*ne, ctx_).primaryCtor)
+                checkQueriesEnumeratedByCall(*ne, nullptr, ne->args);
             checkArgumentConsumeFreeze(ne->args);
         }
         for (const auto& a : ne->args)

@@ -4374,7 +4374,11 @@ private:
     // callee may invoke before it returns.
     void checkPassedClosuresOverDisposedCaptures(
         const ast::Expr& call, const ast::Expr* callee,
-        const std::vector<ast::CallArgument>& args);
+        const std::vector<ast::CallArgument>& args, bool enumerated = false);
+    // §39.3, §29.11: a query runs its callbacks where it is enumerated.
+    void checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& source);
+    void checkQueriesEnumeratedByCall(const ast::Expr& call, const ast::Expr* callee,
+                                      const std::vector<ast::CallArgument>& args);
     void checkArgumentConsumeFreeze(const std::vector<ast::CallArgument>& args);
     sema::Symbol* disposedCaptureOf(const ast::Expr& value) const;
     // §28.2 (v0.357), #7435: the lambda literal a function-typed local names
