@@ -113,12 +113,14 @@ class C
     return (case p of SP(var c: Circle, var i: int) when i > 3 => "bigcircle", SP(var c: Circle, var i: int) => "circle" + i.ToString(), SP(var s, var i: int) when i = 0 => "zero", SP(var s, var i) => "any", _ => "other");
   end T;
   public static method Main(): int
-    Console.WriteLine(T(new SP(new Circle(), 9)));
-    Console.WriteLine(T(new SP(new Circle(), 2)));
-    Console.WriteLine(T(new SP(new Sq(), 0)));
-    Console.WriteLine(T(new SP(new Sq(), 5)));
-    Console.WriteLine(T(new SP(new Sq(), null)));
-    Console.WriteLine(T(new SP(new Circle(), null)));
+    using var circle := new Circle();
+    using var sq := new Sq();
+    Console.WriteLine(T(new SP(circle, 9)));
+    Console.WriteLine(T(new SP(circle, 2)));
+    Console.WriteLine(T(new SP(sq, 0)));
+    Console.WriteLine(T(new SP(sq, 5)));
+    Console.WriteLine(T(new SP(sq, null)));
+    Console.WriteLine(T(new SP(circle, null)));
     return 0;
   end Main;
 end C;)BZL"),
@@ -154,13 +156,15 @@ class C
     return (case c of Box(var n: int) => "int" + (n + 1).ToString(), Box(var s: string) => "str" + s, Box(var p: Pt) => "pt" + p.X.ToString(), _ => "other");
   end U;
   public static method Main(): int
+    using var circle := new Circle();
+    using var sq := new Sq();
     Console.WriteLine(T(new OB(Bx.I(41), 0)));
     Console.WriteLine(T(new OB("hey", 0)));
     Console.WriteLine(T(new OB(Bx.Z(true), 0)));
     Console.WriteLine(T(new OB(Bx.L(5L), 0)));
     Console.WriteLine(T(new OB(Bx.P(new Pt(8, 9)), 0)));
-    Console.WriteLine(T(new OB(new Circle(), 0)));
-    Console.WriteLine(T(new OB(new Sq(), 0)));
+    Console.WriteLine(T(new OB(circle, 0)));
+    Console.WriteLine(T(new OB(sq, 0)));
     Console.WriteLine(T(new OB(null, 0)));
     Console.WriteLine(U(Ch.Box(Bx.I(41))));
     Console.WriteLine(U(Ch.Box("hey")));
@@ -244,14 +248,16 @@ class C
     return (case c of Has(var v: int) => "int" + v.ToString(), Has(var v: Circle) => "circle", Has(var v: Object) => "obj", _ => "none");
   end G;
   public static method Main(): int
+    using var circle := new Circle();
+    using var sq := new Sq();
     Console.WriteLine(T(new Box<int?>(5, 1)));
     Console.WriteLine(T(new Box<int?>(null, 1)));
-    Console.WriteLine(U(new Box<Shape?>(new Circle(), 1)));
-    Console.WriteLine(U(new Box<Shape?>(new Sq(), 1)));
+    Console.WriteLine(U(new Box<Shape?>(circle, 1)));
+    Console.WriteLine(U(new Box<Shape?>(sq, 1)));
     Console.WriteLine(U(new Box<Shape?>(null, 1)));
     Console.WriteLine(G(Gc<Object?>.Has(Bx.I(3))));
-    Console.WriteLine(G(Gc<Object?>.Has(new Circle())));
-    Console.WriteLine(G(Gc<Object?>.Has(new Sq())));
+    Console.WriteLine(G(Gc<Object?>.Has(circle)));
+    Console.WriteLine(G(Gc<Object?>.Has(sq)));
     Console.WriteLine(G(Gc<Object?>.Has(null)));
     return 0;
   end Main;

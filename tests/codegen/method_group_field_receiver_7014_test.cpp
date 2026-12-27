@@ -43,8 +43,10 @@
 // fix that only moved the explicit spelling would leave the two disagreeing.
 
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::notRefused;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -125,17 +127,12 @@ BEZEL_TEST(method_group_field_receiver_7014,
     BEZEL_EXPECT_EQ(r.stdoutText, "disposed\nafter\n0\n");
 }
 
-// The same storage, the group formed AFTER the explicit dispose. §28.2's
-// use-after-dispose regime covers this program (the compiler warns — the
-// diagnostic is pinned in tests/ownership/), and the RUNTIME obligation is
-// that the capture must not be a null pointer and must not be a freed one:
-// the group's invocation is the already-set dispose flag's no-op.
-//
-// PRE-FIX (the explicit spelling): the explicit `Dispose()` reclaimed the
-// field's block eagerly, so the group captured a freed block.
+// The same storage, the group formed AFTER the explicit dispose. Nothing stores a new
+// value in between, so the read of `this.d` is refused (§39.3 *Use after a dominating
+// field write*). Before #7014 the group captured a freed block.
 BEZEL_TEST(method_group_field_receiver_7014,
-           spec_28_2_owned_field_group_formed_after_the_dispose_does_not_crash) {
-    auto r = runAotChecked(
+           owned_field_group_formed_after_the_dispose_is_refused_spec_39_3) {
+    const std::string program =
         std::string(kOwnedFieldHolder) +
         "  this.d.Dispose(); "
         "  var f := this.d.Dispose; "
@@ -147,8 +144,7 @@ BEZEL_TEST(method_group_field_receiver_7014,
         "  var h := new Holder(); "
         "  Console.WriteLine(h.Go()); "
         "  return 0; "
-        "end Main; end C;");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "disposed\nafter\n0\n");
+        "end Main; end C;";
+    BEZEL_EXPECT_EQ(notRefused({{"group", program}}, "read of `this.d` after the explicit disposal"),
+                    std::string{});
 }

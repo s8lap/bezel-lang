@@ -2,9 +2,9 @@
 //
 // Spec §17.15 / §28.3 K8.5 / K7.4, v0.216 (#2098 review F2): the
 // EXPRESSION-BODY (`=> E`) siblings of the staged binding-atom rejections.
-// An expression-bodied member runs no ownership dataflow, but codegen lowers
-// the K8.5 boundary unconditionally via the shared predicate — so the
-// staged bounds are enforced STRUCTURALLY there
+// An expression-bodied member runs the ownership rules since #7904. Codegen
+// lowers the K8.5 boundary unconditionally via the shared predicate, so the
+// staged bounds are enforced STRUCTURALLY there too
 // (checkBindAtomExprBodyStaged):
 //   (1) an owned clause-initializer form outside the decidable set (a
 //       Task-family mint) — previously a silent Task-frame leak;
@@ -54,8 +54,9 @@ class C
   // IIFE-consume shape).
   // §A.4 / proposal 0090 (v0.246): call-site transfer uses `move`, not `owned`.
   public static method F(): int => (var c := new Res(1); W.Run(lambda(): int => W.Sink(move c)));
-  // CHECK: :[[@LINE-1]]:{{[0-9]+}}: a closure inside a binding atom may not reference the atom's owned binding `c` in an expression-bodied member
-  // CHECK-SAME: use a block body
+  // An expression body runs the ownership rules since #7904 (§22.2), so the rule on
+  // captured owned bindings reports it.
+  // CHECK: :[[@LINE-3]]:{{[0-9]+}}: cannot transfer captured owned binding `c` inside a closure
 
   // Control: the legal unconditional consume in a `=>` body compiles with no
   // diagnostic (nothing between (3)'s match and end of output names `G`).

@@ -97,7 +97,7 @@ BEZEL_TEST(codegen_pattern_typed_slot_binding_null_7002, string_slot) {
 BEZEL_TEST(codegen_pattern_typed_slot_binding_null_7002, class_slot) {
     BEZEL_EXPECT_EQ(
         plainOut(
-            "module M; public class K public method Hi(): string return \"hi\"; end Hi; end K; record KP(A: K?, B: int); class C public static method T(pr: KP): string return (case pr of KP(var a: K, var n) => a.Hi(), _ => \"nobind\"); end T; public static method Main(): int Console.WriteLine(T(new KP(null, 3))); Console.WriteLine(T(new KP(new K(), 3))); return 0; end Main; end C;"),
+            "module M; public class K public method Hi(): string return \"hi\"; end Hi; end K; record KP(A: K?, B: int); class C public static method T(pr: KP): string return (case pr of KP(var a: K, var n) => a.Hi(), _ => \"nobind\"); end T; public static method Main(): int using var k := new K(); Console.WriteLine(T(new KP(null, 3))); Console.WriteLine(T(new KP(k, 3))); return 0; end Main; end C;"),
         std::string("nobind\nhi\n"));
 }
 
