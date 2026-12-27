@@ -166,10 +166,13 @@ BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
             {{"next iteration", over("for var i in 0..<2 do Console.WriteLine(v.N); "
                                      "q := P.Nil; end;")},
              {"after the loop", over("var i := 0; while i < 1 do q := P.Nil; i := i + 1; "
-                                     "end; Console.WriteLine(v.N);")},
-             {"closure", over("var f := lambda(): int => v.N; q := P.One(new R(2)); "
-                              "Console.WriteLine(f());")}},
+                                     "end; Console.WriteLine(v.N);")}},
             "the borrow held by the match binding `v` is still live"),
+        std::string{});
+    BEZEL_EXPECT_EQ(
+        notRefused({{"closure", over("var f := lambda(): int => v.N; q := P.One(new R(2)); "
+                                     "Console.WriteLine(f());")}},
+                   "cannot consume `q` here: the borrow held by `f` is still live"),
         std::string{});
 }
 

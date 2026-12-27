@@ -193,8 +193,49 @@ BEZEL_TEST(member_read_holder_9404, match_binding_keeps_its_source_spec_19_3) {
              {"holder", program("var n := 0; " + match + "var w := v.Me(); h.Dispose(); n := "
                                 "w.N - 7;" + end), ""},
              {"moved", program("var n := 0; " + match + "Take(move h); n := v.N - 7;" + end),
-              ""}}),
+              ""},
+             {"holder, moved", program("var n := 0; " + match + "var w := v; Take(move h); n := "
+                                       "w.N - 7;" + end), ""},
+             {"holder through a call, moved",
+              program("var n := 0; " + match + "var w := v.Me(); Take(move h); n := w.N - 7;" +
+                      end), ""}}),
         std::string());
+}
+
+// The other way round: the scrutinee's variable holds something else by the end of `h`.
+BEZEL_TEST(member_read_holder_9404, match_binding_dies_with_its_source_spec_39_3) {
+    const std::vector<std::pair<std::string, std::string>> matches = {
+        {"whole", "var x := h.Inner; case x of var v => do x := d; "},
+        {"typed", "var x := h.Opt!; case x of var v: D => do x := d; "},
+        {"join", "var x := h.Inner; case (if c then x else h.Get()) of var v => do x := d; "},
+        {"record field", "var x := new View(h.Inner, 1); case x of View(var v, _) => do x := new "
+                         "View(d, 1); "},
+        {"nested", "var x := h.Inner; case x of var u => do x := d; case u of var v => do "}};
+    std::vector<std::pair<std::string, std::string>> disposed;
+    std::vector<std::pair<std::string, std::string>> consumed;
+    for (const auto& [label, match] : matches) {
+        const std::string end = (label == "nested" ? " end end case;" : std::string()) +
+                                " end end case; return n;";
+        for (const std::string use :
+             {"n := v.N;", "var f := lambda(): int => v.N; n := f();"}) {
+            disposed.push_back({label + " " + use, program("var n := 0; " + match +
+                                                           "h.Dispose(); " + use + end)});
+            consumed.push_back({label + " " + use, program("var n := 0; " + match +
+                                                           "Take(move h); " + use + end)});
+        }
+        disposed.push_back({label + ", held", program("var n := 0; " + match + "var w := v; "
+                                                      "h.Dispose(); n := w.N;" + end)});
+        consumed.push_back({label + ", in a record",
+                            program("var n := 0; " + match + "var w := new View(v, 1); Take(move "
+                                    "h); n := w.Item.N;" + end)});
+        consumed.push_back({label + ", overwritten",
+                            program("var n := 0; " + match + "h := new H(d); n := v.N;" + end)});
+    }
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused(disposed, "after a dominating explicit Dispose() of `h`"),
+        std::string());
+    BEZEL_EXPECT_EQ(bezel::test::notRefused(consumed, "cannot consume `h` here"),
+                    std::string());
 }
 
 // §39.2: consuming the owner while such a holder is read later.
