@@ -25,7 +25,7 @@ end Point;
 
 public record PointBox: IEnumerable<Point>
   public method GetEnumerator(): owned IEnumerator<Point>
-    return new Array<Point>(0).GetEnumerator();
+    yield break;
   end GetEnumerator;
 end PointBox;
 

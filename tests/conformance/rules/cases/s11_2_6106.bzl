@@ -22,7 +22,7 @@ public class Base
   public method Remove(item: int): bool return false; end Remove;
   public method Insert(index: int, item: int) end Insert;
   public method GetEnumerator(): owned IEnumerator<int>
-    return new Array<int>(0).GetEnumerator();
+    yield break;
   end GetEnumerator;
 end Base;
 

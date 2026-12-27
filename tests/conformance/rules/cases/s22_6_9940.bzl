@@ -20,7 +20,7 @@ end Animal;
 public enum E: IEnumerable<int>
   A, B;
   public method GetEnumerator(): owned IEnumerator<int>
-    return new Array<int>(0).GetEnumerator();
+    yield break;
   end GetEnumerator;
 end E;
 

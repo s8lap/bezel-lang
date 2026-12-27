@@ -12,7 +12,9 @@ module Conf;
 public class MyG: IGrouping<int, int>
   public property Key: int => 1;
   public property Extra: int => 9;
-  public method GetEnumerator(): owned IEnumerator<int> => new Array<int>().GetEnumerator();
+  public method GetEnumerator(): owned IEnumerator<int>
+    yield break;
+  end GetEnumerator;
 end MyG;
 public class C
   public static method Show(g: IGrouping<int, int>): int

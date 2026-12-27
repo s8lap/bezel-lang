@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.3
 //! title: a field that is assigned `null` after its disposal may be tested
-//! rule: Assign `r.f := null;` to empty it.
+//! rule: Assign `r.f := null;` to empty a nullable field.
 //! cites: 39.3, 38.3
 //! expect: run
 //! output: disposed 1
@@ -16,8 +16,6 @@ public class Item
   public constructor(n: int)
     N := n;
   end constructor;
-
-  public method Eat(owned o: Item): int => N + o.N;
 
   destructor
     Console.WriteLine($"disposed {N}");

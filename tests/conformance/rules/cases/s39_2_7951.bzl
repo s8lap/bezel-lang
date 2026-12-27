@@ -16,8 +16,6 @@ public class Item
     N := n;
   end constructor;
 
-  public method Eat(owned o: Item): int => N + o.N;
-
   destructor
     Console.WriteLine($"disposed {N}");
   end destructor;
@@ -28,10 +26,6 @@ public class Tray
 
   public method Child(): Item => _i;
 end Tray;
-
-public class Bin
-  public static method Drop(owned t: Tray): int => 1;
-end Bin;
 
 public extension Item
   public method Take(owned t: Tray): int => this.N;

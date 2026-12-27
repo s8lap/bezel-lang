@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 9.7
 //! title: a record that holds a span may be built from a fresh span over a named array
-//! rule: An argument that is itself a value that holds borrows is not such a temporary.
+//! rule: An argument that is itself a value that holds borrows is judged by the borrows it
+//!   carries.
 //! cites: 9.7, 36.5
 //! expect: run
 //! output: 5

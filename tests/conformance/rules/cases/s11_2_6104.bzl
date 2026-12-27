@@ -23,7 +23,7 @@ public class MyL<T>: IList<T>
   public method Remove(item: T): bool return false; end Remove;
   public method Insert(index: int, item: T) end Insert;
   public method GetEnumerator(): owned IEnumerator<T>
-    return new Array<T>().GetEnumerator();
+    yield break;
   end GetEnumerator;
 end MyL;
 

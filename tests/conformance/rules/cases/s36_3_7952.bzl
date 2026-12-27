@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 36.3
 //! title: an owned value may be assigned to a loop variable over an owning source
-//! rule: and a loop variable over an owning source are owned-state ones
+//! rule: and a loop variable over a source of type `IOwningEnumerable<T>` or its asynchronous
+//!   form, such as `xs.Drain()`, are owned-state ones
 //! cites: 36.3, 29.2, 38.3
 //! expect: run
 //! output: disposed 1
@@ -17,8 +18,6 @@ public class Item
   public constructor(n: int)
     N := n;
   end constructor;
-
-  public method Eat(owned o: Item): int => N + o.N;
 
   destructor
     Console.WriteLine($"disposed {N}");

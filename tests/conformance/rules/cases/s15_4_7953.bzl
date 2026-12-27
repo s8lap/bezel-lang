@@ -18,8 +18,6 @@ public class Item
     N := n;
   end constructor;
 
-  public method Eat(owned o: Item): int => N + o.N;
-
   destructor
     Console.WriteLine($"disposed {N}");
   end destructor;

@@ -21,7 +21,7 @@ public class RoBox: IReadOnlyCollection<Animal>
   public constructor() end constructor;
   public readonly property Count: int := 0;
   public method GetEnumerator(): owned IEnumerator<Animal>
-    return new Array<Animal>(0).GetEnumerator();
+    yield break;
   end GetEnumerator;
 end RoBox;
 

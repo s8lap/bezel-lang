@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 39.3
 //! title: a field that was disposed on one path is still not null
-//! rule: The disposal does not empty the field, so the test would answer `false`.
+//! rule: The disposal does not empty the field, so the test would not tell that the value was
+//!   disposed.
 //! cites: 39.3, 37.1
 //! expect: run
 //! output: disposed 1
@@ -16,8 +17,6 @@ public class Item
   public constructor(n: int)
     N := n;
   end constructor;
-
-  public method Eat(owned o: Item): int => N + o.N;
 
   destructor
     Console.WriteLine($"disposed {N}");
