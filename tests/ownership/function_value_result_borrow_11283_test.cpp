@@ -79,7 +79,12 @@ end IShape;
 public record Sq(S: int): IShape
   public method Area(): int => S * S;
 end Sq;
+public class Holder
+  public Kept: IShape? := null;
+end Holder;
 public class Make
+  public static method See(s: IShape): int => s.Area();
+  public static method Put(h: Holder, s: IShape): int h.Kept := s; return 1; end Put;
   public static method Lam(): () -> IShape => lambda() => new Sq(3);
   public method Own(): () -> IShape => lambda() => new Sq(3);
   public static method Named(): () -> IShape
@@ -89,12 +94,21 @@ public class Make
     if n > 0 then return Rec(n - 1); end;
     return lambda() => new Sq(3);
   end Rec;
+  public static method Curry(n: int): () -> () -> IShape
+    if n > 0 then return lambda() => Curry(n - 1)(); end;
+    return lambda() => lambda() => new Sq(3);
+  end Curry;
 end Make;)";
     std::string wrong;
     for (const std::string function :
          {"var h: () -> IShape := lambda() => do var k := new Sq(3); return k; end;",
           "var h := Make.Lam();", "using var m := new Make(); var h := m.Own();",
           "var h := Make.Named();", "var h := Make.Rec(2);",
+          "var h := Make.Curry(2)();",
+          "var h: () -> IShape := lambda() => do var z: IShape := new Sq(3); var y: IShape := z; "
+          "return y; end;",
+          "var h: () -> IShape := lambda() => do var z: IShape := new Sq(3); var k := z.Area() + "
+          "Make.See(z); return z; end;",
           "const h: () -> IShape := lambda() => new Sq(3);"}) {
         const auto r = bezel::test::runAotChecked(
             program("var t := 0; for var i in 0..<50 do " + function +
@@ -104,4 +118,12 @@ end Make;)";
         if (r.exitCode != 0 || r.stdoutText != "450\n") wrong += function + "; ";
     }
     BEZEL_EXPECT_EQ(wrong, std::string{});
+    // The holder reads the box after the caller is done with it.
+    const auto r = bezel::test::runAotChecked(
+        program("using var k := new Holder(); var t := 0; for var i in 0..<50 do if i > 0 then t "
+                ":= t + k.Kept!.Area() - 9; end; var h: () -> IShape := lambda() => do var z: "
+                "IShape := new Sq(3); var s := $\"{Make.Put(k, z)}\"; return z; end; using var x: "
+                "IShape := h(); t := t + x.Area(); end; Console.WriteLine(t);",
+                shapes));
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string{"450\n"});
 }

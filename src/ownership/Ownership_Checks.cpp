@@ -1,3 +1,4 @@
+#include "ownership/ExprWalker.hpp"
 #include "ownership/Ownership_impl.hpp"
 #include "ownership/StmtWalker.hpp"  // fix #3656: forEachNestedStmt — single
                                     // source of truth for the statement
@@ -15943,7 +15944,12 @@ bool MethodOwnership::lambdasCalled(const ast::Expr* callee, CalledLambdas& call
     }
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
         if (isFunctionValueCall(*call)) {
-            CalledLambdas makers{{}, called.entered};
+            // The call again, while its own result is looked for: it adds nothing. In a
+            // search for the maker of that result nothing is known about it.
+            if (called.around.count(call)) return false;
+            if (!called.calls.insert(call).second) return true;
+            CalledLambdas makers{{}, {}, {}, called.around};
+            makers.around.insert(called.calls.begin(), called.calls.end());
             return lambdasCalled(call->callee.get(), makers, assigned) &&
                    std::all_of(makers.found.begin(), makers.found.end(),
                                [&](const ast::LambdaExpr* maker) {
@@ -15987,36 +15993,92 @@ bool MethodOwnership::functionValueBoxesItsResult(const ast::Expr& callee) const
     if (!lambdasCalled(&callee, called, nullptr) || called.found.empty()) return false;
     return std::all_of(
         called.found.begin(), called.found.end(), [&](const ast::LambdaExpr* lam) {
-            std::set<const ast::Node*> assigned;
-            collectAssignedLocalDeclsDeep(lam->stmts, ctx_, assigned);
-            const std::function<bool(const ast::Expr*)> boxed =
-                [&](const ast::Expr* value) {
-                    const sema::TypeRef* const type =
-                        value ? ctx_.exprType(*value) : nullptr;
+            const std::function<bool(const ast::Expr&)> boxed = [&](const ast::Expr& value) {
+                bool all = true;
+                forEachValueArm(value, [&](const ast::Expr& arm) {
+                    if (dynamic_cast<const ast::NullLiteralExpr*>(&arm) ||
+                        dynamic_cast<const ast::ThrowExpr*>(&arm))
+                        return;
+                    const sema::TypeRef* const type = ctx_.exprType(arm);
                     if (type && type->kind == sema::TypeRef::Kind::Named &&
                         type->declaration &&
                         type->declaration->kind != ast::TypeDeclKind::Class &&
                         type->declaration->kind != ast::TypeDeclKind::Interface)
-                        return true;
-                    // `var z: IShape := new Sq(3); return z;` gives its box away.
-                    const auto* const id =
-                        dynamic_cast<const ast::IdentifierExpr*>(value);
+                        return;
+                    // `var z: IShape := new Sq(3); return z;` gives its box away, unless
+                    // another reader may have kept it.
+                    const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(&arm);
                     const sema::Symbol* const held = id ? ctx_.exprSymbol(*id) : nullptr;
-                    if (!held || assigned.count(held->decl)) return false;
-                    bool own = false;
-                    for (const auto& s : lam->stmts)
-                        if (s)
-                            forEachNestedStmt(*s, [&](const ast::Stmt& part) {
-                                own = own || &part == held->decl;
-                            });
-                    return own && boxed(initializerOf(held));
-                };
+                    const ast::Expr* const init = held ? initializerOf(held) : nullptr;
+                    all = all && init &&
+                          held->decl->span.begin.offset >= lam->span.begin.offset &&
+                          held->decl->span.begin.offset < lam->span.end.offset &&
+                          !mayKeepLocal(*held, *lam) && boxed(*init);
+                });
+                return all;
+            };
             auto values = returnedValues(lam->exprBody.get(), lam->stmts);
             std::erase_if(values, [](const ast::Expr* v) {
                 return dynamic_cast<const ast::NullLiteralExpr*>(v);
             });
-            return !values.empty() && std::all_of(values.begin(), values.end(), boxed);
+            return !values.empty() &&
+                   std::all_of(values.begin(), values.end(),
+                               [&](const ast::Expr* v) { return v && boxed(*v); });
         });
+}
+
+bool MethodOwnership::mayKeepLocal(const sema::Symbol& local,
+                                   const ast::LambdaExpr& lam) const {
+    std::set<const ast::Node*> assigned;
+    collectAssignedLocalDeclsDeep(lam.stmts, ctx_, assigned);
+    if (assigned.count(local.decl)) return true;
+    std::vector<const ast::Expr*> uses;
+    std::unordered_set<const ast::Expr*> harmless;
+    const auto read = [&](const ast::Expr* e) {
+        e = e ? peelTopCastBang(e) : nullptr;
+        return e && ctx_.exprSymbol(*e) == &local ? e : nullptr;
+    };
+    for (const ast::Expr* value : returnedValues(lam.exprBody.get(), lam.stmts))
+        if (value)
+            forEachValueArm(*value, [&](const ast::Expr& arm) { harmless.insert(read(&arm)); });
+    auto onExpr = [&](const ast::Expr& e) {
+        if (dynamic_cast<const ast::IdentifierExpr*>(&e) && read(&e)) uses.push_back(&e);
+        if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+            // An extension method has no parent and takes its receiver as an argument.
+            const auto* const of =
+                dynamic_cast<const sema::MemberSymbol*>(ctx_.exprSymbol(e));
+            if (of && of->parent)
+                harmless.insert(read(member->target.get()));
+        } else if (const auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+            // Nothing else that the call reaches can hold the argument.
+            const ast::MethodDecl* const method = common::calleeMethodDecl(*call, ctx_);
+            if (method && !usingPinTypeHoldsBorrow(ctx_.exprType(e)) &&
+                std::find(method->modifiers.begin(), method->modifiers.end(), "static") !=
+                    method->modifiers.end() &&
+                std::count_if(call->args.begin(), call->args.end(),
+                              [&](const ast::CallArgument& a) {
+                                  return !a.modifier.empty() || !a.value ||
+                                         usingPinTypeHoldsBorrow(ctx_.exprType(*a.value)) ||
+                                         ctx_.exprType(*a.value)->kind ==
+                                             sema::TypeRef::Kind::Function;
+                              }) == 1)
+                for (const ast::CallArgument& a : call->args)
+                    if (a.modifier.empty()) harmless.insert(read(a.value.get()));
+        }
+    };
+    auto onStmt = [&](const ast::Stmt& s) {
+        // LOCALDECL-ONLY: a `const` that takes the value counts as keeping it.
+        const auto* const declared = dynamic_cast<const ast::LocalDecl*>(&s);
+        const ast::Expr* const taken =
+            declared ? read(declared->initializer.get()) : nullptr;
+        const sema::Symbol* const taker = taken ? findLocalSymbol(*declared) : nullptr;
+        if (taker && !mayKeepLocal(*taker, lam)) harmless.insert(taken);
+    };
+    if (lam.exprBody) walkExprDeep(*lam.exprBody, onExpr, onStmt);
+    for (const auto& s : lam.stmts)
+        if (s) walkStmtDeep(*s, onExpr, onStmt);
+    return std::any_of(uses.begin(), uses.end(),
+                       [&](const ast::Expr* use) { return !harmless.count(use); });
 }
 
 // fix #4720 (§28.3 K8.3/K8.4, §35.5, v0.307): see the declarations in
@@ -24587,7 +24649,7 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
     }
 }
 
-sema::LocalSymbol* MethodOwnership::findLocalSymbol(const ast::Node& ld) {
+sema::LocalSymbol* MethodOwnership::findLocalSymbol(const ast::Node& ld) const {
     // Walk all collected symbols and find the LocalSymbol whose
     // decl matches. Sema slice 3b created these on demand.
     for (const auto& s : ctx_.symbols()) {

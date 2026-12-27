@@ -7263,7 +7263,7 @@ private:
     // a `LocalConstDecl` (or any other decl-anchor node, e.g. a `BindClause`)
     // is safe by construction; every existing call site passes a
     // `LocalDecl&`, which upcasts implicitly, so this is source-compatible.
-    sema::LocalSymbol* findLocalSymbol(const ast::Node& ld);
+    sema::LocalSymbol* findLocalSymbol(const ast::Node& ld) const;
 
     // §29.2 (#834): seed the iteration variable of `fs` as Owned at the loop
     // body entry when its iterable resolves to an owning enumerable, so the
@@ -7841,6 +7841,8 @@ private:
     struct CalledLambdas {
         std::vector<const ast::LambdaExpr*> found;
         std::set<const ast::MethodDecl*> entered;
+        std::set<const ast::CallExpr*> calls;   // of a function value, entered
+        std::set<const ast::CallExpr*> around;  // those whose maker is looked for
     };
     // Adds the lambdas that a call of `callee` may run; false if it may run another.
     // `assigned` holds the locals that the method around `callee` assigns, or is null
@@ -7850,6 +7852,9 @@ private:
     // Whether that lambda returns a value type at a reference slot: each call makes a
     // new box (§8.6), which is no borrow.
     bool functionValueBoxesItsResult(const ast::Expr& callee) const;
+    // Whether a use of `local` in `lam`, other than a `return` of it, may leave a borrow
+    // of it somewhere after the call.
+    bool mayKeepLocal(const sema::Symbol& local, const ast::LambdaExpr& lam) const;
 
     // §37.4: whether an unmarked `using var` is known to view a value that is
     // not its own. (One over a named OWNED binding is rejected on its own
