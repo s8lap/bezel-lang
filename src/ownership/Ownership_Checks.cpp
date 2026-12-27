@@ -38748,7 +38748,8 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
         // bounds the stored callback by `this`. Record the RHS call node so
         // scopedBoundingLocal resolves it to `this` (form 3).
         if (as->op == ":=" && as->target && as->value &&
-            exprIsReceiverOwnedFieldBorrow(*as->target))
+            exprIsReceiverOwnedFieldBorrow(*as->target) &&
+            !exprIsStaticMemberRead(*as->target))  // no part of `this` (#11006)
             scopedInitOfOwnedFieldOfThis_.insert(as->value.get());
         // §28.14 form 4 (v0.180, #1541): `event += handler` desugars to the
         // `scoped` `Add` (§24). It is an AssignmentStmt (not a call), so
@@ -39766,7 +39767,8 @@ MethodOwnership::ScopedBound MethodOwnership::chainHeadRec(const ast::Expr* e) {
         if (id->name == "this" || id->name == "base") return {K::This, nullptr};
         sema::Symbol* sym = ctx_.exprSymbol(*id);
         // A bare event member (`Clicked`) or a bare `owned` field is an
-        // implicit `this.<member>` hop rooted at `this`.
+        // implicit `this.<member>` hop rooted at `this`; a static one outlives it.
+        if (exprIsStaticMemberRead(*id)) return {};
         if (dynamic_cast<sema::EventSymbol*>(sym)) return {K::This, nullptr};
         if (symIsOwnedField(sym)) return {K::This, nullptr};
         // A `using var`/`await using var` local chain head (form 4 with a
