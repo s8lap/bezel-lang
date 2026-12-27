@@ -982,6 +982,19 @@ bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
 // per §36.6 (clause 8), §36.4, v0.377
 bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx);
 
+// Whether such a frame has an owner that disposes it. `Id(Make())` passes on a temporary
+// that nothing else names, so whoever reads the result releases it. // per §37.6, #7720
+bool lendsOwnedIterable(const ast::Expr& e, const sema::SemaContext& ctx);
+
+// Whether every value that `e` may give is an iterable that a call just made.
+bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx);
+
+// Whether a call of `method`, which declares a bare type parameter as its result, passes
+// on such iterables and nothing else.
+bool passesOnFreshIterables(const ast::MethodDecl& method,
+                            const std::vector<ast::CallArgument>& args,
+                            const sema::SemaContext& ctx);
+
 // §28.3 "Factory methods and sourceless returns" / Appendix C.3 (fix #1499): a
 // STATIC method returning a plain class/interface type with NO `owned`
 // annotation has no STRUCTURAL borrow source — a static call has no receiver —

@@ -1401,6 +1401,76 @@ bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
     return declared && declared->isResolvedTypeParam();
 }
 
+static bool passesOnFreshIterables(const ast::CallExpr& call, const sema::SemaContext& ctx) {
+    const ast::MethodDecl* const method = calleeMethodDecl(call, ctx);
+    return method && passesOnFreshIterables(*method, call.args, ctx);
+}
+
+bool isFreshIterable(const ast::Expr* e, const sema::SemaContext& ctx) {
+    const ast::Expr* const value = throughForceUnwrap(e);
+    if (!value) return false;
+    // A `throw` arm gives no value. // per §36.4
+    if (dynamic_cast<const ast::ThrowExpr*>(value)) return true;
+    if (const auto* atom = dynamic_cast<const ast::BindExpr*>(value))
+        return isFreshIterable(atom->body.get(), ctx);
+    if (const auto* choice = dynamic_cast<const ast::ConditionalExpr*>(value))
+        return isFreshIterable(choice->thenValue.get(), ctx) &&
+               isFreshIterable(choice->elseValue.get(), ctx);
+    if (const auto* pick = dynamic_cast<const ast::BinaryExpr*>(value))
+        return pick->op == "??" && isFreshIterable(pick->left.get(), ctx) &&
+               isFreshIterable(pick->right.get(), ctx);
+    if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(value))
+        return !sel->arms.empty() &&
+               std::all_of(sel->arms.begin(), sel->arms.end(), [&](const ast::CaseArm& arm) {
+                   return isFreshIterable(arm.exprBody.get(), ctx);
+               });
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(value);
+    const sema::TypeRef* const type = call ? ctx.exprType(*call) : nullptr;
+    if (!type || !isIterableInterfaceHead(type->headName())) return false;
+    return lendsIterable(*call, ctx) ? passesOnFreshIterables(*call, ctx)
+                                     : call->callee && ctx.exprSymbol(*call->callee);
+}
+
+static bool mentionsTypeParameter(const sema::TypeRef& type) {
+    return type.isResolvedTypeParam() ||
+           std::any_of(type.genericArgs.begin(), type.genericArgs.end(),
+                       [](const auto& arg) { return arg && mentionsTypeParameter(*arg); });
+}
+
+// The result of a bare type parameter comes from the arguments whose type mentions one,
+// and from the receiver where the type parameter is the receiver's. // per §36.5, row 5
+bool passesOnFreshIterables(const ast::MethodDecl& method,
+                            const std::vector<ast::CallArgument>& args,
+                            const sema::SemaContext& ctx) {
+    const sema::TypeRef* const result =
+        method.returnType ? ctx.resolvedType(*method.returnType) : nullptr;
+    if (!result || !result->isResolvedTypeParam() || method.params.size() != args.size())
+        return false;
+    const auto& marks = method.modifiers;
+    if (std::find(marks.begin(), marks.end(), "static") == marks.end() &&
+        std::none_of(method.genericParams.begin(), method.genericParams.end(),
+                     [&](const ast::GenericParam& own) { return own.name == result->headName(); }))
+        return false;
+    bool any = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const ast::Param& formal = method.params[i];
+        if (!args[i].name.empty() || !formal.type) return false;
+        const sema::TypeRef* const type = ctx.resolvedType(*formal.type);
+        if (!type) return false;
+        if (!mentionsTypeParameter(*type)) continue;
+        if (!formal.modifier.empty() || !isFreshIterable(args[i].value.get(), ctx))
+            return false;
+        any = true;
+    }
+    return any;
+}
+
+bool lendsOwnedIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
+    if (!lendsIterable(e, ctx)) return false;
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(throughForceUnwrap(&e));
+    return !call || !passesOnFreshIterables(*call, ctx);
+}
+
 // §28.8 / §28.3 *Producers* / stdlib §6.1, §7.3, §7.4, §8.1, §4.19 (fix #5284).
 // See the header for the full recognition argument. // per §28.8, §28.3, §2.3,
 // §2.7, stdlib §4.19/§6.1/§7.3/§7.4/§8.1

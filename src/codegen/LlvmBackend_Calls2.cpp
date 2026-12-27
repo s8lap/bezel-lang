@@ -17835,7 +17835,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // for the confirmed heap-use-after-free this
                         // misclassification produces on an imported
                         // auto-property source.
-                        bool sourceIsNamed = common::lendsIterable(*ma->target, ctx_);
+                        bool sourceIsNamed = common::lendsOwnedIterable(*ma->target, ctx_);
                         if (sema::Symbol* sym = ctx_.exprSymbol(*ma->target)) {
                             if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
                                 dynamic_cast<sema::ParameterSymbol*>(sym) !=
@@ -34849,7 +34849,7 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     const bool keepsReceiverNode =
         !groupByRcv && nm.target &&
         (isPlusOneStringProducer(nm.target.get()) ||
-         common::lendsIterable(*nm.target, ctx_));
+         common::lendsOwnedIterable(*nm.target, ctx_));
     const ast::Expr* rcvNodeKey = nullptr;
     auto dotted = std::make_unique<ast::MemberAccessExpr>();
     dotted->span = nm.span;

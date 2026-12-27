@@ -14627,7 +14627,7 @@ Emitter::classifyBuiltinForInSource(const ast::ForStmt& fs) {
         // indexer arm below.
         if (common::isSyncIterFormatEnumerableHead(n) &&
             (forInIfExprArmsAreFreshProducers(srcCore) ||
-             common::lendsIterable(*srcCore, ctx_)))
+             common::lendsOwnedIterable(*srcCore, ctx_)))
             isArrayBacked = false;
     } else if (dynamic_cast<const ast::IndexExpr*>(srcCore)) {
         // fix #3356 / §29.2 / §23.4 (v0.278): an INDEXER read `obj[i]` whose
@@ -15524,7 +15524,7 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
     // predicate #2478 already built for the storage-layout family: local
     // decl-based check first (byte-for-byte unchanged), wire-carried fallback
     // for a decl-null imported Property.
-    bool sourceIsNamedLocal = common::lendsIterable(*fs.iterable, ctx_);
+    bool sourceIsNamedLocal = common::lendsOwnedIterable(*fs.iterable, ctx_);
     if (sema::Symbol* sym =
             ctx_.exprSymbol(*peelForInSourceBang(fs.iterable.get()))) {
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
@@ -16265,7 +16265,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     // `for await` twin of the sync for-in fix above (same misclassification,
     // same confirmed heap-use-after-free direction: an imported auto-property
     // source disposed early by a loop that does not own it).
-    bool sourceIsNamedLocal = common::lendsIterable(*fs.iterable, ctx_);
+    bool sourceIsNamedLocal = common::lendsOwnedIterable(*fs.iterable, ctx_);
     if (sema::Symbol* sym = ctx_.exprSymbol(*fs.iterable)) {
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
             dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||

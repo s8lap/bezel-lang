@@ -22710,16 +22710,16 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     buildCollectionTempDisposal(cslot, at));
             }
         }
-        // §36.6 *Calls mint*, clause 8: `Id(Make())` lends the temporary it was given,
-        // so whoever reads the result leaves it alone, and it is released here. #7720
+        // §36.6 *Calls mint*, clause 8: `Pick(Make(), kept)` lends one of the two, so
+        // its reader leaves the result alone, and the temporary is released here. #7720
         const auto* const lender = dynamic_cast<const ast::MethodDecl*>(argBoxCallee);
         const sema::TypeRef* const lent =
             lender && lender->returnType ? ctx_.resolvedType(*lender->returnType) : nullptr;
         if (av && lent && lent->isResolvedTypeParam() && params[idx].modifier.empty() &&
             !argWrapperMinted && !disposeStack_.empty() && v->getType()->isPointerTy() &&
-            dynamic_cast<const ast::CallExpr*>(peelForInSourceBang(av)) &&
+            common::isFreshIterable(av, ctx_) &&
             isVtableBackedIEnumerableType(ctx_.exprType(*av)) &&
-            !common::lendsIterable(*av, ctx_) &&
+            !common::passesOnFreshIterables(*lender, args, ctx_) &&
             // A query beside it makes the result one, which its reader takes.
             std::none_of(args.begin(), args.end(), [&](const ast::CallArgument& other) {
                 return isLazyEnumerableType(ctx_.exprType(*other.value));

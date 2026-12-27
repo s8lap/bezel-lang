@@ -18,6 +18,7 @@
 
 using bezel::test::checkedToolchainSkipped;
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -136,4 +137,26 @@ BEZEL_TEST(borrow_at_iterable_return_7720, call_that_announces_nothing_lends_spe
             wrong += body + " " + r.stdoutText + "; ";
     }
     BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// §37.6: nobody else names the frame of `Id(Two())`, so whoever reads the result releases
+// it, on each evaluation of a condition too. A frame that is one choice of two is
+// released by the call's own statement.
+BEZEL_TEST(borrow_at_iterable_return_7720, passed_on_temporary_is_released_once_spec_37_6) {
+    const std::string members =
+        "static method Two(): IEnumerable<int> yield return 2; yield return 4; end Two; "
+        "static method Pick<T>(x: T, y: T): T => y; "
+        "public method Own<T>(x: T): T => x;";
+    std::vector<bezel::test::AcceptedProgram> programs;
+    for (const std::string body :
+         {"var j := 0; while Id(Two()).Count() > j do j := j + 1; end; sum := sum + j;",
+          "sum := sum + Id((if i > 3 then Two() else Two())).Count();",
+          "sum := sum + Id((case i of 1 => Two(), _ => Two())).Count();",
+          "using var p := new Program(); sum := sum + p.Own(Two()).Count();",
+          "sum := sum + Id((var z := 1; Two())).Count();",
+          "sum := sum + Pick(Two(), e).Count() - 1;",
+          "sum := sum + Id(kept.Aggregate(e, lambda(a, b) => b)).Count() - 1; "
+          "sum := sum + e.Count() - 3;"})
+        programs.push_back({body, program(members, body), "100 3\n"});
+    BEZEL_EXPECT_EQ(wrongRuns(programs), std::string());
 }

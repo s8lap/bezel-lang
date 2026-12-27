@@ -2959,7 +2959,7 @@ bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
         return false;
     }
     return dynamic_cast<const ast::MemberAccessExpr*>(x) != nullptr ||
-           common::lendsIterable(*x, ctx_);
+           common::lendsOwnedIterable(*x, ctx_);
 }
 
 // fix #9563 (stdlib §5, spec §28.3 *Exception-path discharge*, §28.9, v0.360):
