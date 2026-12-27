@@ -209,8 +209,8 @@ BEZEL_TEST(owned_local_reassign_913_1054,
     BEZEL_EXPECT_TRUE(diagContains913(r, "operator `++` may not be overloaded (§25.1)"));
 }
 
-// CONTROL: `c := newOwned` on a BORROW param likewise must not double-free the
-// borrowed value.
+// CONTROL: `c := newOwned` on a BORROW param is refused, since a borrowed-state
+// variable takes a borrow or `null` (§36.3 *State match on reassignment*, #9707).
 BEZEL_TEST(owned_local_reassign_913_1054, borrow_param_assign_no_double_free_1054) {
     std::string src =
         "module M; "
@@ -224,10 +224,9 @@ BEZEL_TEST(owned_local_reassign_913_1054, borrow_param_assign_no_double_free_105
         "  public static method Main(): int "
         "    using var c := new Counter(1); return Repl(c); end Main; "
         "end C;";
-    BEZEL_EXPECT_EQ(run(src), 7);
-    int lsan = runUnderLeakSanitizer(src, /*detectLeaks=*/false);
-    if (lsan == -1) return;
-    BEZEL_EXPECT_EQ(lsan, 0);  // no double-free / use-after-free
+    auto r = runAot(src);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagContains913(r, "cannot assign an owned value to `c`"));
 }
 
 }  // namespace

@@ -6824,7 +6824,10 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
         return OwnershipState::Owned;
     }
     // `null` is the polymorphic-null state (§28.3 null-literal row).
-    if (dynamic_cast<const ast::NullLiteralExpr*>(&e)) {
+    // §36.4's row covers `default(T?)` too.
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
+        (dynamic_cast<const ast::DefaultExpr*>(&e) &&
+         isBorrowableOwnedSinkType(ctx_.exprType(e)))) {
         return OwnershipState::PolyNull;
     }
     // Async-readiness 3c (§30.5 Pattern B): `await <OwningTask<T>>` for class T
@@ -13681,8 +13684,16 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                   slot->declaration->kind == ast::TypeDeclKind::Class) &&
                 !st.source && st.otherSources.empty() && !st.holdsLoan &&
                 !st.elementReadBorrow;
+            // `Make() ?? throw …` and a join of such values are owned (§36.4),
+            // though the state does not say so.
+            // LOCALDECL-ONLY: a `const` is never assigned.
+            const auto* const declared = dynamic_cast<const ast::LocalDecl*>(sym->decl);
+            const bool ownsItsInitializer =
+                declared && declared->initializer && !st.source &&
+                st.otherSources.empty() &&
+                valueOwnership(*declared->initializer) == ValueOwnership::Owned;
             if (st.state == OwnershipState::Borrowed && !as.valueHasOwnedMarker &&
-                as.op == ":=" &&
+                as.op == ":=" && !ownsItsInitializer &&
                 (isEnumeratorHeadType(ctx_.exprType(*id)) ||
                  (isBorrowableOwnedSinkType(ctx_.exprType(*id)) && !mayHoldBox &&
                   !isOwnedCollectionLiteralLocal(sym) &&

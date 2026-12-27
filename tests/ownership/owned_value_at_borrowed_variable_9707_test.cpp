@@ -10,6 +10,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
@@ -33,7 +34,7 @@ public class Program
     using var xs := new Array<R>();
     xs.Add(a);
     using var ys: OwningArray<R> := [new R(2)];
-    return Run(a, xs, ys);
+    return Run(a, xs, ys) - a.N;
   end Main;
 end Program;
 )";
@@ -51,5 +52,17 @@ BEZEL_TEST(owned_value_at_borrowed_variable_9707, fresh_value_is_refused_spec_36
                     {"parameter, on one path", program("if p.N > 0 then p := Make(); end;")},
                     {"local", program("using var a := new R(3); var b := a; b := Make(); _ := b;")}},
                    "is in the BORROWED state"),
+        std::string{});
+}
+
+// `default(R?)` is the null value of the type. A variable that holds it may take either
+// state (§36.4, the null row).
+BEZEL_TEST(owned_value_at_borrowed_variable_9707, default_null_takes_an_owned_value_spec_36_4) {
+    const std::string use = " Console.WriteLine(b!.N); b!.Dispose();";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"var", program("var b := default(R?); b := new R(3);" + use), "3\n"},
+                   {"annotated", program("var b: R? := default(R?); b := Make();" + use), "5\n"},
+                   {"both paths", program("var b := default(R?); if p.N > 0 then b := new R(3); "
+                                          "else b := Make(); end;" + use), "3\n"}}),
         std::string{});
 }
