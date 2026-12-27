@@ -14391,10 +14391,20 @@ bool Emitter::lowerDictDrainFor(const ast::ForStmt& fs) {
 // `isFreshOwnedClassProducer`, which a declaration-less `IEnumerable<T>`-head
 // call is not, so it cannot answer for an iterable source.
 static bool forInIfExprArmsAreFreshProducers(const ast::Expr* e) {
-    auto* c = dynamic_cast<const ast::ConditionalExpr*>(e);
-    if (!c) return false;
+    const ast::Expr* first = nullptr;
+    const ast::Expr* second = nullptr;
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        first = c->thenValue.get();
+        second = c->elseValue.get();
+    } else if (auto* pick = dynamic_cast<const ast::BinaryExpr*>(e);
+               pick && pick->op == "??") {
+        first = pick->left.get();
+        second = pick->right.get();
+    } else {
+        return false;
+    }
     bool sawProducer = false;
-    for (const ast::Expr* arm : {c->thenValue.get(), c->elseValue.get()}) {
+    for (const ast::Expr* arm : {first, second}) {
         arm = peelForInSourceBang(arm);
         if (!arm) return false;
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm) ||
@@ -14600,7 +14610,8 @@ Emitter::classifyBuiltinForInSource(const ast::ForStmt& fs) {
              dynamic_cast<sema::PropertySymbol*>(sym)) &&
             common::isSyncIterFormatEnumerableHead(n))
             isArrayBacked = false;
-    } else if (dynamic_cast<const ast::ConditionalExpr*>(srcCore)) {
+    } else if (dynamic_cast<const ast::ConditionalExpr*>(srcCore) ||
+               dynamic_cast<const ast::BinaryExpr*>(srcCore)) {
         // fix #7594 (§29.2 / §28.3 arm-meet / §17.8, v0.350): an if-expression
         // source every value arm of which is a FRESH producer (a call or a
         // `new`, `null` and `throw` arms absorbing, at least one producer) is
@@ -14610,12 +14621,13 @@ Emitter::classifyBuiltinForInSource(const ast::ForStmt& fs) {
         // backed iterator frame exactly like the bare call. Without this arm
         // `(if c then h.Mk() else null)!` fell to the bz_array protocol, read
         // the frame as an array, ran ZERO iterations and leaked the frame.
-        // A named place on ANY arm (borrow meet) keeps the array-backed
-        // default and the named-source borrow: the loop must never dispose it.
+        // A choice between borrowed iterables is a frame as well, and the loop
+        // leaves it to its owner (#7720).
         // The result head must be a sync iterator format head, as for the
         // indexer arm below.
         if (common::isSyncIterFormatEnumerableHead(n) &&
-            forInIfExprArmsAreFreshProducers(srcCore))
+            (forInIfExprArmsAreFreshProducers(srcCore) ||
+             common::lendsIterable(*srcCore, ctx_)))
             isArrayBacked = false;
     } else if (dynamic_cast<const ast::IndexExpr*>(srcCore)) {
         // fix #3356 / §29.2 / §23.4 (v0.278): an INDEXER read `obj[i]` whose
@@ -15512,7 +15524,7 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
     // predicate #2478 already built for the storage-layout family: local
     // decl-based check first (byte-for-byte unchanged), wire-carried fallback
     // for a decl-null imported Property.
-    bool sourceIsNamedLocal = false;
+    bool sourceIsNamedLocal = common::lendsIterable(*fs.iterable, ctx_);
     if (sema::Symbol* sym =
             ctx_.exprSymbol(*peelForInSourceBang(fs.iterable.get()))) {
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
@@ -16253,7 +16265,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     // `for await` twin of the sync for-in fix above (same misclassification,
     // same confirmed heap-use-after-free direction: an imported auto-property
     // source disposed early by a loop that does not own it).
-    bool sourceIsNamedLocal = false;
+    bool sourceIsNamedLocal = common::lendsIterable(*fs.iterable, ctx_);
     if (sema::Symbol* sym = ctx_.exprSymbol(*fs.iterable)) {
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
             dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||

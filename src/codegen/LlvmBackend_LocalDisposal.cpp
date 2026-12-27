@@ -3286,7 +3286,8 @@ static bool initIsMoveOfOwned(const ast::Expr* init) {
 static bool initCallsAMethod(const sema::SemaContext& ctx,
                              const ast::Expr* init) {
     if (!init) return false;
-    if (dynamic_cast<const ast::CallExpr*>(init)) return true;
+    if (dynamic_cast<const ast::CallExpr*>(init))
+        return !common::lendsIterable(*init, ctx);
     return sema::userOperatorSymbol(ctx, init) != nullptr;
 }
 

@@ -6698,6 +6698,10 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     if (auto* bx = dynamic_cast<const ast::BindExpr*>(&e)) {
         return bx->body ? producerState(*bx->body) : OwnershipState::Borrowed;
     }
+    // fix #7720 (§36.6): a call whose declared return is a bare type parameter mints no
+    // frame, whatever iterable or task it is instantiated at.
+    if (isDeferredActivationCallResult(e) && common::lendsIterable(e, ctx_))
+        return OwnershipState::Borrowed;
     // §28.3 K3.4 (v0.209, #2080): a marked arm transfer `owned x` is an
     // OWNED producer — the K3.4 transfer hands the consumer the binding's
     // obligation on the path where its arm is selected (the arm-meet row's
@@ -15844,6 +15848,68 @@ bool MethodOwnership::returnTypeIsTypeParameter() const {
     return rt->isResolvedTypeParam();
 }
 
+// Does `return e;` hand out a borrow where the return type announces an iterable
+// frame? Every arm of a conditional is a return path of its own (§36.6 clause 5). An
+// owned arm beside a borrow is the mixed-meet rule's report (K7.3), where that rule
+// counts the borrow's type.
+bool MethodOwnership::iterableReturnIsBorrow(const ast::Expr& e) {
+    auto refTyped = [&](const ast::Expr& x) {
+        const sema::TypeRef* t = ctx_.exprType(x);
+        if (!t || t->kind == sema::TypeRef::Kind::Error) return true;
+        if (t->kind != sema::TypeRef::Kind::Named) return false;
+        const std::string_view head = t->headName();
+        return isBorrowableOwnedSinkType(t) || common::isIterableInterfaceHead(head) ||
+               head == "IOrderedEnumerable" || head == "IGrouping";
+    };
+    bool lends = false;
+    bool uncounted = false;
+    bool owned = false;
+    const auto lend = [&](const ast::Expr& value) {
+        lends = true;
+        uncounted = uncounted || !isArrayOrClassOrInterfaceForMeet(ctx_.exprType(value));
+    };
+    const ast::Expr* const whole = lookThroughForceUnwrap(&e);
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        const ast::Expr* core = lookThroughForceUnwrap(&arm);
+        // A name that a binding atom of `e` declares stands for its value.
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(core);
+        sema::Symbol* symbol = ctx_.exprSymbol(*core);
+        const ast::Node* const declared = id && symbol ? symbol->decl : nullptr;
+        // LOCALDECL-ONLY: an atom's clause is a `var` (§17.15).
+        if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(declared);
+            ld && ld->initializer &&
+            ld->span.begin.offset >= e.span.begin.offset &&
+            ld->span.end.offset <= e.span.end.offset) {
+            if (iterableReturnIsBorrow(*ld->initializer))
+                lend(*core);
+            else
+                owned = true;
+            return;
+        }
+        if (isAbsorbingCoalesceArm(*core)) return;
+        // `return this;` is the self-returning enumerator's (axiom A15).
+        bool borrow = !(id && id->name == "this") && refTyped(*core);
+        if (borrow && !dynamic_cast<sema::FieldSymbol*>(symbol) &&
+            !dynamic_cast<sema::PropertySymbol*>(symbol)) {
+            // A local that holds a collection literal owns it (§36.4), though the pass
+            // records it as Borrowed, since the literal takes its type from its target.
+            const LocalOwnership* st = id ? lookupStateFor(*id) : nullptr;
+            const bool owner = id && ((st && st->isOwnedState()) ||
+                                      isOwnedCollectionLiteralLocal(symbol) ||
+                                      holdsOwnedCollectionLiteral(symbol, states_));
+            // `return o;` moves an owner; an arm reads it, unless it is marked (K3.13).
+            borrow = common::lendsIterable(*core, ctx_) ||
+                     (owner ? core != whole : ownedArgSourceIsBorrow(arm));
+            owned = owned || (owner && !borrow);
+        }
+        if (borrow)
+            lend(*core);
+        else if (producerState(arm) == OwnershipState::Owned)
+            owned = true;
+    });
+    return lends && (uncounted || !owned);
+}
+
 // §28.3 / §28.6 / §5.11 (#1007): a method declared `: OwningArray<T>` (or any
 // owning-collection / owning-wrapper return type) WITHOUT the `owned` qualifier
 // hands the caller a value the caller tracks as OWNED — the caller must
@@ -15971,53 +16037,7 @@ void MethodOwnership::checkBorrowReturnedThroughOwningType(const ast::Expr& e) {
         const bool derivedQueryHead =
             head == "IOrderedEnumerable" || head == "IGrouping";
         if (nonOwningIterHead || derivedQueryHead) {
-            const ast::Expr* core = &e;
-            while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core))
-                core = pb->operand.get();
-            const bool isThis = [&] {
-                auto* id = dynamic_cast<const ast::IdentifierExpr*>(core);
-                return id && id->name == "this";
-            }();
-            auto refTyped = [&](const ast::Expr& x) {
-                const sema::TypeRef* t = ctx_.exprType(x);
-                if (!t) return true;
-                if (t->kind == sema::TypeRef::Kind::Error) return true;
-                if (t->kind != sema::TypeRef::Kind::Named) return false;
-                if (isBorrowableOwnedSinkType(t)) return true;
-                std::string_view th = t->headName();
-                return common::isIterableInterfaceHead(th) ||
-                       th == "IOrderedEnumerable" || th == "IGrouping";
-            };
-            bool isBorrow = false;
-            if (!isThis && refTyped(*core)) {
-                isBorrow = ownedArgSourceIsBorrow(e);
-                if (isBorrow) {
-                    // A local holding a collection LITERAL is an owner (§28.3
-                    // producers table: a literal targeting a reference type is
-                    // Owned) whose state the pass records as Borrowed because
-                    // the literal is context-typed (§15.4); read the same
-                    // value fact the #7073 / #7092 alias-source gates read.
-                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(core)) {
-                        sema::Symbol* ls = ctx_.exprSymbol(*id);
-                        if (isOwnedCollectionLiteralLocal(ls) ||
-                            holdsOwnedCollectionLiteral(ls, states_))
-                            isBorrow = false;
-                    }
-                }
-                if (!isBorrow) {
-                    // ownedArgSourceIsBorrow gates field / property reads on
-                    // the field's TYPE, which misses a builtin iterable-typed
-                    // field; clause 6 names every bare field or property read.
-                    sema::Symbol* s = nullptr;
-                    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(core))
-                        s = ctx_.exprSymbol(*ma);
-                    else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(core))
-                        s = ctx_.exprSymbol(*id);
-                    if (dynamic_cast<sema::FieldSymbol*>(s) ||
-                        dynamic_cast<sema::PropertySymbol*>(s))
-                        isBorrow = true;
-                }
-            }
+            bool isBorrow = iterableReturnIsBorrow(e);
             if (isBorrow && derivedQueryHead && !isStatic_) {
                 // Row 4 instance: a receiver-sourced borrow is admitted; only
                 // a parameter-rooted one is refused here.
@@ -16459,9 +16479,12 @@ void MethodOwnership::collectLocalDeclDirectLambdaTargets(
         std::unordered_map<const ast::LambdaExpr*, const sema::TypeRef*>&
             out) const {
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
-        if (ld->type)
+        // Without a type the local takes the lambda's own (§27.3).
+        if (ld->type || ld->initializer)
             recordLocalDeclDirectLambdaTarget(
-                ctx_.resolvedType(*ld->type), ld->initializer.get(), out);
+                ld->type ? ctx_.resolvedType(*ld->type)
+                         : ctx_.exprType(*ld->initializer),
+                ld->initializer.get(), out);
         return;
     }
     // An assignment supplies the same target. The place may never have been
@@ -16485,9 +16508,10 @@ void MethodOwnership::collectLocalDeclDirectLambdaTargets(
     // compiled clean and double-freed under ASan. Same fields, different
     // names (`value` vs. `initializer`), so mirror the arm above exactly.
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
-        if (lc->type)
+        if (lc->type || lc->value)
             recordLocalDeclDirectLambdaTarget(
-                ctx_.resolvedType(*lc->type), lc->value.get(), out);
+                lc->type ? ctx_.resolvedType(*lc->type) : ctx_.exprType(*lc->value),
+                lc->value.get(), out);
         return;
     }
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
@@ -21167,20 +21191,18 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         if (!effRet) effRet = expectedFnType->funcReturn;
     }
     if (!effRet) return;
-    // This check is ONLY about the `owned`-target contract — the plain-Task
-    // case is the sibling function's job. // per §28.3
-    if (!effOwned) return;
-    // Read off the shared `isNonOwningIterFormatEnumerableHead` predicate
-    // (BuiltinRegistry.hpp/#4004) rather than spelling the two head names by
-    // hand — this is one of TWO ownership-pass sites that need exactly this
-    // exemption; the other is checkOwnedReturnDirectBorrow
-    // (Ownership_Checks.cpp, #3993), which this mirrors. See that shared
-    // predicate's own header comment for the full load-bearing reasoning
-    // (stdlib §4.12's non-`IDisposable` heads vs. §4.13's owning ones, and
-    // why the broader `isIterFormatEnumerableHead` alone would be unsound
-    // here). // per stdlib §4.12, §4.13, #3419, #3993, #4004, #4007
-    if (common::isNonOwningIterFormatEnumerableHead(effRet->headName()))
-        return;
+    // An iterable interface announces ownership as `owned` does (§36.6 clause 7), where
+    // the lambda or its slot declares it. An inferred one may stand for a bare type
+    // parameter of the slot, which announces nothing. The plain-Task case is the sibling
+    // function's job.
+    const sema::TypeRef* declared =
+        lam.retType                ? ctx_.resolvedType(*lam.retType)
+        : expectedFnType && expectedFnType->kind == sema::TypeRef::Kind::Function
+            ? expectedFnType->funcReturn
+            : nullptr;
+    const bool iterable = !lam.isAsync && declared &&
+                          common::isIterableInterfaceHead(declared->headName());
+    if (!effOwned && !iterable) return;
     MethodOwnership sub(ctx_, enclosingType_);
     auto classifyReturn = [&](const ast::Expr& returned) {
         // A binding atom classifies as its body does (§17.15, #11057).
@@ -21345,7 +21367,17 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
                 }
             }
         }
+        isBorrow = isBorrow || (iterable && sub.iterableReturnIsBorrow(returned));
         if (!isBorrow) return;
+        if (!effOwned)
+            return reportOnce(
+                Severity::Error, re.span.begin,
+                "a borrow may not be returned through a lambda's iterable return: it "
+                "hands the frame to the caller as an `owned` return does, so every "
+                "return path must supply a fresh or owned one, and the owner of a "
+                "parameter, a captured variable or a field disposes it again (§36.6, "
+                "*Calls mint for the mint-announcing families*, clauses 5-7, v0.377); "
+                "return a query such as `xs.Where(...)` or take the parameter `owned`");
         report(
             Severity::Error, re.span.begin,
             "a borrow cannot be returned as an `owned` value: the lambda is "

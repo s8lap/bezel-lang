@@ -17831,7 +17831,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // for the confirmed heap-use-after-free this
                         // misclassification produces on an imported
                         // auto-property source.
-                        bool sourceIsNamed = false;
+                        bool sourceIsNamed = common::lendsIterable(*ma->target, ctx_);
                         if (sema::Symbol* sym = ctx_.exprSymbol(*ma->target)) {
                             if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
                                 dynamic_cast<sema::ParameterSymbol*>(sym) !=
@@ -34840,15 +34840,19 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     // twin's own recognizer sees the original producer shape and discharges
     // it exactly as the `.` form does. The node is moved back after the
     // lowering, the same way the groupBy receiver is (#6664's pattern).
-    const bool rcvIsStringProducer =
-        !groupByRcv && nm.target && isPlusOneStringProducer(nm.target.get());
+    // A receiver that lends its iterable (`kept.First()?.Count()`) keeps its node too, so
+    // that the twin does not take it for a temporary to dispose. // per §36.6, #7720
+    const bool keepsReceiverNode =
+        !groupByRcv && nm.target &&
+        (isPlusOneStringProducer(nm.target.get()) ||
+         common::lendsIterable(*nm.target, ctx_));
     const ast::Expr* rcvNodeKey = nullptr;
     auto dotted = std::make_unique<ast::MemberAccessExpr>();
     dotted->span = nm.span;
     dotted->member = nm.member;
     if (groupByRcv) {
         dotted->target = std::move(mutNm.target);
-    } else if (rcvIsStringProducer) {
+    } else if (keepsReceiverNode) {
         rcvNodeKey = mutNm.target.get();
         pinExprValue(rcvNodeKey, rcv);
         dotted->target = std::move(mutNm.target);
@@ -34994,7 +34998,7 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
         ctx_.diagnostics().rollbackTo(twinDiagMark);
     mutCall.args = std::move(synth->args);
     if (groupByRcv) mutNm.target = std::move(dottedRaw->target);
-    else if (rcvIsStringProducer) {
+    else if (keepsReceiverNode) {
         mutNm.target = std::move(dottedRaw->target);
         exprValueOverride_.erase(rcvNodeKey);
     }

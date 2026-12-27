@@ -1358,6 +1358,48 @@ bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
     return false;
 }
 
+static const ast::Expr* throughForceUnwrap(const ast::Expr* e) {
+    while (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = bang->operand.get();
+    return e;
+}
+
+bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx) {
+    const ast::Expr* value = throughForceUnwrap(&e);
+    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(value)) {
+        const sema::TypeRef* source = ctx.exprType(*read->target);
+        return source && !source->declaration && !ctx.exprSymbol(*read);
+    }
+    const ast::Expr* first = nullptr;
+    const ast::Expr* second = nullptr;
+    if (const auto* choice = dynamic_cast<const ast::ConditionalExpr*>(value)) {
+        first = choice->thenValue.get();
+        second = choice->elseValue.get();
+    } else if (const auto* pick = dynamic_cast<const ast::BinaryExpr*>(value);
+               pick && pick->op == "??") {
+        first = pick->left.get();
+        second = pick->right.get();
+    }
+    if (first && second) {
+        const auto lent = [&](const ast::Expr& arm) {
+            const sema::Symbol* named = ctx.exprSymbol(*throughForceUnwrap(&arm));
+            return dynamic_cast<const sema::LocalSymbol*>(named) ||
+                   dynamic_cast<const sema::ParameterSymbol*>(named) ||
+                   dynamic_cast<const sema::FieldSymbol*>(named) ||
+                   lendsIterable(arm, ctx);
+        };
+        return lent(*first) && lent(*second);
+    }
+    const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+    if (!call || !call->callee) return false;
+    if (isBuiltinBorrowReturningCall(*call, ctx)) return true;
+    const auto* method =
+        dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*call->callee));
+    if (!method || sema::methodReturnsOwned(*method, ctx)) return false;
+    const sema::TypeRef* declared = sema::methodReturnResolvedType(*method, ctx);
+    return declared && declared->isResolvedTypeParam();
+}
+
 // §28.8 / §28.3 *Producers* / stdlib §6.1, §7.3, §7.4, §8.1, §4.19 (fix #5284).
 // See the header for the full recognition argument. // per §28.8, §28.3, §2.3,
 // §2.7, stdlib §4.19/§6.1/§7.3/§7.4/§8.1

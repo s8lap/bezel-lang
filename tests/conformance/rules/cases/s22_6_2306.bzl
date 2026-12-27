@@ -1,7 +1,7 @@
 //! case: s22_6_2306
 //! doc: spec
 //! section: 22.6
-//! title: a lambda returning a LinkedList or Set parameter at an
+//! title: a lambda returning a copy of a LinkedList or Set at an
 //!   IEnumerable slot iterates the elements
 //! rule: the candidate is applicable at the position when the lambda's
 //!   inferred return type equals the candidate's return slot, implicitly
@@ -13,6 +13,8 @@
 //! notes: Red on base: the pre-fix compiler handed the raw collection
 //!   pointer on as the IEnumerable and the caller's for-in crashed
 //!   (segmentation fault), the staging tip converts and iterates.
+//!   The lambda returns a new collection: §36.6 (*Calls mint*, clauses 6 and 7)
+//!   lets it return no parameter at an iterable slot (#7720).
 module Conf;
 
 public class H
@@ -36,7 +38,11 @@ public class Program
     using var s := new Set<int>();
     s.Add(5);
     s.Add(6);
-    var t := H.Run(l, lambda(x) => x) + H.RunS(s, lambda(x) => do return x; end);
+    var t := H.Run(l, lambda(x) => do
+      var copy := new LinkedList<int>();
+      for var v in x do _ := copy.AddLast(v); end;
+      return copy;
+    end) + H.RunS(s, lambda(x) => do return x.ToSet(); end);
     Console.WriteLine(t);
   end Main;
 end Program;

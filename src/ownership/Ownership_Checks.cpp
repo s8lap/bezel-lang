@@ -139,7 +139,7 @@ static bool collectionLiteralArmTargetsOwnedType(const sema::SemaContext& ctx,
 // fix #8373 (§28.3 producers table, the `a ?? b` row; K7.5): is this `??` ARM
 // an ABSORBING one — a `null` literal or a bottom-typed (`throw`) arm, which
 // "absorbs to the other arm's state"?
-static bool isAbsorbingCoalesceArm(const ast::Expr& arm) {
+bool isAbsorbingCoalesceArm(const ast::Expr& arm) {
     return dynamic_cast<const ast::NullLiteralExpr*>(&arm) != nullptr ||
            dynamic_cast<const ast::ThrowExpr*>(&arm) != nullptr;
 }
@@ -29650,70 +29650,6 @@ bool MethodOwnership::checkOwnedReturnBorrowSource(const ast::Expr& e) {
 // destructuring binding, a Borrowed-state local). // per §28.3, §28.6
 void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
     if (!returnOwned_) return;
-    // §28.6 *Methods returning `this`* / §28.3 *Borrow lifetime rules* are
-    // ABOUT double-dispose: they matter only where disposal of the RETURNED
-    // VALUE ITSELF is reachable through the declared return type at all.
-    // `IEnumerable<T>` and `IAsyncEnumerable<T>` (stdlib §4.12) do NOT extend
-    // `IDisposable` / `IAsyncDisposable` — only the enumerator they mint does
-    // (`GetEnumerator()` / `GetAsyncEnumerator()` return the disposable
-    // `IEnumerator<T>` / `IAsyncEnumerator<T>`) — so THIS check's own
-    // double-dispose reasoning (a plain field read / parameter / `this`
-    // returned "owned" gets disposed twice) does not apply to a value
-    // statically typed at exactly one of these two heads: there is no
-    // `.Dispose()` reachable through the static type for the ownership pass
-    // to have caused a SECOND call to.
-    //
-    // ⚠ This is NOT a claim that returning a borrow this way is safe overall.
-    // A concrete class implementing `IEnumerable<T>`, borrowed through this
-    // exact shape and bound with `using var` at the caller, DOES crash under
-    // ASan — but with the SAME wild-jump SEGV signature every OTHER rejected
-    // head produces, and measurably for the SOUND case too (`Make(): owned
-    // IEnumerable<T> => new MyE();`, no borrow involved at all) — a
-    // pre-existing CODEGEN defect (`Emitter::rawUserClassInBuiltinInterfaceSlot`
-    // not seeing through a call boundary) unrelated to whether this check
-    // accepts or rejects the return, filed as #4007. Rejecting the borrow
-    // here would not fix that crash and accepting it does not cause it: this
-    // exemption is scoped ONLY to this check's own double-dispose question,
-    // on which its "nothing reachable to double-call" reasoning holds
-    // (verified against stdlib §4.12's declared interface surface, not
-    // against codegen's current representation of it). `IAsyncEnumerable<T>`
-    // is the structurally identical async twin, same caveat. Every OTHER
-    // iterable-family head this check reaches DOES extend `IDisposable`/
-    // `IAsyncDisposable` (`IEnumerator<T>`, `IAsyncEnumerator<T>`, and the
-    // four owning heads — `IOwningEnumerable<T>` included, stdlib §4.13) and
-    // each measurably double-frees for THIS check's own reason (SEGV in the
-    // interface's itable dispatch, or in `bz_array_free` for
-    // `OwningArray<T>`) when a borrow reaches a real destructor through this
-    // shape — so those stay rejected regardless of #4007.
-    // // per stdlib §4.12, §4.13, #3993, #4007
-    if (returnType_ && returnType_->kind == ast::TypeKind::Named &&
-        returnType_->name && !returnType_->name->parts.empty()) {
-        std::string_view head = returnType_->name->parts.front();
-        // Read off the shared #4004 predicate (itself the subtraction of two
-        // #3419 classifiers: `isIterFormatEnumerableHead(head) &&
-        // !isOwningIterableInterfaceHead(head)`) rather than spelling the
-        // subtraction here directly — this is one of TWO ownership-pass
-        // sites that need exactly this exemption (the other is
-        // checkOneLambdaOwnedReturnDirectBorrow, Ownership.cpp, #4005); a
-        // shared named predicate keeps the two from drifting apart the way
-        // the original hand-spelled `head == "IEnumerable" || head ==
-        // "IAsyncEnumerable"` literal here already had to be caught and
-        // fixed once (check_enumerable_grid_spellings). #4010 tracks the
-        // residual this head-name approach cannot see (a USER-DEFINED
-        // non-IDisposable interface extending IEnumerable<T> is still
-        // over-rejected); #4007 separately disputes whether the exemption is
-        // sound at all. See `isNonOwningIterFormatEnumerableHead`'s own
-        // header comment (BuiltinRegistry.hpp) for the full load-bearing
-        // reasoning. // per stdlib §4.12, §4.13, #3419, #3993, #4004, #4005,
-        // #4007, #4010
-        if (common::isNonOwningIterFormatEnumerableHead(head) &&
-            // fix #11548 (§2.7 rule 1, v0.377): a return type that names a
-            // TYPE PARAMETER is not the iterable interface — the exemption
-            // rests on the interface's own non-disposable surface, which a
-            // type parameter does not have.
-            !returnTypeIsTypeParameter())
-            return;
-    }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e))
         if (un->op == "move") return;
     if (exprIsOwnedFieldRead(*lookThroughForceUnwrap(&e))) return;
@@ -29744,7 +29680,11 @@ void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
     const ast::Expr* classified = &common::builderFluentRoot(e, ctx_);
     // fix #11202 (§36.4, §38.2, v0.377): the forms that predicate leaves open (a
     // call by its announcement, a cast, a `?.` read, an arm) by the table.
-    if (!ownedLocationSourceIsBorrow(*classified)) return;
+    // An iterable interface is not such a sink type, and its frame is one (§36.5 row 3).
+    if (!ownedLocationSourceIsBorrow(*classified) &&
+        !(returnType_ && isMintAnnouncingFrameType(ctx_.resolvedType(*returnType_)) &&
+          iterableReturnIsBorrow(e)))
+        return;
     report(
         Severity::Error, e.span.begin,
         "a borrow cannot be returned as an `owned` value: the declared "
@@ -34344,6 +34284,8 @@ bool MethodOwnership::lambdaReturnTypeIsDeferredActivation(
 // reusing that helper. // per §28.3
 bool MethodOwnership::isUnboundOwnedTempArg(const ast::Expr& arg) {
     if (!isUnboundProducerExpr(arg)) return false;
+    if (isDeferredActivationCallResult(arg) && common::lendsIterable(arg, ctx_))
+        return false;
     if (producerState(arg) == OwnershipState::Owned) return true;
     auto* ce = dynamic_cast<const ast::CallExpr*>(&arg);
     if (!ce || !ce->callee) return false;

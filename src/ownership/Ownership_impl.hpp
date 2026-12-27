@@ -451,6 +451,9 @@ const ast::Expr* lookThroughForceUnwrap(const ast::Expr* e);
 // Defined in Ownership_Checks.cpp.
 std::string selfAssignOwnedLocalMessage(const std::string& name);
 
+// A `null` or `throw` arm carries no value to a join (K7.5).
+bool isAbsorbingCoalesceArm(const ast::Expr& e);
+
 // fix #8782 (§28.3 *State match on reassignment*, v0.359): the ONE diagnostic
 // text for `u := v;` (an unmarked read of another binding stored into an
 // owned-state local), shared by the method-body arm and the lambda-body arm.
@@ -3283,6 +3286,7 @@ private:
     // local/param being transferred out) is Owned, not a borrow, and is
     // unaffected. Fires from handleReturn; a no-op for non-owning return types.
     void checkBorrowReturnedThroughOwningType(const ast::Expr& e);
+    bool iterableReturnIsBorrow(const ast::Expr& e);
 
     // fix #11548 (§2.7 rule 1, v0.377): does the enclosing member's DECLARED
     // return type name a TYPE PARAMETER? §2.7 rule 1: "The type parameters in

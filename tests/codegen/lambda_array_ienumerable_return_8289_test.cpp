@@ -17,7 +17,7 @@
 // argument of a closure call in the function that owns it: a closure call on
 // an owned Array local leaks that local once whenever the function declares
 // another local (separate defect, filed as a candidate in the handback). The
-// issue's literal repros (c02, c03) run under runAot, stdout only.
+// issue's repros (c02, c03) run under runAot, stdout only.
 #include "support/aot_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
@@ -51,7 +51,7 @@ const char* kHelpers =
     "    var n := 0; for var v in f(xs) do n := n + 1; end; return n; "
     "  end Cnt; "
     "  public static method Go(xs: Array<int>): int "
-    "    => Cnt(xs, lambda(l) => l); "
+    "    => Cnt(xs, lambda(l) => new LinkedList<int>(l)); "
     // #9783: the method control returns an OWNED collection-literal local, not
     // its borrowed parameter — `Id(l: Array<int>): IEnumerable<int> => l` is a
     // compile error (§28.3 *Calls mint* clause 6, v0.360). The method-side
@@ -60,6 +60,13 @@ const char* kHelpers =
     "    var c: Array<int> := []; for var v in l do c.Add(v); end; return c; "
     "  end Id; "
     "end H; ";
+
+// A lambda body that returns a new array. Returning its parameter `l` is a
+// compile error at an iterable slot, as in `Id` (§36.6 *Calls mint*, clauses 6
+// and 7, #7720). An `Array` that a call makes leaks there (#8319).
+const std::string kCopy =
+    "do var c: Array<int> := []; for var v in l do c.Add(v); end; "
+    "return c; end";
 
 JitResult run(const char* mod, const std::string& body) {
     return runAotChecked(std::string("module ") + mod + "; " + kHelpers +
@@ -82,19 +89,19 @@ ROW(method_control_spec_5_1, "M8289a",
     "Console.WriteLine($\"{H.RunA(xs, lambda(l) => H.Id(l))}\");", "6\n")
 ROW(slot_expr_body_spec_27_3, "M8289b",
     "var xs: Array<int> := [1, 2, 3]; "
-    "Console.WriteLine($\"{H.RunA(xs, lambda(l) => l)}\");", "6\n")
+    "Console.WriteLine($\"{H.RunA(xs, lambda(l) => new LinkedList<int>(l))}\");", "6\n")
 ROW(ascribed_expr_body_spec_27_3, "M8289c",
     "var xs: Array<int> := [1, 2, 3]; "
     "Console.WriteLine($\"{H.RunA(xs, "
-    "lambda(l: Array<int>): IEnumerable<int> => l)}\");", "6\n")
+    "lambda(l: Array<int>): IEnumerable<int> => new LinkedList<int>(l))}\");", "6\n")
 ROW(slot_block_body_spec_27_3, "M8289d",
     "var xs: Array<int> := [1, 2, 3]; "
-    "Console.WriteLine($\"{H.RunA(xs, lambda(l) => do return l; end)}\");",
+    "Console.WriteLine($\"{H.RunA(xs, lambda(l) => " + kCopy + ")}\");",
     "6\n")
 ROW(ascribed_block_body_spec_27_3, "M8289e",
     "var xs: Array<int> := [1, 2, 3]; "
     "Console.WriteLine($\"{H.RunA(xs, "
-    "lambda(l: Array<int>): IEnumerable<int> => do return l; end)}\");",
+    "lambda(l: Array<int>): IEnumerable<int> => " + kCopy + ")}\");",
     "6\n")
 ROW(lazy_where_body_spec_27_3, "M8289f",
     "var xs: Array<int> := [1, 2, 3]; "
@@ -105,31 +112,34 @@ ROW(generic_slot_spec_27_3, "M8289g",
     "Console.WriteLine($\"{H.Go(xs)}\");", "3\n")
 ROW(set_body_spec_27_3, "M8289h",
     "var s := new Set<int>(); s.Add(4); s.Add(5); "
-    "Console.WriteLine($\"{H.RunSet(s, lambda(l) => l)}\");", "9\n")
+    "Console.WriteLine($\"{H.RunSet(s, lambda(l) => do var c := new Set<int>(); "
+    "for var v in l do c.Add(v); end; return c; end)}\");", "9\n")
 ROW(stack_body_spec_27_3, "M8289i",
     "var s := new Stack<int>(); s.Push(1); s.Push(2); s.Push(3); "
-    "Console.WriteLine(H.RunStack(s, lambda(l) => l));", "321\n")
+    "Console.WriteLine(H.RunStack(s, lambda(l) => do var c := new Stack<int>(); "
+    "for var v in l do c.Push(v); end; return c; end));", "123\n")
 ROW(queue_body_spec_27_3, "M8289j",
     "var q := new Queue<int>(); q.Enqueue(1); q.Enqueue(2); q.Enqueue(3); "
-    "Console.WriteLine(H.RunQueue(q, lambda(l) => l));", "123\n")
+    "Console.WriteLine(H.RunQueue(q, lambda(l) => do var c := new Queue<int>(); "
+    "for var v in l do c.Enqueue(v); end; return c; end));", "123\n")
 ROW(loop_100x_no_leak_spec_27_3, "M8289k",
     "var xs: Array<int> := [1, 2, 3]; var t := 0; var i := 0; "
     "while i < 100 do "
-    "t := t + H.RunA(xs, lambda(l) => l) + "
-    "H.RunA(xs, lambda(l) => do return l; end) + "
+    "t := t + H.RunA(xs, lambda(l) => new LinkedList<int>(l)) + "
+    "H.RunA(xs, lambda(l) => " + kCopy + ") + "
     "H.RunA(xs, lambda(l) => l.Where(lambda(x) => x > 1)); "
     "i := i + 1; end; "
     "Console.WriteLine($\"{t}\");", "1700\n")
 
-// The issue's literal repros (c02, c03): a local function value called in
-// Main. runAot (stdout only): see the header on the unrelated local-closure
+// The issue's repros (c02, c03) with a returned copy: a local function value
+// called in Main. runAot (stdout only): see the header on the unrelated local-closure
 // leak.
 BEZEL_TEST(codegen_lambda_array_ienumerable_return_8289,
            issue_repro_ascribed_local_c02) {
     JitResult r = runAot(
         "module M8289m; public class C public static method Main(): int "
         "var xs: Array<int> := [1, 2, 3]; "
-        "var f := lambda(l: Array<int>): IEnumerable<int> => l; "
+        "var f := lambda(l: Array<int>): IEnumerable<int> => new LinkedList<int>(l); "
         "var n := 0; for var v in f(xs) do n := n + 1; end; "
         "Console.WriteLine(n); return 0; end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
@@ -142,7 +152,7 @@ BEZEL_TEST(codegen_lambda_array_ienumerable_return_8289,
     JitResult r = runAot(
         "module M8289n; public class C public static method Main(): int "
         "var xs: Array<int> := [1, 2, 3]; "
-        "var f: (Array<int>) -> IEnumerable<int> := lambda(l) => l; "
+        "var f: (Array<int>) -> IEnumerable<int> := lambda(l) => new LinkedList<int>(l); "
         "var n := 0; for var v in f(xs) do n := n + 1; end; "
         "Console.WriteLine(n); return 0; end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);

@@ -1,7 +1,7 @@
 //! case: s22_6_2308
 //! doc: spec
 //! section: 22.6
-//! title: a lambda returning an Array at a generic IEnumerable<U> slot
+//! title: a lambda returning a new Array at a generic IEnumerable<U> slot
 //!   iterates
 //! rule: the candidate is applicable at the position when the lambda's
 //!   inferred return type equals the candidate's return slot, implicitly
@@ -14,6 +14,8 @@
 //!   pointer on as the IEnumerable and the caller's for-in crashed
 //!   (segmentation fault), the staging tip converts and iterates.
 //!   Generic-method form (probe p24 of the #8168 review).
+//!   The lambda returns a new collection: §36.6 (*Calls mint*, clauses 6 and 7)
+//!   lets it return no parameter at an iterable slot (#7720).
 module Conf;
 
 public class C
@@ -25,6 +27,6 @@ public class C
 
   public static method Main()
     var xs: Array<int> := [1, 2, 3];
-    Console.WriteLine(Cnt(xs, lambda(l) => l));
+    Console.WriteLine(Cnt(xs, lambda(l) => l.ToArray()));
   end Main;
 end C;

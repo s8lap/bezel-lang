@@ -940,7 +940,7 @@ bool isEventSubscribeCall(const ast::CallExpr& call,
 bool isBuiltinOwnedStaticFactoryCall(const ast::CallExpr& call,
                                      const sema::SemaContext& ctx);
 
-// fix-forward #9711 (§28.3.7, §28.3.4 *Producers* "Any call", v0.360): does
+// fix-forward #9711 (§38.1, §36.4 *Producers* "Any call", v0.377): does
 // the BUILTIN member call `call` return a BORROW by its stdlib declaration? A
 // POSITIVE list: each name below is declared with an unmarked (non-`owned`)
 // element-typed return at every stdlib declaration it names, so its result is
@@ -970,6 +970,14 @@ bool isBuiltinOwnedStaticFactoryCall(const ast::CallExpr& call,
 // function-typed field) is not one of these and is classified elsewhere.
 bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
                                   const sema::SemaContext& ctx);
+
+// Does `e` lend a frame it reads or passes on, though its type is an iterable interface?
+// - An element read of a built-in collection.
+// - A call whose callee declares a bare type parameter: that announces no ownership at any
+//   instantiation, so `Id<T>(x: T): T` hands out a frame that somebody else disposes.
+// - A choice between such values and named ones.
+// per §36.6 (clause 8), §36.4, v0.377
+bool lendsIterable(const ast::Expr& e, const sema::SemaContext& ctx);
 
 // §28.3 "Factory methods and sourceless returns" / Appendix C.3 (fix #1499): a
 // STATIC method returning a plain class/interface type with NO `owned`

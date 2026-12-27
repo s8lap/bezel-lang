@@ -486,19 +486,11 @@ BEZEL_TEST(lambda_owned_return_direct_borrow_4040,
     BEZEL_EXPECT_EQ(jr.exitCode, 239);
 }
 
-// ===========================================================================
-// NON-REGRESSION — the shared `common::isNonOwningIterFormatEnumerableHead`
-// predicate (BuiltinRegistry.hpp/#4004, factored out of a duplicated
-// hand-spelling this check and #3993's `checkOwnedReturnDirectBorrow` each
-// carried — check_enumerable_grid_spellings, LANE_RULES §14) must still
-// exempt a lambda checked against an `owned IEnumerable<T>` target exactly
-// as #3993's own analogous method-level test does (`iterable_interface_
-// head_stored_view_exclusion_3295_test.cpp`,
-// owned_return_type_exempt_for_ienumerable): `IEnumerable<T>` does not
-// extend `IDisposable` (stdlib §4.12), so this check's own double-dispose
-// reasoning does not apply to it. // per stdlib §4.12, #3419, #4004
+// A lambda that returns its borrowed parameter as `owned IEnumerable<T>` is refused like
+// any other borrow. The row used to accept it; issue #7720 removed the exemption.
+// per §36.6 clause 6, §38.2
 BEZEL_TEST(lambda_owned_return_direct_borrow_4005,
-           ienumerable_target_exempt_not_rejected_stdlib_4_12) {
+           borrowed_parameter_at_owned_ienumerable_target_rejected_spec_36_6) {
     JitResult jr = runAot(
         "module M; "
         "class Cell "
@@ -512,7 +504,9 @@ BEZEL_TEST(lambda_owned_return_direct_borrow_4005,
         "    return 0; "
         "  end Main; "
         "end C;");
-    BEZEL_EXPECT_TRUE(jr.ran);
+    BEZEL_EXPECT_FALSE(jr.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        jr, "a borrow cannot be returned as an `owned` value"));
 }
 
 // ===========================================================================
