@@ -104,7 +104,8 @@ inline std::string wrongRuns(const std::vector<AcceptedProgram>& programs) {
     std::string out;
     for (const AcceptedProgram& program : programs) {
         const auto r = runAotChecked(program.source);
-        if (checkedToolchainSkipped(r) || r.exitCode != 0 || r.stdoutText != program.output)
+        if (!r.ran || checkedToolchainSkipped(r) || r.exitCode != 0 ||
+            r.stdoutText != program.output)
             out += program.label + " printed `" + r.stdoutText + "`; ";
     }
     return out;

@@ -183,6 +183,20 @@ BEZEL_TEST(member_read_holder_9404, assigned_holder_spec_39_3) {
         std::string());
 }
 
+// §19.3: a match binding borrows from what the scrutinee did at the match.
+BEZEL_TEST(member_read_holder_9404, match_binding_keeps_its_source_spec_19_3) {
+    const std::string match = "var x := d; case x of var v => do x := h.Inner; ";
+    const std::string end = " end end case; return n;";
+    BEZEL_EXPECT_EQ(
+        bezel::test::wrongRuns(
+            {{"read", program("var n := 0; " + match + "h.Dispose(); n := v.N - 7;" + end), ""},
+             {"holder", program("var n := 0; " + match + "var w := v.Me(); h.Dispose(); n := "
+                                "w.N - 7;" + end), ""},
+             {"moved", program("var n := 0; " + match + "Take(move h); n := v.N - 7;" + end),
+              ""}}),
+        std::string());
+}
+
 // §39.2: consuming the owner while such a holder is read later.
 BEZEL_TEST(member_read_holder_9404, owner_is_frozen_while_the_holder_lives_spec_39_2) {
     std::vector<std::pair<std::string, std::string>> programs;

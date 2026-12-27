@@ -4811,6 +4811,12 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
         owner = so.source->sym;
     }
     if (!owner || owner == sym) return;
+    // The scrutinee's variable may hold another value by now than at the match.
+    if (const auto bound = matchBindingHeld_.find(sym);
+        bound != matchBindingHeld_.end() &&
+        std::none_of(bound->second.begin(), bound->second.end(),
+                     [&](const LocalOwnership::HeldBorrow& h) { return h.source == owner; }))
+        return;
     auto oit = states_.find(const_cast<sema::Symbol*>(owner));
     if (oit == states_.end()) return;
     const LocalOwnership& os = oit->second;
@@ -5086,6 +5092,17 @@ bool MethodOwnership::nameHeldSources(
     return !usingPinTypeHoldsBorrow(type) || nameReadSources(*read, holder, out);
 }
 
+void MethodOwnership::nameMatchBindingSources(const ast::Expr& scrutinee) {
+    for (const auto& [binding, matched] : matchBindingScrutinee_) {
+        if (matched != &scrutinee) continue;
+        std::vector<LocalOwnership::HeldBorrow> held;
+        if (nameReadSources(scrutinee, nullptr, held))
+            matchBindingHeld_[binding] = std::move(held);
+        else
+            matchBindingHeld_.erase(binding);
+    }
+}
+
 bool MethodOwnership::nameReadSources(
         const ast::Expr& value, const sema::Symbol* holder,
         std::vector<LocalOwnership::HeldBorrow>& out) {
@@ -5095,9 +5112,21 @@ bool MethodOwnership::nameReadSources(
         if (!sym || sym == holder) return false;
         if (const ast::Expr* bound = atomClauseInitializer(sym))
             return nameReadSources(*bound, holder, out);
-        if (const auto match = matchBindingScrutinee_.find(sym);
-            match != matchBindingScrutinee_.end())
-            return nameReadSources(*match->second, holder, out);
+        if (matchBindingScrutinee_.count(sym)) {
+            const auto bound = matchBindingHeld_.find(sym);
+            if (bound == matchBindingHeld_.end()) return false;
+            // The kill of a source is no kill of what `sym` was bound to before it,
+            // so a source that ended since the match is not counted.
+            for (const LocalOwnership::HeldBorrow& held : bound->second) {
+                const auto source = states_.find(held.source);
+                if (source == states_.end() || held.disposed ||
+                    source->second.state != OwnershipState::Owned ||
+                    source->second.maybeConsumed || source->second.disposedOnSomePath)
+                    return false;
+            }
+            out.insert(out.end(), bound->second.begin(), bound->second.end());
+            return true;
+        }
         return collectHeldBorrowsOfLocalRead(*name, out);
     }
     if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(read))
@@ -5686,6 +5715,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
         // in those positions as well (the discharge walk sets it for the
         // expression-statement position).
         markCaseExprOwnedScrutinee(*ce);
+        if (ce->scrutinee) nameMatchBindingSources(*ce->scrutinee);
         if (ce->scrutinee) checkRead(*ce->scrutinee, false);
         for (const auto& arm : ce->arms) {
             if (arm.guard) checkRead(*arm.guard, false);
@@ -27451,6 +27481,15 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                        borrowHolderUsedAfter(closure.first, consumeLoc.offset, consumed);
             });
     };
+    // The scrutinee's variable borrowed from something else at the match.
+    const auto boundElsewhere = [&](const sema::Symbol* binding) {
+        const auto held = matchBindingHeld_.find(binding);
+        return held != matchBindingHeld_.end() && !held->second.empty() &&
+               std::none_of(held->second.begin(), held->second.end(),
+                            [&](const LocalOwnership::HeldBorrow& h) {
+                                return h.source == consumed;
+                            });
+    };
     const sema::Symbol* payload = nullptr;
     for (const auto& [binding, scrutinee] : matchBindingScrutinee_) {
         const auto* const local = dynamic_cast<const sema::LocalSymbol*>(binding);
@@ -27459,7 +27498,7 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
             (!payload || binding->decl->span.begin.offset <
                              payload->decl->span.begin.offset) &&
             mayCarryBorrowInSlot(local->declType) &&
-            matchBindingSource(binding) == consumed &&
+            matchBindingSource(binding) == consumed && !boundElsewhere(binding) &&
             (borrowHolderUsedAfter(binding, consumeLoc.offset, consumed) ||
              usedThroughClosure(binding)))
             payload = binding;

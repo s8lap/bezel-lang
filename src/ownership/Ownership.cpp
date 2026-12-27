@@ -3782,6 +3782,7 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
         if (!suppressDiag_)
             scanCapturedOwnedConsumeExpr(*block.caseScrutinee, /*insideLambda=*/false);
         checkRead(*block.caseScrutinee, /*selfTarget=*/false);
+        nameMatchBindingSources(*block.caseScrutinee);
         // K8 full-expression boundary mark (#1795). Mirrors what
         // visitStmt's CaseStmt arm used to do before the structural arm-
         // join was retired (Ownership.cpp:3329-3352). The gate is the

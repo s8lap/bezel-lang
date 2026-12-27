@@ -9345,6 +9345,11 @@ private:
     // (`case a.F of var v => …`), or a payload of an owning choice. An arm binding has no entry in `states_`. // per §39.3
     std::unordered_map<const sema::Symbol*, const ast::Expr*>
         matchBindingScrutinee_;
+    // The sources that value had at the match, where the dataflow can name them all.
+    // An assignment to the scrutinee's variable later changes nothing here (§19.3).
+    std::unordered_map<const sema::Symbol*, std::vector<LocalOwnership::HeldBorrow>>
+        matchBindingHeld_;
+    void nameMatchBindingSources(const ast::Expr& scrutinee);
     // Set once any holder is bound in this method (`bindHeldBorrows`): the
     // `catch`-dispatch edge transform runs only for a method that binds one.
     bool anyHeldBorrows_ = false;
