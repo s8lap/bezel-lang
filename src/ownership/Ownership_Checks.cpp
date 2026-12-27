@@ -6744,7 +6744,10 @@ bool MethodOwnership::returnedExprMayBorrow(const ast::Expr& e) const {
                     ctx_.exprSymbol(*call->callee));
             const sema::TypeRef* ct =
                 bareMethodCallee ? nullptr : ctx_.exprType(*call->callee);
-            if (ct && ct->kind == sema::TypeRef::Kind::Function && ct->funcReturn)
+            // A generic method's callee type returns the bare `T`. The type of the
+            // call itself says what `T` is. // per §36.5
+            if (ct && ct->kind == sema::TypeRef::Kind::Function && ct->funcReturn &&
+                !ct->funcReturn->isResolvedTypeParam())
                 return isBorrowableType(ct->funcReturn);
         }
         // fix #5624 / §28.3 (v0.315): a call whose result is a

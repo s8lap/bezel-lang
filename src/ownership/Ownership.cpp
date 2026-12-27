@@ -543,6 +543,19 @@ static std::string outRecipientAdoptionRemedy(const sema::LocalSymbol& ls,
 // (analyzeBareBorrowCall) that runs earlier in the file. // per §28.3 v0.194
 static bool bareReturnTypeMentionsParam(const ast::Type& t, std::string_view name);
 
+// §36.5: does the function type `t` hand out a `name`, as its result or through a
+// `ref` or `out` parameter, other than as an `owned` one?
+static bool functionTypeHandsOut(const ast::Type& t, std::string_view name) {
+    if (t.funcReturn && !t.funcReturnOwned &&
+        bareReturnTypeMentionsParam(*t.funcReturn, name))
+        return true;
+    for (const ast::FuncParamType& param : t.funcParams)
+        if ((param.modifier == "ref" || param.modifier == "out") && param.type &&
+            bareReturnTypeMentionsParam(*param.type, name))
+            return true;
+    return false;
+}
+
 // fix #10100 (§28.3 *Adoption*, §28.7, v0.361): the `Object` / INTERFACE slot
 // type — the slot a RUNTIME-MANAGED value may occupy. `Object` is a primitive
 // type (§28.1), not a class/interface declaration, so `isClassOrInterfaceResult`
@@ -6282,8 +6295,18 @@ MethodOwnership::analyzeBareBorrowCall(const ast::CallExpr& ce) {
             hasSource = true;
             if (i < ce.args.size()) {
                 const ast::CallArgument& arg = ce.args[i];
-                if (!arg.isDiscard && arg.value && arg.name.empty())
+                if (!arg.isDiscard && arg.value && arg.name.empty()) {
                     noteTemp(arg.value.get());
+                    // A function that hands out a `T` hands out what it captures.
+                    // // per §36.5 (#5609)
+                    if (functionTypeHandsOut(*p.type, retParam) &&
+                        isBorrowableOwnedSinkType(ctx_.exprType(ce)))
+                        forEachSinkCapture(
+                            *arg.value,
+                            [&](const ast::IdentifierExpr&, sema::Symbol* captured) {
+                                info.sources.push_back(captured);
+                            });
+                }
             }
         }
         info.recognized =
@@ -13015,7 +13038,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // scope-bound owned local declared inside the loop body — a source that does
     // not outlive the loop back edge (§28.3 borrow-lifetime rule). Reuses the
     // localDepth_ back-edge machinery. // per §28.3 v0.194
-    bool flaggedBareLoop = checkBareBorrowLoopCarriedEscape(as);
+    const bool flaggedBareLoop = flagged386 || checkBareBorrowLoopCarriedEscape(as);
     // §28.3 (v0.194, #1801 S3): storing the result of a bare-type-parameter call
     // whose source is an unbound owned temporary launders a fresh owned value out
     // through the borrow result. Owned-field / owning-slot targets already reject
