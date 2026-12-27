@@ -10505,7 +10505,25 @@ bool MethodOwnership::builtinCallResultIsStdlibBorrow(
 // the fact propagates through a bare-identifier alias exactly as
 // `disposeAliasSource` does.
 bool MethodOwnership::initIsMoveBorrowBinding(const ast::Expr& init) {
+    // An arm that lends makes the whole value a borrow (§36.4, the join row).
+    bool lends = false;
+    forEachValueArm(init, [&](const ast::Expr& arm) {
+        lends = lends || armIsMoveBorrow(arm);
+    });
+    return lends;
+}
+
+bool MethodOwnership::armIsMoveBorrow(const ast::Expr& init) {
+    // `x as T` is a view of the same object (§17.4).
+    if (const auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&init);
+        cast && cast->op == "as" && cast->operand)
+        return initIsMoveBorrowBinding(*cast->operand);
     if (initIsElementReadBorrow(init)) return true;
+    // §23.5, §38.1: a getter lends, so there is nothing to transfer.
+    if (const ast::Expr* const read = peelForceUnwraps(&init);
+        (isPropertyRead(*read) || exprIsOwnedFieldRead(*read)) &&
+        isBorrowableOwnedSinkType(ctx_.exprType(*read)))
+        return true;
     // fix #9711 (§28.3.7, §28.3.4 *Producers* "Any call", §28.3.5 row 4,
     // stdlib §4.9 `GetOrNull`, v0.360): a local bound from a CALL whose result
     // is a borrow of a stored element (`d.GetOrNull("k")!`, a user accessor
