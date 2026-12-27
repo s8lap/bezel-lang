@@ -7497,8 +7497,8 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                             calleeTy->funcReturn->headName()))
                         return OwnershipState::Owned;
                     // fix #8609 (§36.6): `() -> OwningArray<T>` announces no
-                    // ownership, so its call lends.
-                    if (calleeTy->funcReturn &&
+                    // ownership, so its call lends. A method is judged below.
+                    if (isFunctionValueCall(*ce) && calleeTy->funcReturn &&
                         calleeTy->funcReturn->kind ==
                             sema::TypeRef::Kind::Named)
                         return OwnershipState::Borrowed;

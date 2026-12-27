@@ -14232,6 +14232,10 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             // check below compares the return slot only for an ALREADY-
             // FORMED value (§27.1.1's return bullet) and skips it for a
             // fresh lambda, so this slot is what the judgment above reads.
+            // An iterable slot takes a fresh value (§36.6, *Calls mint*, clause 7),
+            // so the rule for a concrete slot does not apply to the lambda.
+            if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(argExpr))
+                producerRowCheckedLambdas_.insert(lam);
             formal->funcParams.push_back(elemSlot);
             formal->funcReturn = argTy->funcReturn;
             break;

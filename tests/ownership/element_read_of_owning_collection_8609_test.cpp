@@ -9,9 +9,11 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::checkedToolchainSkipped;
+using bezel::test::notRefused;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -26,6 +28,8 @@ public class Box
   private owned items: OwningArray<R> := new OwningArray<R>();
   public method Items(): OwningArray<R> => items;
 end Box;
+public record Held(F: () -> OwningArray<R>);
+public choice Slot One(f: () -> OwningArray<R>), Nil; end Slot;
 public class Program
   public static method Make(): owned OwningArray<R>
     var made := new OwningArray<R>();
@@ -79,4 +83,28 @@ BEZEL_TEST(element_read_of_owning_collection_8609,
             wrong += body + " " + r.stdoutText + "; ";
     }
     BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// The other side of the row above: at a slot without `owned` nobody would dispose what
+// the lambda makes, so it may not make it (§36.6, *Concrete-slot function bodies*).
+BEZEL_TEST(element_read_of_owning_collection_8609,
+           lambda_with_a_fresh_result_is_refused_at_a_plain_slot_spec_36_6) {
+    const std::string slots = "var fs := new Array<() -> OwningArray<R>>(); ";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"collection", program(slots + "fs.Add(lambda() => Program.Make());")},
+             {"dictionary", program("var fs := new Dictionary<int, () -> OwningArray<R>>(); "
+                                    "fs.Add(1, lambda() => Program.Make());")},
+             {"record", program("var h := new Held(lambda() => Program.Make());")},
+             {"choice", program("var c := Slot.One(lambda() => Program.Make());")},
+             {"coalesce", program("var g: (() -> OwningArray<R>)? := null; "
+                                  "var f := g ?? (lambda() => Program.Make());")},
+             {"called in place", program("var x := (lambda(): OwningArray<R> => "
+                                         "Program.Make())(); sum := sum + x.Count;")},
+             {"arm", program("var f := (if i > 3 then lambda(): OwningArray<R> => "
+                             "Program.Make() else null);")},
+             {"returned by a lambda", program("var f := lambda() => (lambda(): "
+                                              "OwningArray<R> => Program.Make());")}},
+            "a lambda body's return path produces a fresh owned value"),
+        std::string{});
 }

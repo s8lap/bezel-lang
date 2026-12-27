@@ -18574,6 +18574,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
         }
         if (ce->callee) visitExpr(*ce->callee);
+        checkAscribedLambdaInitializer(ce->callee.get());
         // fix #8099 (§7.4, v0.355): the CALLEE is READ here — before the
         // arguments are visited, and long before `invalidateCapturedNarrowings`
         // drops the mutably-captured locals' facts at the enclosing call. The

@@ -1956,8 +1956,9 @@ private:
 
     // fix #6710: `var f := lambda(): W => new W();` (or `const`) has no
     // target, so the ascription is the slot `f` is called through: it "behaves
-    // exactly as a method's declared return type". Every other position may
-    // supply an `owned` target, which decides instead.
+    // exactly as a method's declared return type". So it is for a lambda that is
+    // called in place, in an arm, or returned by a lambda without a target. Every
+    // other position may supply an `owned` target, which decides instead.
     // // per §27.3, §36.5 row 4
     void checkAscribedLambdaInitializer(const ast::Expr* init);
 

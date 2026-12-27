@@ -6757,11 +6757,18 @@ bool ExprTC::valueIsKnownLend(const ast::Expr& value,
 
 
 void ExprTC::checkAscribedLambdaInitializer(const ast::Expr* init) {
-    const auto* lam = dynamic_cast<const ast::LambdaExpr*>(init);
-    if (lam && lam->retType)
-        checkConcreteSlotLambdaBody(*lam, ctx_.resolvedType(*lam->retType),
-                                    /*targetOwnedMarker=*/false,
-                                    /*savedCurrentReturnType=*/nullptr);
+    common::forEachValueLeaf(init, ctx_, [&](const ast::Expr& value) {
+        const auto* const lam = dynamic_cast<const ast::LambdaExpr*>(&value);
+        if (!lam) return;
+        if (lam->retType)
+            checkConcreteSlotLambdaBody(*lam, ctx_.resolvedType(*lam->retType),
+                                        /*targetOwnedMarker=*/false,
+                                        /*savedCurrentReturnType=*/nullptr);
+        else
+            forEachLambdaReturnValue(*lam, [&](const ast::Expr* returned) {
+                checkAscribedLambdaInitializer(returned);
+            });
+    });
 }
 
 // fix #1820 (§28.3, v0.223 ruling; carried in v0.282): the callee-side
@@ -14709,6 +14716,15 @@ void ExprTC::checkAssignableRows(
         // boxing).
         if (freshLambda) {
             auto* lamFrom = dynamic_cast<const ast::LambdaExpr*>(fromExpr);
+            // §36.6 *Concrete-slot function bodies*: a position that typed the
+            // lambda before its slot was known is judged here. #8609
+            if (!producerRowCheckedLambdas_.count(lamFrom)) {
+                checkConcreteSlotLambdaBody(*lamFrom, to->funcReturn,
+                                            to->funcReturnOwned,
+                                            /*savedCurrentReturnType=*/nullptr);
+                // The caller may take back what this comparison reports.
+                producerRowCheckedLambdas_.erase(lamFrom);
+            }
             if (lamFrom && lamFrom->retType && from->funcReturn &&
                 !functionSlotConvertible(from->funcReturn, to->funcReturn,
                                          isSubtype, "")) {
