@@ -63,6 +63,25 @@ BEZEL_TEST(owned_value_at_borrowed_variable_9707, default_null_takes_an_owned_va
         wrongRuns({{"var", program("var b := default(R?); b := new R(3);" + use), "3\n"},
                    {"annotated", program("var b: R? := default(R?); b := Make();" + use), "5\n"},
                    {"both paths", program("var b := default(R?); if p.N > 0 then b := new R(3); "
-                                          "else b := Make(); end;" + use), "3\n"}}),
+                                          "else b := Make(); end;" + use), "3\n"},
+                   {"on both arms", program("var b := (if p.N > 5 then default(R?) else "
+                                            "default(R?)); b := Make();" + use), "5\n"},
+                   {"on one path", program("for var i in 0..<50 do var b := default(R?); if "
+                                           "p.N > 0 then b := Make(); end; _ := b; end; "
+                                           "Console.WriteLine(p.N);"), "1\n"},
+                   {"in an atom, on one path",
+                    program("for var i in 0..<50 do var b := (var z := 1; default(R?)); if p.N > 0 "
+                            "then b := Make(); end; _ := b; end; Console.WriteLine(p.N);"),
+                    "1\n"}}),
+        std::string{});
+    // The release of a joined value knows `null` only, so this stays refused.
+    BEZEL_EXPECT_EQ(
+        notRefused({{"beside an owned arm", program("var b := (if p.N > 0 then default(R?) else "
+                                                    "Make()); _ := b;")},
+                    {"in an atom", program("using var b := (if p.N > 0 then (var z := 1; "
+                                           "default(R?)) else Make());")},
+                    {"after `!`", program("using var b := (if p.N > 5 then default(R?)! else "
+                                          "Make());")}},
+                   "mix an owned value"),
         std::string{});
 }

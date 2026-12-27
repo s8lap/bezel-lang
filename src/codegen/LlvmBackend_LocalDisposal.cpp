@@ -7794,8 +7794,10 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
     // unwind/reclaim coverage; a borrow body carries no obligation and
     // returns null. The atom's INTERNAL clause disposals are lowerBindExpr's
     // own scope and are independent of this statement-level classification.
+    // One whose body is null says nothing of what the local holds later.
     if (auto* bxInit =
-            dynamic_cast<const ast::BindExpr*>(ld->initializer.get())) {
+            dynamic_cast<const ast::BindExpr*>(ld->initializer.get());
+        bxInit && !ld->becomesOwnedViaReassign) {
         const ast::Expr* atomBody = common::peelBindAtomToBody(bxInit);
         if (!atomBody) return nullptr;
         bool bodyOwned = isFreshOwnedClassProducer(atomBody);
@@ -8228,8 +8230,8 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
         // (a generic type parameter under the active substitution): resolve
         // through subst_.semaTypes(), else dispose dynamically when the
         // declared type is recognisably a class/interface.
-        if (ld->type) {
-            const sema::TypeRef* rt = ctx_.resolvedType(*ld->type);
+        if (const sema::TypeRef* const rt = ld->type ? ctx_.resolvedType(*ld->type)
+                                                     : ctx_.exprType(*ld->initializer)) {
             const sema::TypeRef* rrt = resolveTypeParamRef(rt);
             if (isClassOrInterfaceRef(rt) || isClassOrInterfaceRef(rrt))
                 return reinterpret_cast<const sema::TypeSymbol*>(1);
@@ -13167,6 +13169,11 @@ bool Emitter::usingVarRhsIsStoredTaskPropertyBorrow(
 
 
 const sema::TypeSymbol* Emitter::classOfLocal(const ast::LocalDecl* ld) {
+    // A null-initialized local without an annotation: `var b := default(R?);` (§36.4).
+    const sema::TypeRef* const ofNull = !ld->type && ld->becomesOwnedViaReassign
+                                            ? ctx_.exprType(*ld->initializer)
+                                            : nullptr;
+    if (ofNull && ofNull->kind == sema::TypeRef::Kind::Named) return ofNull->declaration;
     if (ld->type) {
         if (auto* rt = ctx_.resolvedType(*ld->type)) {
             if (rt->kind == sema::TypeRef::Kind::Named) return rt->declaration;

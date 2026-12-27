@@ -6861,11 +6861,7 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     }
     // `null` is the polymorphic-null state (§28.3 null-literal row).
     // §36.4's row covers `default(T?)` too.
-    if (dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
-        (dynamic_cast<const ast::DefaultExpr*>(&e) &&
-         isBorrowableOwnedSinkType(ctx_.exprType(e)))) {
-        return OwnershipState::PolyNull;
-    }
+    if (startsNull(e)) return OwnershipState::PolyNull;
     // Async-readiness 3c (§30.5 Pattern B): `await <OwningTask<T>>` for class T
     // produces an OWNED value — ownership transfers from the task to the
     // awaiter. The standard §28.3 owned-local discharge rules then apply to the
@@ -7915,6 +7911,7 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     // `using var` over it is a borrow-pin (handleLocalDecl). A MIXED
     // owned/borrowed arm set is rejected at the binding site (checkArmMeetMixed),
     // not here — producerState is a side-effect-free classifier. // per §28.3
+    if (yieldsNullOnly(e)) return OwnershipState::PolyNull;
     if ((dynamic_cast<const ast::ConditionalExpr*>(&e) ||
          dynamic_cast<const ast::CaseExpr*>(&e)) &&
         common::conditionalCaseArmMeetIsOwned(
@@ -7963,8 +7960,7 @@ ValueOwnership MethodOwnership::joinOwnership(
     const std::vector<const ast::Expr*>& arms) {
     std::optional<ValueOwnership> meet;
     for (const ast::Expr* arm : arms) {
-        if (arm && (dynamic_cast<const ast::NullLiteralExpr*>(arm) ||
-                    dynamic_cast<const ast::ThrowExpr*>(arm)))
+        if (arm && (startsNull(*arm) || dynamic_cast<const ast::ThrowExpr*>(arm)))
             continue;
         const ValueOwnership state =
             arm ? valueOwnership(*arm) : ValueOwnership::Unknown;
@@ -8103,7 +8099,7 @@ bool MethodOwnership::mayBeNewBox(const ast::Expr& e) {
 }
 
 void MethodOwnership::forEachValueArm(
-    const ast::Expr& value, const std::function<void(const ast::Expr&)>& fn) {
+    const ast::Expr& value, const std::function<void(const ast::Expr&)>& fn) const {
     const ast::Expr* x = lookThroughForceUnwrap(&value);
     if (const ast::Expr* body = common::peelBindAtomToBody(x); body != x) {
         forEachValueArm(*body, fn);
@@ -8123,6 +8119,29 @@ void MethodOwnership::forEachValueArm(
     } else {
         fn(*x);
     }
+}
+
+bool MethodOwnership::startsNull(const ast::Expr& e) const {
+    return dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
+           (dynamic_cast<const ast::DefaultExpr*>(&e) &&
+            isBorrowableOwnedSinkType(ctx_.exprType(e)));
+}
+
+bool MethodOwnership::yieldsNullOnly(const ast::Expr& e) const {
+    bool null = false;
+    bool other = false;
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        (startsNull(arm) ? null : other) = true;
+    });
+    return null && !other;
+}
+
+bool MethodOwnership::yieldsDefault(const ast::Expr& e) const {
+    bool found = false;
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        found |= dynamic_cast<const ast::DefaultExpr*>(&arm) != nullptr;
+    });
+    return found;
 }
 
 ValueOwnership MethodOwnership::bindingOwnership(
@@ -8390,7 +8409,11 @@ void MethodOwnership::checkArmMeetMixed(const ast::Expr& e) {
         if (!arm) continue;
         if (dynamic_cast<const ast::ThrowExpr*>(arm)) continue;      // absorbing
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm)) continue;  // absorbing
-        OwnershipState s = producerState(*arm);
+        // `default(R?)` absorbs too (§36.4), but the code that releases the value of
+        // a join knows only `null`. It is refused beside an owned arm. #9707
+        const OwnershipState s = yieldsDefault(*arm)
+                                     ? OwnershipState::Borrowed
+                                     : producerState(*arm);
         if (s == OwnershipState::Owned) {
             ownedArm = true;
         } else if (s == OwnershipState::Borrowed &&
@@ -8569,7 +8592,10 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
     for (const ast::Expr* arm : {be.left.get(), be.right.get()}) {
         if (dynamic_cast<const ast::ThrowExpr*>(arm)) continue;      // K7.5
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm)) continue;  // K7.5
-        OwnershipState s = producerState(*arm);
+        // As in `checkArmMeetMixedSource`. #9707
+        const OwnershipState s = yieldsDefault(*arm)
+                                     ? OwnershipState::Borrowed
+                                     : producerState(*arm);
         if (dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*arm)))
             continue;  // a payload-free case: the choice check below judges it
         if (s == OwnershipState::Owned) {
@@ -12602,8 +12628,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                             if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(
                                     lsym->decl))
                                 if (ld2->initializer &&
-                                    dynamic_cast<const ast::NullLiteralExpr*>(
-                                        ld2->initializer.get()))
+                                    yieldsNullOnly(*ld2->initializer))
                                     const_cast<ast::LocalDecl*>(ld2)
                                         ->becomesOwnedViaReassign = true;
                         }
@@ -13775,8 +13800,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                         // branch, but the predicate is kept for symmetry and
                         // defense-in-depth.
                         const bool borrowInit = ld2->initializer &&
-                            !dynamic_cast<const ast::NullLiteralExpr*>(
-                                ld2->initializer.get());
+                            !yieldsNullOnly(*ld2->initializer);
                         if (!borrowInit)
                             const_cast<ast::LocalDecl*>(ld2)
                                 ->becomesOwnedViaReassign = true;
@@ -13975,9 +13999,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // reassignment -- a §21.1 `const` local can never be reassigned, so `sym`
                     // here is always a var LocalDecl. // per §21.1, §28.7, #3591
                     if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(lsym->decl))
-                        if (ld2->initializer &&
-                            dynamic_cast<const ast::NullLiteralExpr*>(
-                                ld2->initializer.get()))
+                        if (ld2->initializer && yieldsNullOnly(*ld2->initializer))
                             const_cast<ast::LocalDecl*>(ld2)
                                 ->becomesOwnedViaReassign = true;
                 }
@@ -14151,8 +14173,7 @@ void MethodOwnership::handleMarkedOwnedAssignment(const ast::AssignmentStmt& as)
         // target ("assignment... are compile errors"), so `lsym->decl` here is always
         // a var LocalDecl. // per §21.1, §28.7, #3591
         if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(lsym->decl))
-            if (ld2->initializer &&
-                dynamic_cast<const ast::NullLiteralExpr*>(ld2->initializer.get()))
+            if (ld2->initializer && yieldsNullOnly(*ld2->initializer))
                 const_cast<ast::LocalDecl*>(ld2)->becomesOwnedViaReassign = true;
     }
 }
@@ -19110,8 +19131,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                             if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(
                                     lsym->decl))
                                 if (ld2->initializer &&
-                                    dynamic_cast<const ast::NullLiteralExpr*>(
-                                        ld2->initializer.get()))
+                                    yieldsNullOnly(*ld2->initializer))
                                     const_cast<ast::LocalDecl*>(ld2)
                                         ->becomesOwnedViaReassign = true;
                         }
@@ -19202,8 +19222,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                                 if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(
                                         lsym->decl))
                                     if (ld2->initializer &&
-                                        dynamic_cast<const ast::NullLiteralExpr*>(
-                                            ld2->initializer.get()))
+                                        yieldsNullOnly(*ld2->initializer))
                                             const_cast<ast::LocalDecl*>(ld2)
                                                 ->becomesOwnedViaReassign = true;
                             }

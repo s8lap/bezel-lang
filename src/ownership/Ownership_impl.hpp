@@ -2636,6 +2636,12 @@ private:
     // that proof, which is what an unclassified producer leaves; a null; a
     // value. // per §36.3, §36.4, v0.376
     ValueOwnership bindingOwnership(const ast::IdentifierExpr& id);
+    // `null` and `default(T?)` of a class or interface type (§36.4).
+    bool startsNull(const ast::Expr& e) const;
+    // Whether every arm of `e` is one of them.
+    bool yieldsNullOnly(const ast::Expr& e) const;
+    // Whether an arm of `e` is a `default` expression.
+    bool yieldsDefault(const ast::Expr& e) const;
     // The value a store receives, for a position where a borrow is an error
     // (§37.3). A bare name there (also `x!`) is no arm: it hands over what
     // the binding owns, so `bindingOwnership` answers. Any other form is
@@ -2656,7 +2662,7 @@ private:
     // through `!` and binding atoms: "a nested `??`, `if` or `case` arm
     // examined by its own arms" (§37.4). A block-bodied `case` arm has none.
     void forEachValueArm(const ast::Expr& value,
-                         const std::function<void(const ast::Expr&)>& fn);
+                         const std::function<void(const ast::Expr&)>& fn) const;
     // Gives `local` the state of the value stored in it (`producerState`)
     // and records whether that value is a borrow for certain
     // (`LocalOwnership::holdsLoan`). Every initializer and assignment of a
