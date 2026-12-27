@@ -147,3 +147,25 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, rebound_on_every_arm_is_kept_spec
                                     "Console.WriteLine(best.N);"), "9\n"}}),
         std::string{});
 }
+
+BEZEL_TEST(frame_local_holds_its_sources_5698, element_kept_after_the_loop_is_refused_spec_39_2) {
+    const std::string begin = "using var other := new R(9); var best: R := other; ";
+    const std::string array =
+        begin + "var items: [2 owned]R := [new R(1), new R(2)]; for var item in items do ";
+    const std::string replace =
+        " items := [new R(3), new R(4)]; Console.WriteLine(best.N);";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"last element", program(array + "best := item; end;" + replace)},
+                    {"first match", program(array + "if item.N > 1 then best := item; break; end; "
+                                                    "end;" + replace)},
+                    {"through a local", program(array + "var k := item; best := k; end;" + replace)}},
+                   "cannot consume `items` here"),
+        std::string{});
+    const std::string list =
+        begin + "var l: OwningArray<R> := [new R(1)]; for var item in l do best := item; end; ";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"reassigned", program(list + "l := [new R(2)]; Console.WriteLine(best.N);")},
+                    {"moved", program(list + "S.Eat(move l); Console.WriteLine(best.N);")}},
+                   "cannot consume `l` here"),
+        std::string{});
+}

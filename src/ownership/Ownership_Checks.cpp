@@ -24784,11 +24784,12 @@ bool MethodOwnership::reboundBefore(const sema::Symbol* holder, std::uint32_t ta
 
 bool MethodOwnership::borrowReadAfter(const sema::Symbol* holder,
                                       std::uint32_t consumeOffset,
-                                      const sema::Symbol* consumed) const {
+                                      const sema::Symbol* consumed,
+                                      bool byLocalsOnly) const {
     if (borrowHolderUsedAfter(holder, consumeOffset, consumed)) return true;
     std::vector<const sema::Symbol*> holders{holder};
     for (std::size_t i = 0; i < holders.size(); ++i) {
-        if (borrowStoredOut_.count(holders[i])) return true;
+        if (!byLocalsOnly && borrowStoredOut_.count(holders[i])) return true;
         const auto of = borrowFlows_.find(holders[i]);
         if (of == borrowFlows_.end()) continue;
         for (const auto& [taker, taken] : of->second) {
@@ -25516,6 +25517,10 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
                                 ? fs->span.begin.offset
                                 : UINT32_MAX,
                             findLocalSymbol(*fs),
+                            type && (type->kind == sema::TypeRef::Kind::InlineArray
+                                         ? type->arrayOwned
+                                         : !type->declaration &&
+                                               isOwningTypeNameHead(type->headName())),
                             {}};
             collectRecordBorrowRoots(*fs->iterable, nullptr, loop.sources);
             loopSources_.push_back(std::move(loop));
@@ -27128,7 +27133,20 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         return;
     }
     // §39.2 *Frame locals*: a `for` holds what it iterates until it ends.
-    for (const LoopSource& loop : loopSources_)
+    for (const LoopSource& loop : loopSources_) {
+        if (consumeLoc.offset >= loop.end && loop.lendsElements &&
+            std::find(loop.sources.begin(), loop.sources.end(), consumed) !=
+                loop.sources.end() &&
+            borrowReadAfter(loop.variable, consumeLoc.offset, consumed,
+                            /*byLocalsOnly=*/true)) {
+            report(Severity::Error, consumeLoc,
+                   "cannot consume `" + std::string(consumedName) +
+                       "` here: a local took an element of it from the `for` variable `" +
+                       std::string(loop.variable->name) +
+                       "` and is read later, when the element is gone (consume-site "
+                       "freeze, §39.2, §36.4, v0.377)");
+            return;
+        }
         if (consumeLoc.offset > loop.begin && consumeLoc.offset < loop.end &&
             std::any_of(loop.sources.begin(), loop.sources.end(),
                         [&](const sema::Symbol* source) {
@@ -27144,6 +27162,7 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                        "locals*, §29.2; consume it after the loop)");
             return;
         }
+    }
     // §28.3 (v0.186, #1726): a live local of borrow-bearing-record type (a span,
     // canonically) counts as a live local borrow of every carried borrow's
     // source — the rule stdlib §4.19's FrozenArray<T>.From(owned buf)

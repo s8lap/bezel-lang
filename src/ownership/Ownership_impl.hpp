@@ -2103,6 +2103,9 @@ private:
         // array has no enumerator to dispose. UINT32_MAX for any other source.
         std::uint32_t freeAtExit;
         const sema::Symbol* variable;
+        // Whether each element is the source's own, so that a local which took one
+        // still borrows from the source after the loop (§36.4).
+        bool lendsElements;
         std::vector<const sema::Symbol*> sources;
     };
     std::vector<LoopSource> loopSources_;
@@ -5902,7 +5905,8 @@ private:
                        std::uint32_t site) const;
     // Whether `holder`, or a value that took its borrow, is read after the consume.
     bool borrowReadAfter(const sema::Symbol* holder, std::uint32_t consumeOffset,
-                         const sema::Symbol* consumed) const;
+                         const sema::Symbol* consumed,
+                         bool byLocalsOnly = false) const;
     const ast::CallExpr* borrowUseStatementCall_ = nullptr;
     const ast::CallExpr* borrowUseExprStmtCall_ = nullptr;
     // Extend every loop currently on loopScanStack_ to include `off`. // per §28.3
