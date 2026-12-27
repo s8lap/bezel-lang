@@ -12,6 +12,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 
 namespace {
 
@@ -125,5 +126,24 @@ BEZEL_TEST(frame_local_holds_its_sources_5698,
                       "public class U public owned L: Array<int> := [1, 2]; "
                       "end U;")}},
             "the enclosing `for` iterates over it"),
+        std::string{});
+}
+
+// §39.2: a borrow counts "when some path from the site reaches a later use of it". A local
+// that every path has bound to something else holds no element any more.
+BEZEL_TEST(frame_local_holds_its_sources_5698, rebound_on_every_arm_is_kept_spec_39_2) {
+    const std::string begin =
+        "using var other := new R(9); var items: [2 owned]R := [new R(1), new R(2)]; "
+        "var best: R := other; for var item in items do best := item; ";
+    const std::string end =
+        " items := [new R(3), new R(4)]; Console.WriteLine(best.N); break; end;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"if", program(begin + "if c then best := other; else best := other; end;" +
+                                  end), "9\n"},
+                   {"case", program(begin + "case c of true => do best := other; end, _ => do "
+                                            "best := other; end end case;" + end), "9\n"},
+                   {"end of the body",
+                    program(begin + "best := other; end; items := [new R(3), new R(4)]; "
+                                    "Console.WriteLine(best.N);"), "9\n"}}),
         std::string{});
 }

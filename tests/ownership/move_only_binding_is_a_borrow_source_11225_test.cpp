@@ -12,6 +12,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::wrongRuns;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -198,4 +199,18 @@ class Program
 end Program;
 )");
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("450\n"));
+}
+
+// §39.2: the closure in `f` when the choice is overwritten reads no payload of it.
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225, closure_replaced_before_is_kept_spec_39_2) {
+    const std::string begin =
+        "var q := P.One(new R(2)); var f := lambda(): int => 0; var g := lambda(): int => 1; ";
+    const std::string body =
+        "case q of One(var v) => do f := lambda(): int => v.N; Console.WriteLine(f()); f := g; "
+        "q := P.One(new R(n)); Console.WriteLine(f()); end, Nil => () end case; end;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"while", program(begin + "var n := 0; while n < 2 do n := n + 1; " + body),
+                    "2\n1\n1\n1\n"},
+                   {"for", program(begin + "for var n in 5..<7 do " + body), "2\n1\n5\n1\n"}}),
+        std::string{});
 }

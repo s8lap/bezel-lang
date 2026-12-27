@@ -24743,7 +24743,33 @@ bool MethodOwnership::reboundBefore(const sema::Symbol* holder, std::uint32_t ta
                                return r.begin > from && r.end < site;
                            });
     };
+    // Every way out of the arm that took the value passes the arm's own assignments.
+    const auto endedWhereTaken = [&](const ArmLeft& arm) {
+        if (arm.leaves || taken < arm.begin || taken > arm.end ||
+            (site >= arm.begin && site <= arm.end))
+            return false;
+        const auto of = arm.rebinds.find(holder);
+        return of != arm.rebinds.end() &&
+               std::any_of(of->second.begin(), of->second.end(),
+                           [&](const BorrowRebind& r) { return r.begin > taken; });
+    };
+    // The same for a loop whose body took it, if nothing jumps out of the body.
+    const auto endedInIteration = [&](const LoopBodyScan& lr) {
+        if (taken < lr.first || taken > lr.second ||
+            (site >= lr.first && site <= lr.second))
+            return false;
+        const auto of = lr.rebinds.find(holder);
+        return of != lr.rebinds.end() &&
+               std::any_of(of->second.begin(), of->second.end(),
+                           [&](const BorrowRebind& r) { return r.begin > taken; }) &&
+               std::none_of(borrowJumps_.begin(), borrowJumps_.end(),
+                            [&](std::uint32_t jump) {
+                                return jump >= lr.first && jump <= lr.second;
+                            });
+    };
     return rebound(borrowRebinds_) ||
+           std::any_of(armsLeft_.begin(), armsLeft_.end(), endedWhereTaken) ||
+           std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(), endedInIteration) ||
            std::any_of(armsLeft_.begin(), armsLeft_.end(),
                        [&](const ArmLeft& arm) {
                            return site >= arm.begin && site <= arm.end &&
@@ -24785,6 +24811,8 @@ bool MethodOwnership::borrowOutlivesIteration(const sema::Symbol* holder,
                                               const sema::Symbol* consumed) const {
     std::unordered_set<const sema::Symbol*> seen{holder};
     std::vector<const sema::Symbol*> work{holder};
+    // Locals that took the borrow and hold another value at the consume.
+    std::unordered_set<const sema::Symbol*> rebound;
     // What a callee keeps of an argument is the programmer's to end (§39.2, Scope).
     // Only for these is the call admitted without a proof that it keeps nothing.
     const auto* const local = dynamic_cast<const sema::LocalSymbol*>(holder);
@@ -24801,13 +24829,19 @@ bool MethodOwnership::borrowOutlivesIteration(const sema::Symbol* holder,
         // The body binds afresh the locals of its patterns, atoms and lambdas too.
         const std::uint32_t at = s->decl ? s->decl->span.begin.offset : lr.second;
         // A closure over an outer local may read it wherever it is called.
-        if (!(at > lr.begin && at <= lr.second) &&
+        if (!rebound.count(s) && !(at > lr.begin && at <= lr.second) &&
             (borrowCaptured_.count(s) ||
              borrowHolderUsedAfter(s, consumeOffset, consumed)))
             return true;
         if (const auto of = borrowFlows_.find(s); of != borrowFlows_.end())
-            for (const auto& [taker, taken] : of->second)
-                if (seen.insert(taker).second) work.push_back(taker);
+            for (const auto& [taker, taken] : of->second) {
+                if (!seen.insert(taker).second) continue;
+                work.push_back(taker);
+                if (std::all_of(taken.begin(), taken.end(), [&, to = taker](std::uint32_t at) {
+                        return at != UINT32_MAX && reboundBefore(to, at, consumeOffset);
+                    }))
+                    rebound.insert(taker);
+            }
     }
     return false;
 }
@@ -25218,6 +25252,14 @@ void MethodOwnership::collectBorrowUsesOfArm(
     arm.unreachedUntil = armsEnd;
     arm.rebinds = std::move(borrowArms_.back().rebinds);
     borrowArms_.pop_back();
+    for (const auto& s : body)
+        if (s)
+            forEachNestedStmt(*s, [&](const ast::Stmt& part) {
+                arm.leaves = arm.leaves ||
+                             dynamic_cast<const ast::ReturnStmt*>(&part) ||
+                             dynamic_cast<const ast::BreakStmt*>(&part) ||
+                             dynamic_cast<const ast::ContinueStmt*>(&part);
+            });
     bool jumps = false;
     bool continues = false;
     for (const auto& s : body)
@@ -25439,6 +25481,10 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         }
         collectBorrowUsesOfArm(ifs->elseBody, end);
         --borrowUseCondDepth_;
+        std::vector<const std::vector<std::unique_ptr<ast::Stmt>>*> arms{
+            &ifs->ifBranch.body, &ifs->elseBody};
+        for (const auto& el : ifs->elifBranches) arms.push_back(&el.body);
+        noteRebindsOfEveryArm(arms, *ifs);
         return;
     }
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
@@ -25490,6 +25536,11 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     // expression form: scrutinee, guards, arm bodies.
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
         recordBorrowUseCaseParts(cs->scrutinee.get(), cs->arms, 0);
+        if (cs->noMatchEdgeStaticallyDead) {
+            std::vector<const std::vector<std::unique_ptr<ast::Stmt>>*> arms;
+            for (const auto& arm : cs->arms) arms.push_back(&arm.stmts);
+            noteRebindsOfEveryArm(arms, *cs);
+        }
         return;
     }
     if (auto* ts = dynamic_cast<const ast::TryStmt*>(&s)) {
@@ -26574,16 +26625,49 @@ void MethodOwnership::noteBorrowRebind(const ast::IdentifierExpr& target,
         it != borrowUseOffsets_.end())
         for (const std::uint32_t off : it->second)
             if (off > begin && off <= end) return;
+    noteBorrowRebindOf(sym, {begin, end});
+}
+
+void MethodOwnership::noteBorrowRebindOf(const sema::Symbol* holder,
+                                         BorrowRebind rebind) {
     // Not under a `try`, whose `catch` may run before the assignment.
     if (!borrowArms_.empty() && borrowUseTryDepth_ == 0 &&
         borrowUseCondDepth_ == borrowArms_.back().depth)
-        borrowArms_.back().rebinds[sym].push_back({begin, end});
+        borrowArms_.back().rebinds[holder].push_back(rebind);
     if (!loopScanStack_.empty()) {
         if (borrowUseCondDepth_ == loopScanStack_.back().baseDepth)
-            loopScanStack_.back().rebinds[sym].push_back({begin, end});
+            loopScanStack_.back().rebinds[holder].push_back(rebind);
     } else if (borrowUseCondDepth_ == 0) {
-        borrowRebinds_[sym].push_back({begin, end});
+        borrowRebinds_[holder].push_back(rebind);
     }
+}
+
+void MethodOwnership::noteRebindsOfEveryArm(
+    const std::vector<const std::vector<std::unique_ptr<ast::Stmt>>*>& arms,
+    const ast::Stmt& statement) {
+    std::vector<const ArmLeft*> scanned;
+    for (const auto* body : arms) {
+        if (body->empty()) return;
+        const auto arm = std::find_if(
+            armsLeft_.rbegin(), armsLeft_.rend(), [&](const ArmLeft& left) {
+                return left.begin == body->front()->span.begin.offset &&
+                       left.end == body->back()->span.end.offset;
+            });
+        if (arm == armsLeft_.rend() || arm->leaves) return;
+        scanned.push_back(&*arm);
+    }
+    if (scanned.empty()) return;
+    std::vector<const sema::Symbol*> everywhere;
+    for (const auto& [holder, rebinds] : scanned.front()->rebinds)
+        if (std::all_of(scanned.begin(), scanned.end(), [&, h = holder](const ArmLeft* arm) {
+                return arm->rebinds.count(h);
+            }))
+            everywhere.push_back(holder);
+    // The statement's own end may touch the start of the next one.
+    std::uint32_t end = 0;
+    for (const ArmLeft* arm : scanned) end = std::max(end, arm->end);
+    for (const sema::Symbol* holder : everywhere)
+        noteBorrowRebindOf(holder, {statement.span.begin.offset, end, /*joined=*/true});
 }
 
 bool MethodOwnership::recordBorrowAliasesConsumed(
@@ -26671,7 +26755,8 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         return of != rebinds.end() &&
                std::any_of(of->second.begin(), of->second.end(),
                            [&](const BorrowRebind& r) {
-                               return r.end >= from && r.end < off;
+                               return r.end >= from && r.end < off &&
+                                      (!r.joined || r.begin >= from);
                            });
     };
     const auto within = [](const LoopBodyScan& lr, std::uint32_t off) {
@@ -26710,6 +26795,7 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
                std::any_of(of->second.begin(), of->second.end(),
                            [&](const BorrowRebind& r) {
                                return r.end >= consumeOffset && r.end < before &&
+                                      (!r.joined || r.begin >= consumeOffset) &&
                                       std::none_of(borrowJumps_.begin(),
                                                    borrowJumps_.end(),
                                                    [&](std::uint32_t jump) {
@@ -26842,8 +26928,6 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                    "(consume-site freeze, §28.3/§28.7/§30.14 v0.180)");
         return;  // one freeze diagnostic per consume site
     }
-    // §35.5: a match binding borrows from what the scrutinee names, and so does a
-    // closure over it.
     // Whether `closure` has been given another value since anything read `binding`,
     // or read another closure that may be over it.
     const auto reboundSince = [&](const sema::Symbol* closure,

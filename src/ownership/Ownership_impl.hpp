@@ -2030,6 +2030,7 @@ private:
     struct BorrowRebind {
         std::uint32_t begin;
         std::uint32_t end;
+        bool joined = false;  // an `if` or `case` with such an assignment in every arm
     };
     // §28.3 (v0.180) consume-site freeze: one `while` / `for` loop body.
     //
@@ -2077,8 +2078,14 @@ private:
         std::uint32_t leftLoop = UINT32_MAX;
         // The assignments that every path through the arm reaches.
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+        bool leaves = false;  // the arm holds a `break`, `continue` or `return`
     };
     std::vector<ArmLeft> armsLeft_;
+    // Records what every one of `arms` assigns as assigned by the statement around them.
+    void noteRebindsOfEveryArm(
+        const std::vector<const std::vector<std::unique_ptr<ast::Stmt>>*>& arms,
+        const ast::Stmt& statement);
+    void noteBorrowRebindOf(const sema::Symbol* holder, BorrowRebind rebind);
     struct ArmScan {
         unsigned depth;
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
