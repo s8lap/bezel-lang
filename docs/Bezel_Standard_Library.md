@@ -3694,7 +3694,7 @@ A bound lazy query is single-consumption with the normative consumption-point li
 
 | Members | The result is a borrow of | Usable while |
 |---|---|---|
-| `First`/`Last`/`Single`/`ElementAt`, with the `*OrNull` forms and the predicate forms where they exist (`ElementAt`/`ElementAtOrNull` carry none); `Min()`/`Max()` and their no-selector `MinOrNull()`/`MaxOrNull()` forms ([§5.1](#sec-no-selector-aggregation-overloads)) | the element, sourced from the receiver | the element's backing is live — for a collection-backed sequence, while the collection's own source lives; where the query holds an owning collection that it took over (language spec [§39.4](Bezel_Language_Spec.md#sec-deferred-activation)), while the query lives |
+| `First`/`Last`/`Single`/`ElementAt`, with the `*OrNull` forms and the predicate forms where they exist (`ElementAt`/`ElementAtOrNull` carry none); `Min()`/`Max()` and their no-selector `MinOrNull()`/`MaxOrNull()` forms ([§5.1](#sec-no-selector-aggregation-overloads)) | the element, sourced from the receiver | the element's backing is live — for a collection-backed sequence, while the collection's own source lives; where the query holds a collection or an object that it took over (language spec [§39.4](Bezel_Language_Spec.md#sec-deferred-activation)), while the query lives |
 | `Min<U>`/`Max<U>(selector)` | the projected value | the same liveness, followed transitively through the element |
 | `Aggregate<TAccum>(seed, fold)` at class `TAccum` | {receiver, seed} — an empty source returns the seed itself | both are live (the one §5 classification this rule tightens) |
 

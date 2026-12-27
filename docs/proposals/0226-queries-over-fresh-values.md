@@ -146,3 +146,10 @@ A final read found three more points:
 | A copy of a local's elements could leave inside a query | §2, second paragraph: the copy lands where the result lands |
 | The suggested repair also made the query a source of elements that it only borrows | not taken: it would reject `ws.AddRange(xs.Sorted(c).Where(p))`, which §15.4 accepts |
 | The limit on leaving the body missed records that carry a reference, and covered strings that a `Select` produces | §2, third paragraph |
+
+The review of the spec text found holes that §2 has too. Spec §39.4 (v0.380) is the rule, and it differs from §2 in four points:
+
+- An `Array<Array<int>>` may own the arrays of a literal, so the limit no longer asks whether a collection owns its elements. A borrowing collection that the expression itself makes, by a constructor call or a copy, may still leave. One that a call returns may not.
+- A borrow of an element is always checked against the query, as an element of a named collection is checked against the collection.
+- The sources that the held value carries are read by §40.2 in this revision already.
+- The list of positions names `out` and `ref` locations, properties, choice payloads and the slots of owning inline arrays.

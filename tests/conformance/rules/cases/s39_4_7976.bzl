@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 39.4
 //! title: a drain of a fresh owning array may not be looped over
-//! rule: Nor is it in any other position: an argument (`xs.Concat(ys.Where(p))`), the receiver
-//!   of `Drain()` or of a user's own iterator or extension method
+//! rule: No other position takes a temporary over: not an argument (`xs.Concat(ys.Where(p))`),
+//!   not the receiver of `Drain()` or of any other method that a program declares
 //! cites: 39.4, 37.6
 //! expect: reject
 //! diagnostic: temporary

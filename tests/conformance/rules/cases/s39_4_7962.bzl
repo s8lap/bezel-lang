@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 39.4
 //! title: a query over a fresh owning array may not be returned
-//! rule: may not leave the body while it holds, directly or through a query, an owning
-//!   collection or an object of a user's class.
+//! rule: A result that holds a collection or an object, directly or through a query, may not
+//!   leave the body where its elements are of a class or interface type that is not
+//!   runtime-managed
 //! cites: 39.4, 37.6
 //! expect: reject
 //! diagnostic: query

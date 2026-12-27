@@ -341,7 +341,7 @@ spec	39	Borrowing	0	0	0	0	0	0	0	0	n/a
 spec	39.1	Borrow lifetime rules	29	9	199	13	0	90	0	96	covered
 spec	39.2	The consume-site freeze	18	3	142	23	2	75	6	36	covered
 spec	39.3	Using a borrow after its value has ended	9	3	4	0	0	2	0	2	covered
-spec	39.4	Deferred activation	7	3	31	0	0	13	0	18	covered
+spec	39.4	Deferred activation	7	3	39	0	0	19	0	20	covered
 spec	39.5	Diagnostics	3	0	3	0	0	0	3	0	covered
 spec	40	Storing borrows	0	0	0	0	0	0	0	0	n/a
 spec	40.1	Scoped callback parameters: storage-bounded capture	28	12	229	4	1	117	1	106	covered

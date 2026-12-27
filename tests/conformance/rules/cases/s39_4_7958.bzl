@@ -3,7 +3,7 @@
 //! section: 39.4
 //! title: an enumerator of a fresh collection may be bound to a name and holds the collection
 //! rule: The result holds what it took over, disposes it once, after its own cleanup, and
-//!   carries the sources that it carries.
+//!   carries the sources that it carries
 //! cites: 39.4, 29.1
 //! expect: run
 //! output: 1

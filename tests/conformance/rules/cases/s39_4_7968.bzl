@@ -1,8 +1,8 @@
 //! case: s39_4_7968
 //! doc: spec
 //! section: 39.4
-//! title: the elements of a borrowing array keep their sources under a query
-//! rule: The elements of a collection that borrows them keep the sources that they had.
+//! title: a query over a fresh borrowing array may be copied to an array that its elements outlive
+//! rule: A copy of the elements is judged as a copy from that value is
 //! cites: 39.4, 15.4, 41.1
 //! expect: run
 //! output: 1

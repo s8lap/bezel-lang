@@ -2,8 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a copy of the elements of a query over a fresh owning array is rejected
-//! rule: For a collection that owns its elements, and for an object of a user's class, the
-//!   result is a source of each element
+//! rule: A copy of the elements is judged as a copy from that value is
 //! cites: 39.4, 41.1
 //! expect: reject
 //! diagnostic: temporary

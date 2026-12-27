@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a projection of a fresh owning array to numbers may be returned
-//! rule: A result whose elements are of a class or interface type that is not runtime-managed
+//! rule: where its elements are of a class or interface type that is not runtime-managed
 //! cites: 39.4, 37.6
 //! expect: run
 //! output: 10

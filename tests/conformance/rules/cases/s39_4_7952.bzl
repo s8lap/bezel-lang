@@ -3,7 +3,7 @@
 //! section: 39.4
 //! title: a query on a fresh owning array may be bound to a name and holds the array
 //! rule: The result holds what it took over, disposes it once, after its own cleanup, and
-//!   carries the sources that it carries.
+//!   carries the sources that it carries
 //! cites: 39.4, 37.6
 //! expect: run
 //! output: 1

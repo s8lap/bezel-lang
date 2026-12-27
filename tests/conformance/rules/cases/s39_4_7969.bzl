@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a chain over a named array may be copied to an array
-//! rule: The elements of a collection that borrows them keep the sources that they had.
+//! rule: the one query that is bound holds the first one and has the source `xs`
 //! cites: 39.4, 41.1
 //! expect: run
 //! output: 1

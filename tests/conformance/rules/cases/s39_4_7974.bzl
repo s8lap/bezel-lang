@@ -3,7 +3,7 @@
 //! section: 39.4
 //! title: a fresh object that borrows from a named one is taken over
 //! rule: The result holds what it took over, disposes it once, after its own cleanup, and
-//!   carries the sources that it carries.
+//!   carries the sources that it carries
 //! cites: 39.4, 40.2
 //! expect: run
 //! output: 3

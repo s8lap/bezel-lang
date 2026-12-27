@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 39.4
 //! title: a fresh object that borrows from another temporary is not taken over
-//! rule: A temporary is not taken over where it carries a borrow of another temporary
+//! rule: A collection or an object is not taken over where it carries a borrow of another
+//!   temporary
 //! cites: 39.4, 40.2
 //! expect: reject
 //! diagnostic: temporary

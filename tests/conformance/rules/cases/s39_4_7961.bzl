@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.4
 //! title: a method may return a query over a fresh array of strings
-//! rule: A result whose elements are of a class or interface type that is not runtime-managed
+//! rule: where its elements are of a class or interface type that is not runtime-managed
 //! cites: 39.4, 37.6
 //! expect: run
 //! output: x

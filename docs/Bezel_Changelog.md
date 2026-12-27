@@ -17333,28 +17333,29 @@ Declarations:
 **A query takes over the fresh value it is called on (2026-12-27).** This revision graduates [proposal 0226](proposals/0226-queries-over-fresh-values.md). `for var w in line.Split(' ').Where(p) do` is legal.
 
 - **§39.4: *Queries over a fresh value* replaces *Chained queries* ([#11616](https://github.com/s8lap/bezel-lang/issues/11616)).** v0.379 let a query take over another query that it is called on. Now a query operator, and a call that gives an enumerator, take over any fresh value that is their receiver: a collection, an object of a user's class, a query, or an iterable that a call returns. The result holds the value and disposes it with itself, so no temporary lives longer than its expression.
-- **§39.4: the elements.** Where the value that is held owns its elements, the result is a source of each. A borrow of one stays valid as long as the query does, and a copy of them is rejected as before (§15.4, §41.1). The elements of a borrowing collection keep the sources that they had, and a copy into a collection that is taken over is judged where the query lands.
-- **§39.4: the limit.** A query that holds an owning collection or an object of a user's class does not leave the body where its elements are references or values that hold borrows. The receiving side could not see that the elements end with the query.
+- **§39.4: the elements.** The result stands for the collection or the object that it holds. A borrow of an element stays valid as long as the query does, and a copy of the elements is judged as a copy from the collection is (§15.4, §41.1). A copy into a collection that is taken over is judged where the query lands.
+- **§39.4: the limit.** Where the elements are references or values that hold borrows, a query that holds a collection or an object does not leave the body. The receiving side could not see that the elements may end with the query. A borrowing collection that the expression itself makes is an exception, as in `return new Array<Item>(0).GetEnumerator();`.
+- **§39.4, §40.2: what the held value carries.** The sources that a held value carries are read by §40.2. This is the first verdict that section decides, and its *Staging* paragraph says so.
 - **§39.4: what stays rejected.** A fresh value that borrows from another temporary, a query in an argument, `Drain()` on a fresh collection, a user's iterator method on a fresh object, and a field read from one. The section names `for var x in new Src().Rows() do` as its example of a rejected loop.
 
 **Classification.** Kernel: K3.3 and K6 name any unbound owned temporary that a query or an enumerator takes over, where they named an iterable frame. No axiom changes, and K8 is untouched. Body-locality: the rule reads the expression and the declared types.
 
 **Interface deltas (Appendix E).** None.
 
-**Documents touched.** Spec §15.4, §36.6, §37.6, §39.4, §41.1, Appendix C.1 and F (K3 and K6). Standard library §5. Rationale §5.24. The code-generation reference. Guide 01 §6 and Guide 05 §4. In the decline index, one row moved from `rejected` to `retired`. Proposal 0226 added four rows when it was accepted.
+**Documents touched.** Spec §15.4, §36.6, §37.6, §39.4, §40.2, §41.1, Appendix C.1 and F (K3 and K6). Standard library §5. Rationale §5.24. The code-generation reference. Guide 01 §6 and Guide 05 §4. In the decline index, one row moved from `rejected` to `retired`. Proposal 0226 added four rows when it was accepted.
 
 **Migration.**
 
   Newly rejected: nothing that v0.379 admits.
 
-  Newly admitted: a query or an enumerator of a fresh value that is looped over or bound, `for var x in Make().Where(p) do`, `using var q := Make().Where(p);` and `using var e := Make().GetEnumerator();`; and one that is returned, stored or passed on, where its elements do not end with it, such as `return File.ReadAllLines(path).Where(p);` and `return new Array<int>(0).GetEnumerator();`.
+  Newly admitted: a query or an enumerator of a fresh value that is looped over or bound, `for var x in Make().Where(p) do`, `using var q := Make().Where(p);` and `using var e := Make().GetEnumerator();`; and one that is returned, stored or passed on within the limit above, such as `return File.ReadAllLines(path).Where(p);` and `return new Array<int>(0).GetEnumerator();`.
 
   Changed order: a value that a query holds is disposed with the query. In `Make().Where(new Limit(3).Check).Count()` the array now ends before the `Limit`, and ended after it. No other disposal in an accepted program moves.
 
-  Implementation, measured on the prerelease `r48-25714df8`: it compiles and runs every newly admitted form. It does not dispose the elements of an owning collection that a query or an enumerator holds (`s39_4_7950`, `s39_4_7952`, `s39_4_7958`, `s39_4_7963`, `s39_4_7964`, `s39_4_7979`). It rejects `return all.ToArray().Where(p)` over a local (`s41_1_7970`) and none of the other forms that this section rejects.
+  Implementation, measured on the prerelease `r48-25714df8`: it compiles and runs the forms named above, and refuses `Make().GetOwningEnumerator()` over an `OwningArray`. It does not dispose the elements of an owning collection that a query or an enumerator holds (`s39_4_7950`, `s39_4_7952`, `s39_4_7953`, `s39_4_7958`, `s39_4_7963`, `s39_4_7964`, `s39_4_7979`). It disposes an object of a user's class that a query holds before the loop starts, so the loop of `s39_4_7983` finds nothing. Of the forms that this section rejects, it rejects two, `s39_4_7987` and `s41_1_7970`.
 
   Compiler tests: of the tests that v0.379 lists for a frame of a temporary receiver, these are legal again: `ienumerable_count_length_member_reject_6389_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`.
 
-  Rule corpus: 20 new cases, `s39_4_7960`–`7969`, `s39_4_7971`–`7979` and `s41_1_7970`. Three change their verdict from rejected to accepted: `s39_4_7950`, `s39_4_7952` and `s39_4_7958`. Requoted: `s15_4_0031`, `s28_3_11_9505`, `s28_11_0019`, `s28_11_0020`, `s28_11_0024`, `s39_4_0001`, `s39_4_0002`, `s39_4_7951`, `s39_4_7954` and `s39_4_7957`. The coverage matrix is regenerated.
+  Rule corpus: 28 new cases, `s39_4_7960`–`7969`, `s39_4_7971`–`7987` and `s41_1_7970`. Three change their verdict from rejected to accepted: `s39_4_7950`, `s39_4_7952` and `s39_4_7958`. Requoted: `s15_4_0031`, `s28_3_11_9505`, `s28_11_0019`, `s28_11_0020`, `s28_11_0024`, `s39_4_0001`, `s39_4_0002`, `s39_4_7951`, `s39_4_7954` and `s39_4_7957`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

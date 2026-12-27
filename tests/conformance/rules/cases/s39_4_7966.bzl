@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 39.4
 //! title: an element of a query on a fresh owning array may not be bound past the expression
-//! rule: For a collection that owns its elements, and for an object of a user's class, the
-//!   result is a source of each element
+//! rule: A borrow of an element is checked against the result, as one that is read from a named
+//!   collection is checked against the collection
 //! cites: 39.4, 37.6
 //! expect: reject
 //! diagnostic: temporary
