@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — draft |
+| **Status** | accepted — 2026-12-27, with the decisions in §7; not yet in the spec |
 | **Tracking issue** | [#11616](https://github.com/s8lap/bezel-lang/issues/11616) |
 | **Target documents** | spec §39.4 (its second paragraph, *Temporaries as sources*, *Chained queries*), §15.4, §36.6 (*Calls mint*, clause 4), §37.6, §41.1, Appendix C.1 and F (K3.3, K6). stdlib §5 (the `First` row). rationale §5.24. code-generation reference (item 5 of the ownership rules). Guide 01 §6, Guide 05 §4 and §6. `DECLINED.md` (two rows). The rule cases that §4 lists. No grammar change and no library member. |
 | **Written against** | spec v0.379 |
@@ -104,9 +104,9 @@ Implementation: most of it exists. The library's query over a fresh collection a
 5. Include `Drain()`. A drain view does not dispose its collection (stdlib §4.5), so the view would need a second form. It can follow later.
 6. A lazy `Split` in the library. It would help that method and no other.
 
-`DECLINED.md` holds "Keeping every temporary of a `for` source alive to the end of the loop" as deferred. That row is about alternative 3 and stays, with a note that this rule covers its commonest case and that alternative 3 would change accepted programs.
+`DECLINED.md` holds "Keeping every temporary of a `for` source alive to the end of the loop" as deferred. That row is about alternative 3 and stays. It now notes that this rule covers its commonest case and that alternative 3 would change accepted programs.
 
-A second row rejects "Admitting a temporary as the receiver of a loop's query while refusing it as an argument". Its reason is that K6 puts both in the query's source set. This rule has that result, and reopens the row. The reason no longer holds: a receiver that is taken over leaves the source set, as v0.379 already says of a query that is a receiver. An argument stays in it. The row becomes superseded.
+A second row rejects "Admitting a temporary as the receiver of a loop's query while refusing it as an argument". Its reason is that K6 puts both in the query's source set. This rule has that result, and reopens the row, which now says so. The reason no longer holds: a receiver that is taken over leaves the source set, as v0.379 already says of a query that is a receiver. An argument stays in it. The row becomes superseded when the rule lands.
 
 ## 6. Evidence
 
@@ -116,11 +116,13 @@ The probes and scripts are in [`docs/research/fresh-query-sources/`](../research
 - MEASURED: in the compiler's tests, 12 files call `GetEnumerator()` on a fresh value, 25 times in all. 18 of them are on a `new Array<…>`, mostly in a user class that returns `new Array<int>(0).GetEnumerator()`. Eight rule cases did the same until v0.379 made it an error and they had to be rewritten.
 - MEASURED: a query over a fresh collection as a loop source is rare in the ergonomics study, one task of 63. It was there in the first version, which nobody had corrected. This evidence is thin. The case for the rule rests more on the enumerators, and on the rule being half in the text already.
 
-## 7. Questions to decide
+## 7. Decisions
 
-1. Accept the rule of §2, or keep the rejection. Recommended: accept.
-2. Whether a query over an owning collection may leave the body. Recommended: no, as §2 says. Admitting it later breaks no program.
-3. Whether `GetEnumerator()` on a fresh collection is included. Recommended: yes. It is the most common of the forms, and v0.379 already includes it for the result of an iterator method.
+Decided on 2026-12-27, all as recommended:
+
+1. The rule of §2 is accepted.
+2. A query over an owning collection of class elements may not leave the body, as §2 says. Admitting it later breaks no program.
+3. `GetEnumerator()` on a fresh collection is included. It is the most common of the forms, and v0.379 already includes it for the result of an iterator method.
 
 ## 8. Critique record
 
