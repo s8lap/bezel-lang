@@ -7838,6 +7838,8 @@ private:
     // temporary is disposed at the declaration's statement end.
     const ast::Expr* usingVarTemporaryRootedBorrowRead(const ast::Expr& init);
 
+    // What a field or property is read off, null for any other expression.
+    const ast::Expr* memberReadOf(const ast::Expr& e) const;
     // fix #8033 (K8.4, §28.3 *Producers* / announcement table rows 4-5,
     // v0.355): when `init` — a local declaration's initializer — is an
     // instance call (or an indexer get) whose result is a BORROW of a

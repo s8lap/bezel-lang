@@ -6411,6 +6411,8 @@ void MethodOwnership::checkBareBorrowTempLaunder(const ast::Expr& e) {
                     what = "`?." + std::string(nm->member) + "(...)`";
             } else if (dynamic_cast<const ast::IndexExpr*>(r)) {
                 what = "the indexer read";
+            } else {
+                what = "the member read";
             }
             report(Severity::Error, r->span.begin,
                    what + " over an unbound owned temporary receiver is a "
@@ -9696,6 +9698,18 @@ const ast::Expr* MethodOwnership::usingVarTemporaryRootedBorrowRead(
     return nullptr;
 }
 
+const ast::Expr* MethodOwnership::memberReadOf(const ast::Expr& e) const {
+    const auto* const read = dynamic_cast<const ast::MemberAccessExpr*>(&e);
+    const auto* const condRead = dynamic_cast<const ast::NullCondMemberExpr*>(&e);
+    const ast::Expr* const target =
+        read ? read->target.get() : condRead ? condRead->target.get() : nullptr;
+    const sema::Symbol* const member = ctx_.exprSymbol(e);
+    return target && (dynamic_cast<const sema::FieldSymbol*>(member) ||
+                      dynamic_cast<const sema::PropertySymbol*>(member))
+               ? peelTopCastBang(target)
+               : nullptr;
+}
+
 // fix #8033 (K8.4, §28.3 announcement table rows 4-5, v0.355): see the header.
 const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
         const ast::Expr& init) {
@@ -9757,6 +9771,14 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
             recv = nm->target.get();
     } else if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(p)) {
         recv = ix->target.get();
+    }
+    // A field or property read lends from the object it is read off, so
+    // `new Box().Item` borrows from the box (#7402). Reading a record copies.
+    const ast::Expr* member = recv ? peelTopCastBang(recv) : p;
+    while (const ast::Expr* from = memberReadOf(*member)) {
+        const sema::TypeRef* const type = ctx_.exprType(*from);
+        if (!type || !type->declaration || !isBorrowableType(type)) break;
+        recv = member = from;
     }
     if (!recv) return nullptr;
     // The receiver: the §28.3.11 unbound owned temporary. A static call's
