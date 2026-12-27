@@ -137,6 +137,11 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, rebound_on_every_arm_is_kept_spec
         "var best: R := other; for var item in items do best := item; ";
     const std::string end =
         " items := [new R(3), new R(4)]; Console.WriteLine(best.N); break; end;";
+    const std::string loop =
+        "using var other := new R(9); var items: [2 owned]R := [new R(1), new R(2)]; var best: R "
+        ":= other; try for var item in items do best := item; ";
+    const std::string caught =
+        " Console.WriteLine(best.N); catch var e: Exception => () end try;";
     BEZEL_EXPECT_EQ(
         wrongRuns({{"if", program(begin + "if c then best := other; else best := other; end;" +
                                   end), "9\n"},
@@ -144,7 +149,60 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, rebound_on_every_arm_is_kept_spec
                                             "best := other; end end case;" + end), "9\n"},
                    {"end of the body",
                     program(begin + "best := other; end; items := [new R(3), new R(4)]; "
-                                    "Console.WriteLine(best.N);"), "9\n"}}),
+                                    "Console.WriteLine(best.N);"), "9\n"},
+                   {"next loop",
+                    program(begin + "end; items := [new R(3), new R(4)]; for var item in items do "
+                                    "best := item; Console.WriteLine(best.N); end;"), "3\n4\n"},
+                   {"next loop, on both arms",
+                    program(begin + "end; items := [new R(3), new R(4)]; for var i in 0..<2 do if "
+                                    "i = 1 then best := other; else best := other; end; "
+                                    "Console.WriteLine(best.N); end;"), "9\n9\n"},
+                   {"inside `try`",
+                    program("using var other := new R(9); var items: [2 owned]R := [new R(1), "
+                            "new R(2)]; var best: R := other; try for var item in items do best "
+                            ":= item; best := other; end; catch var e: Exception => () end try; "
+                            "items := [new R(3), new R(4)]; Console.WriteLine(best.N);"),
+                    "9\n"},
+                   {"loop, store and use in one `try`",
+                    program(loop + "Console.WriteLine(item.N); best := other; end; items := [new "
+                                   "R(3), new R(4)];" + caught), "1\n2\n9\n"},
+                   {"after the loop, in one `try`",
+                    program(loop + "end; best := other; items := [new R(3), new R(4)];" + caught),
+                    "9\n"},
+                   {"first in a later `try`",
+                    program(begin + "end; items := [new R(3), new R(4)]; try best := other;" +
+                            caught), "9\n"},
+                   {"loop in a `catch`",
+                    program("try throw new Exception(\"x\"); catch var e: Exception => do " +
+                            begin + "Console.WriteLine(item.N); best := other; end; items := [new "
+                            "R(3), new R(4)]; Console.WriteLine(best.N); end end try;"), "1\n2\n9\n"}}),
+        std::string{});
+}
+
+// §39.2: an exception leaves the body before the assignment that ends the borrow.
+BEZEL_TEST(frame_local_holds_its_sources_5698, body_left_before_the_rebind_is_refused_spec_39_2) {
+    const std::string begin =
+        "using var other := new R(9); var items: [2 owned]R := [new R(1), new R(2)]; var best: R "
+        ":= other; var n := int.MaxValue; var ex := new Exception(\"x\"); try for var item in "
+        "items do best := item; ";
+    const std::string caught =
+        " best := other; end; catch var e: Exception => () end try; items := [new R(3), new "
+        "R(4)]; Console.WriteLine(best.N);";
+    const std::string lazy =
+        "public class U public static property V: int get => throw new Exception(\"x\"); end V; "
+        "end U;";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"getter", program(begin + "var k := U.V;" + caught, lazy)},
+                    {"throw of a local", program(begin + "throw ex;" + caught)},
+                    {"compound assignment", program(begin + "n += 1;" + caught)},
+                    {"`try` in a loop",
+                     program("using var other := new R(9); var items: [2 owned]R := [new R(1), new "
+                             "R(2)]; var best: R := other; for var k in 0..<2 do try var n := k; "
+                             "while n < 1 do best := items[1]; if c then throw new "
+                             "Exception(\"x\"); end; best := other; n := n + 1; end; items := [new "
+                             "R(3), new R(4)]; throw new Exception(\"y\"); catch var e: Exception => "
+                             "Console.WriteLine(best.N); end try; end;")}},
+                   "cannot consume `items` here"),
         std::string{});
 }
 

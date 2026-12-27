@@ -213,4 +213,13 @@ BEZEL_TEST(move_only_binding_is_a_borrow_source_11225, closure_replaced_before_i
                     "2\n1\n1\n1\n"},
                    {"for", program(begin + "for var n in 5..<7 do " + body), "2\n1\n5\n1\n"}}),
         std::string{});
+    // An exception leaves the body before the assignment.
+    BEZEL_EXPECT_EQ(
+        notRefused({{"thrown over",
+                     program(begin + "try for var n in 0..<1 do case q of One(var v) => do f := "
+                             "lambda(): int => v.N; end, Nil => () end case; if c then throw new "
+                             "Exception(\"x\"); end; f := g; end; catch var e: Exception => () end "
+                             "try; q := P.One(new R(5)); Console.WriteLine(f());")}},
+                   "cannot consume `q` here"),
+        std::string{});
 }

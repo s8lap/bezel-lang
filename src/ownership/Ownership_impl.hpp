@@ -2094,7 +2094,25 @@ private:
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
     };
     std::vector<ArmScan> borrowArms_;  // the arms being scanned, innermost last
+    // The body of a `try`, with the assignments that stand directly in it: what follows
+    // one of them in that body runs after it.
+    struct TryBody {
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+        unsigned depth = 0;
+        std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+        bool holds(std::uint32_t at) const { return at >= begin && at <= end; }
+    };
+    std::vector<TryBody> tryBodies_;
+    std::vector<TryBody> borrowTries_;  // the ones being scanned, innermost last
+    // Whether an exception that leaves the loop skips the code at `site`: both stand in the
+    // body of one `try` that no loop repeats.
+    bool throwSkips(const LoopBodyScan& loop, std::uint32_t site) const;
     std::vector<std::uint32_t> borrowJumps_;  // every `break` and `continue`
+    // Every expression that may throw, `return` and `yield return`: each may leave a
+    // loop for a `catch` or a `finally`.
+    std::vector<std::uint32_t> borrowThrows_;
+    void noteBorrowThrow(const ast::Expr& e, std::uint32_t attributeOffset);
     // Whether no iteration of the loop that starts at `loop` follows `offset`.
     bool leavesLoopAfter(std::uint32_t offset, std::uint32_t loop) const;
     unsigned borrowUseTryDepth_ = 0;

@@ -24949,6 +24949,18 @@ void MethodOwnership::noteBorrowFlow(sema::Symbol* s, std::uint32_t at) {
         if (taker != s) borrowFlows_[s][taker].push_back(at);
 }
 
+bool MethodOwnership::throwSkips(const LoopBodyScan& loop, std::uint32_t site) const {
+    const TryBody* around = nullptr;
+    for (const TryBody& body : tryBodies_)
+        if (body.holds(loop.begin) && (!around || body.begin > around->begin))
+            around = &body;
+    return around && around->holds(site) &&
+           std::none_of(loopBodySpans_.begin(), loopBodySpans_.end(),
+                        [&](const LoopBodyScan& outer) {
+                            return outer.begin < around->begin && around->begin <= outer.end;
+                        });
+}
+
 bool MethodOwnership::reboundBefore(const sema::Symbol* holder, std::uint32_t taken,
                                     std::uint32_t site) const {
     // A value taken after the site, in the text, came over the back edge of the
@@ -24980,15 +24992,32 @@ bool MethodOwnership::reboundBefore(const sema::Symbol* holder, std::uint32_t ta
                std::any_of(of->second.begin(), of->second.end(),
                            [&](const BorrowRebind& r) { return r.begin > taken; });
     };
-    // The same for a loop whose body took it, if nothing jumps out of the body.
+    // The same for a loop whose body took it, if nothing jumps or throws out of the
+    // body to code that still runs.
     const auto endedInIteration = [&](const LoopBodyScan& lr) {
         if (taken < lr.first || taken > lr.second ||
             (site >= lr.first && site <= lr.second))
             return false;
+        // What an inner loop that took it does before the borrow comes again after it.
+        const auto follows = [&](std::uint32_t at) {
+            return at > taken ||
+                   std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(),
+                               [&](const LoopBodyScan& inner) {
+                                   return inner.begin > lr.begin && inner.begin <= at &&
+                                          inner.begin < taken && taken <= inner.end;
+                               });
+        };
         const auto of = lr.rebinds.find(holder);
         return of != lr.rebinds.end() &&
                std::any_of(of->second.begin(), of->second.end(),
-                           [&](const BorrowRebind& r) { return r.begin > taken; }) &&
+                           [&](const BorrowRebind& r) {
+                               return r.begin > taken &&
+                                      (lr.baseTry == 0 || throwSkips(lr, site) ||
+                                       std::none_of(borrowThrows_.begin(), borrowThrows_.end(),
+                                                    [&](std::uint32_t at) {
+                                                        return follows(at) && at <= r.end;
+                                                    }));
+                           }) &&
                std::none_of(borrowJumps_.begin(), borrowJumps_.end(),
                             [&](std::uint32_t jump) {
                                 return jump >= lr.first && jump <= lr.second;
@@ -24996,6 +25025,10 @@ bool MethodOwnership::reboundBefore(const sema::Symbol* holder, std::uint32_t ta
     };
     return rebound(borrowRebinds_) ||
            std::any_of(armsLeft_.begin(), armsLeft_.end(), endedWhereTaken) ||
+           std::any_of(tryBodies_.begin(), tryBodies_.end(),
+                       [&](const TryBody& body) {
+                           return body.holds(site) && rebound(body.rebinds);
+                       }) ||
            std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(), endedInIteration) ||
            std::any_of(armsLeft_.begin(), armsLeft_.end(),
                        [&](const ArmLeft& arm) {
@@ -25099,6 +25132,56 @@ void MethodOwnership::recordBorrowUseStatementExpr(const ast::Expr& e,
     borrowUseStatementCall_ = nullptr;
 }
 
+void MethodOwnership::noteBorrowThrow(const ast::Expr& e, std::uint32_t attributeOffset) {
+    const auto isLiteral = [](const std::unique_ptr<ast::Expr>& operand) {
+        return dynamic_cast<const ast::IntLiteralExpr*>(operand.get()) != nullptr;
+    };
+    const auto runs = [&](const ast::Expr& part) {
+        if (const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&part))
+            return unary->op == "await" || ctx_.exprSymbol(part) ||
+                   (unary->op == "-" && !isLiteral(unary->operand));
+        if (const auto* binary = dynamic_cast<const ast::BinaryExpr*>(&part))
+            return ctx_.exprSymbol(part) ||
+                   ((binary->op == "+" || binary->op == "-" || binary->op == "*" ||
+                     binary->op == "/" || binary->op == "mod" || binary->op == "%") &&
+                    !(isLiteral(binary->left) && isLiteral(binary->right)));
+        if (const auto* test = dynamic_cast<const ast::TypeTestExpr*>(&part))
+            return test->op == "as";
+        if (const auto* text = dynamic_cast<const ast::InterpolatedStringExpr*>(&part))
+            return std::any_of(text->parts.begin(), text->parts.end(), [&](const auto& hole) {
+                const sema::TypeRef* const type =
+                    hole.expr ? ctx_.exprType(*hole.expr) : nullptr;
+                return type && type->kind == sema::TypeRef::Kind::Named;
+            });
+        if (dynamic_cast<const ast::IdentifierExpr*>(&part) ||
+            dynamic_cast<const ast::MemberAccessExpr*>(&part) ||
+            dynamic_cast<const ast::NullCondMemberExpr*>(&part)) {
+            const auto* const property =
+                dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(part));
+            const auto* const decl =
+                property ? dynamic_cast<const ast::PropertyDecl*>(property->decl) : nullptr;
+            return property && !(decl && decl->bodyKind == ast::PropertyBodyKind::Auto &&
+                                 decl->modifiers.empty() && property->parent &&
+                                 property->parent->kind != ast::TypeDeclKind::Interface);
+        }
+        return dynamic_cast<const ast::CallExpr*>(&part) ||
+               dynamic_cast<const ast::NullCondCallExpr*>(&part) ||
+               dynamic_cast<const ast::NewExpr*>(&part) ||
+               dynamic_cast<const ast::IndexExpr*>(&part) ||
+               dynamic_cast<const ast::PostfixBangExpr*>(&part) ||
+               dynamic_cast<const ast::ThrowExpr*>(&part);
+    };
+    for (const ast::Expr* part = &e; part;) {
+        if (runs(*part)) {
+            borrowThrows_.push_back(attributeOffset ? attributeOffset
+                                                    : part->span.begin.offset);
+            return;
+        }
+        const auto* const member = dynamic_cast<const ast::MemberAccessExpr*>(part);
+        part = member ? member->target.get() : nullptr;
+    }
+}
+
 void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
                                           std::uint32_t attributeOffset) {
     // A self-contained recursive read-collector for the freeze liveness pre-scan.
@@ -25108,6 +25191,7 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
     // counts as a use, since a borrow read anywhere after a consume keeps it
     // live. Under-approximation is the only failure mode (a missed use would
     // miss a freeze, never manufacture a spurious one). // per §28.3
+    noteBorrowThrow(e, attributeOffset);
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
         recordBorrowUseIdent(*id, attributeOffset, /*narrow=*/false);
         return;
@@ -25139,6 +25223,7 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
             for (const ast::Expr* index : indices)
                 recordBorrowUseExpr(*index, attributeOffset);
         if (rid) recordBorrowUseIdent(*rid, attributeOffset, /*narrow=*/true);
+        if (rid) noteBorrowThrow(chain, attributeOffset);
         return rid != nullptr;
     };
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
@@ -25322,7 +25407,9 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
         // closure value may be stored anywhere — every such read is wide.
         ++borrowLambdaDepth_;
         std::unordered_set<const ast::Node*> lambdaDecls;
+        const std::size_t throws = borrowThrows_.size();
         if (lam->exprBody) recordBorrowUseExpr(*lam->exprBody, attributeOffset);
+        borrowThrows_.resize(throws);  // the body does not run here
         for (const auto& st : lam->stmts)
             if (st) {
                 // LOCALDECL-ONLY: no assignment has a `const` target (§21.1).
@@ -25560,6 +25647,9 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // one source set. Runs BEFORE the plain-rebind arm below so the
         // entry is in place for every later read of the holder.
         collectCollectionBorrowStoreSource(s);
+        if (as->target) noteBorrowThrow(*as->target, 0);  // a setter
+        if (as->op != ":=" && as->op != "??=")
+            borrowThrows_.push_back(s.span.begin.offset);
         if (as->target) {
             // A bare-identifier target of a plain `:=` is a pure WRITE (rebind),
             // not a read, so it must not count as a use of the holder — it would
@@ -25599,6 +25689,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
+        borrowThrows_.push_back(s.span.begin.offset);
         if (is->target) recordBorrowUseExpr(*is->target);
         return;
     }
@@ -25665,6 +25756,8 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
+        // A `finally` around it still runs.
+        borrowThrows_.push_back(s.span.begin.offset);
         if (rs->value) recordBorrowUseStatementExpr(*rs->value);
         return;
     }
@@ -25682,10 +25775,12 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     // operand read, exactly like the `return` operand above: record its reads.
     // `yield break;` carries no operand and is a no-op here.
     if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
+        borrowThrows_.push_back(s.span.begin.offset);  // likewise
         if (ys->value) recordBorrowUseExpr(*ys->value);
         return;
     }
     if (auto* ths = dynamic_cast<const ast::ThrowStmt*>(&s)) {
+        borrowThrows_.push_back(s.span.begin.offset);
         if (ths->value) recordBorrowUseExpr(*ths->value);
         return;
     }
@@ -25734,6 +25829,12 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         collectBorrowUses(fs->body);
         noteBodyLeavesLoop(fs->body);
         closeLoopScan();
+        // The iterator runs again after the body.
+        if (const sema::TypeRef* const type =
+                fs->iterable ? ctx_.exprType(*fs->iterable) : nullptr;
+            !dynamic_cast<const ast::RangeExpr*>(fs->iterable.get()) &&
+            (!type || type->kind != sema::TypeRef::Kind::InlineArray))
+            borrowThrows_.push_back(fs->span.end.offset);
         // §29.2: the loop holds its source until it ends.
         if (fs->iterable && !argHoldsNoBorrow(*fs->iterable) &&
             (isFrameValue(*fs->iterable) ||
@@ -25780,7 +25881,17 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // not at all — conditional, so raise the depth (sound over-rejection).
         ++borrowUseCondDepth_;
         ++borrowUseTryDepth_;
+        if (!ts->body.empty())
+            borrowTries_.push_back({ts->body.front()->span.begin.offset,
+                                    ts->body.back()->span.end.offset, borrowUseCondDepth_, {}});
         collectBorrowUses(ts->body);
+        if (!ts->body.empty()) {
+            tryBodies_.push_back(std::move(borrowTries_.back()));
+            borrowTries_.pop_back();
+        }
+        // Of this `try` only a `finally` runs after an exception in a `catch`, and
+        // nothing after one in the `finally`.
+        if (!ts->hasFinally) --borrowUseTryDepth_;
         for (const auto& arm : ts->catches) {
             // issue #9576 (§28.3.9, v0.360): a catch arm's `when` guard is an
             // ordinary operand read and was never walked (only the arm body
@@ -25788,8 +25899,8 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
             if (arm.guard) recordBorrowUseExpr(*arm.guard);
             if (arm.body) collectBorrowUsesStmt(*arm.body);
         }
+        if (ts->hasFinally) --borrowUseTryDepth_;
         collectBorrowUses(ts->finallyBody);
-        --borrowUseTryDepth_;
         --borrowUseCondDepth_;
         return;
     }
@@ -26878,6 +26989,8 @@ void MethodOwnership::noteBorrowRebindOf(const sema::Symbol* holder,
     if (!borrowArms_.empty() && borrowUseTryDepth_ == 0 &&
         borrowUseCondDepth_ == borrowArms_.back().depth)
         borrowArms_.back().rebinds[holder].push_back(rebind);
+    if (!borrowTries_.empty() && borrowUseCondDepth_ == borrowTries_.back().depth)
+        borrowTries_.back().rebinds[holder].push_back(rebind);
     if (!loopScanStack_.empty()) {
         if (borrowUseCondDepth_ == loopScanStack_.back().baseDepth)
             loopScanStack_.back().rebinds[holder].push_back(rebind);
@@ -27030,6 +27143,22 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
                                       ended(arm.rebinds, arm.begin, off);
                            });
     };
+    // The same for a use in a loop that begins after `from`.
+    const auto endedInLoop = [&](std::uint32_t from, std::uint32_t off) {
+        return std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(),
+                           [&](const LoopBodyScan& lr) {
+                               return lr.begin > from && within(lr, off) &&
+                                      ended(lr.rebinds, lr.begin, off);
+                           });
+    };
+    // The same for a use in the body of a `try`: one that begins after `from`, or one that
+    // holds the consume.
+    const auto endedInTry = [&](std::uint32_t from, std::uint32_t off) {
+        return std::any_of(tryBodies_.begin(), tryBodies_.end(), [&](const TryBody& body) {
+            return body.holds(off) && (body.begin > from || body.holds(from)) &&
+                   ended(body.rebinds, std::max(from, body.begin), off);
+        });
+    };
     // Whether every path from the consume reaches an assignment of `rebinds`, which
     // stand at one nesting around it: no `break` or `continue` is in between.
     const auto reboundAfter = [&](const auto& rebinds,
@@ -27061,7 +27190,8 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
             unreached(off) || readBefore(off))
             continue;
         if (ended(borrowRebinds_, consumeOffset, off) ||
-            endedInArm(consumeOffset, off) ||
+            endedInArm(consumeOffset, off) || endedInLoop(consumeOffset, off) ||
+            endedInTry(consumeOffset, off) ||
             std::any_of(armsLeft_.begin(), armsLeft_.end(), [&](const ArmLeft& arm) {
                 return holdsConsume(arm) && reboundAfter(arm.rebinds, off);
             }))
@@ -27118,7 +27248,8 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
             continue;
         for (std::uint32_t off : it->second)
             if (within(lr, off) && inWindow(off) &&
-                !ended(lr.rebinds, lr.first, off) && !endedInArm(lr.begin, off))
+                !ended(lr.rebinds, lr.first, off) && !endedInArm(lr.begin, off) &&
+                !endedInLoop(lr.begin, off) && !endedInTry(lr.begin, off))
                 return true;
     }
     return false;
