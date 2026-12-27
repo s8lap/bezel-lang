@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 39.4
 //! title: an enumerator of a temporary collection may not be bound to a name
-//! rule: A collection is not such a frame, and `using var e := Make().GetEnumerator();` is
-//!   rejected.
+//! rule: A call that is declared to return a collection type yields no such frame, and `using
+//!   var e := Make().GetEnumerator();` is rejected.
 //! cites: 39.4, 37.6
 //! expect: reject
 //! diagnostic: temporary

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.2
 //! title: a local may be assigned from a call that takes its old value
-//! rule: Assigning the local itself, `x := Wrap(move x);`, is no such target and stays legal.
+//! rule: while `x.Next := Wrap(move x.Next);` and `x := Wrap(move x);` stay legal
 //! cites: 39.2, 38.3
 //! expect: run
 //! output: 2

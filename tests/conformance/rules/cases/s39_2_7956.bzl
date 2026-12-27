@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 39.2
 //! title: an object may not be stored in a field of its own through a call that takes it
-//! rule: The target counts for every consume on the right side
+//! rule: It counts for every consume on the right side, so `x.Next := Wrap(move x);` is
+//!   rejected as well
 //! cites: 39.2, 38.1
 //! expect: reject
 //! diagnostic: borrow

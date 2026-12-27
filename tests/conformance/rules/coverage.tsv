@@ -339,7 +339,7 @@ spec	38.3	Reassigning owned fields and locals — drop-on-overwrite	2	3	82	0	5	2
 spec	38.4	The move expression	10	2	68	7	0	31	0	30	covered
 spec	39	Borrowing	0	0	0	0	0	0	0	0	n/a
 spec	39.1	Borrow lifetime rules	29	9	199	13	0	90	0	96	covered
-spec	39.2	The consume-site freeze	18	3	139	23	2	74	6	34	covered
+spec	39.2	The consume-site freeze	18	3	142	23	2	75	6	36	covered
 spec	39.3	Using a borrow after its value has ended	9	3	4	0	0	2	0	2	covered
 spec	39.4	Deferred activation	6	2	12	0	0	6	0	6	covered
 spec	39.5	Diagnostics	3	0	3	0	0	0	3	0	covered
