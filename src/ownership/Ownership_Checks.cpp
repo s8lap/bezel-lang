@@ -13856,16 +13856,21 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         const sema::TypeRef* rt =
             ne->type ? ctx_.resolvedType(*ne->type) : ctx_.exprType(rhs);
         if (isBorrowBearingRecord(rt)) {
+            // The record is bounded by every borrow that it contains (§9.7).
+            sema::Symbol* source = nullptr;
             for (const ast::CallArgument& a : ne->args) {
                 if (!a.value) continue;
                 // fix #9764 (§28.3.9, v0.360): a value-typed argument is a copy,
                 // not a borrow of its source.
                 if (argHoldsNoBorrow(*a.value)) continue;
                 const ast::IdentifierExpr* root = identifierRoot(*a.value);
-                if (!root) continue;
-                sema::Symbol* sym = ctx_.exprSymbol(*root);
-                if (isEscapeBoundLocal(sym)) return sym;
+                sema::Symbol* sym = root ? ctx_.exprSymbol(*root) : nullptr;
+                source = shorterLivedSource(
+                    source, isEscapeBoundLocal(sym)
+                                ? sym
+                                : carriedBorrowSourceOfValueExpr(*a.value));
             }
+            if (source) return source;
         }
         // Shape 2b (§31.1 / issue #430) — a CLASS construction (not a record)
         // whose constructor takes a catch borrow through a NON-OWNED parameter.
@@ -13992,8 +13997,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                     capTy = ls->declType;
                 if (capTy && (isBorrowBearingRecordOrSpan(capTy) ||
                               isBorrowBearingChoice(capTy))) {
-                    if (sema::Symbol* src = carriedEscapeBoundSourceLiveAt(
-                            sym, id->span.begin.offset))
+                    if (sema::Symbol* src =
+                            carriedSource(*sym, id->span.begin.offset))
                         return src;
                 }
             }
@@ -14522,8 +14527,7 @@ sema::Symbol* MethodOwnership::carriedBorrowSourceOfValueExpr(
         source = shorterLivedSource(
             source, isEscapeBoundLocal(sym)
                         ? sym
-                        : carriedEscapeBoundSourceLiveAt(
-                              sym, e.span.begin.offset));
+                        : carriedSource(*sym, e.span.begin.offset));
     }
     return source;
 }
@@ -23031,7 +23035,8 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
             src = freshBuiltinClassLocalStoreSource(*a.value);
         // §9.7's collection bullet: a copied value is bounded by every borrow it
         // carries.
-        if (!src && !bulkStoring) src = carriedBorrowSourceOfValueExpr(*a.value);
+        if (!bulkStoring)
+            src = shorterLivedSource(src, carriedBorrowSourceOfValueExpr(*a.value));
         if (!src) {
             // §28.3 *Diagnostics* "The trust-admission report" (v0.307,
             // #4605). §28.11's store rule admits a borrow whose source is the
@@ -23900,6 +23905,8 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     // after the general machinery, so every shape that machinery already
     // decides keeps its verdict. // per §28.3, §28.9, §28.11
     if (!src) src = freshBuiltinClassLocalStoreSource(*as.value);
+    // §9.7's collection bullet, as at the storing call.
+    src = shorterLivedSource(src, carriedBorrowSourceOfValueExpr(*as.value));
     if (!src) return false;
     bool reject = false;
     if (kind == RecvKind::Escapes) {
@@ -32362,8 +32369,7 @@ void MethodOwnership::scanGetterReturns(
 // the null-source form binds none, nor does a value boxed at an `Object` or
 // interface slot: a box has no owner (K1.6).
 bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
-                                             const ast::Expr& arg,
-                                             bool isCallArgument) {
+                                             const ast::Expr& arg) {
     if (!slot) return false;
     const auto isObject = [](const sema::TypeRef* t) {
         return t->kind == sema::TypeRef::Kind::Primitive &&
@@ -32375,7 +32381,7 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
         slot->kind == sema::TypeRef::Kind::InlineArray
             ? slot->arrayElement && !slot->arrayOwned &&
                   isBorrowableType(slot->arrayElement)
-            : reference || isBorrowBearingRecord(slot);
+            : reference || isBorrowBearingRecordOrSpan(slot);
     if (!carries) return false;
     bool temporary = false;
     forEachValueArm(*peelTopCastBang(&arg), [&](const ast::Expr& arm) {
@@ -32389,7 +32395,7 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
                         *constructed_,
                         ctx_.exprSymbol(*name)->decl->span.begin.offset))
                     return;
-                temporary |= bindsTemporaryToBorrow(slot, *bound, isCallArgument);
+                temporary |= bindsTemporaryToBorrow(slot, *bound);
                 return;
             }
         // What a static method lends is a temporary only where an argument is.
@@ -32425,38 +32431,21 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
             reference && own && own->kind != sema::TypeRef::Kind::Error &&
             !dynamic_cast<const ast::CollectionLiteralExpr*>(value) &&
             !isObject(own) && !sema::isLendingReferenceType(own);
-        // A record or choice that a call returns is copied, its borrows with it.
-        // A record built in place is itself a temporary for the outer one.
+        // A value that holds borrows is copied, its borrows with it (§36.5). One that
+        // is built in place is asked at its own construction.
         const ast::Expr& lender = lendingReceiver(*value);
         const sema::TypeRef* lenderType = ctx_.exprType(lender);
-        const bool copied =
-            (isBorrowBearingRecordOrSpan(lenderType) &&
-             (isCallArgument || !dynamic_cast<const ast::NewExpr*>(&lender))) ||
-            isBorrowBearingChoiceHere(lenderType);
-        temporary |= !boxed && !copied && !holdsNoBorrow(lender) &&
-                     exprIsTemporary(lender) && !isNullSourceExpr(*value);
+        const bool copied = isBorrowBearingRecordOrSpan(lenderType) ||
+                            isBorrowBearingChoiceHere(lenderType);
+        temporary |= !boxed && !copied && exprIsTemporary(lender) &&
+                     !isNullSourceExpr(*value);
     });
     return temporary;
 }
 
-bool MethodOwnership::holdsNoBorrow(const ast::Expr& record) const {
-    const auto* const built = dynamic_cast<const ast::NewExpr*>(&record);
-    const sema::TypeRef* const type = ctx_.exprType(record);
-    return built && type && type->declaration &&
-           type->declaration->kind == ast::TypeDeclKind::Record &&
-           std::all_of(built->args.begin(), built->args.end(),
-                       [&](const ast::CallArgument& a) {
-                           const ast::Expr* const value = peelTopCastBang(a.value.get());
-                           return value && (dynamic_cast<const ast::NullLiteralExpr*>(value) ||
-                                            !usingPinTypeHoldsBorrow(ctx_.exprType(*value)) ||
-                                            holdsNoBorrow(*value));
-                       });
-}
-
 bool MethodOwnership::lendsTemporary(const ast::Expr& argument) {
     return dynamic_cast<const ast::CollectionLiteralExpr*>(&argument) ||
-           bindsTemporaryToBorrow(ctx_.exprType(argument), argument,
-                                  /*isCallArgument=*/true);
+           bindsTemporaryToBorrow(ctx_.exprType(argument), argument);
 }
 
 bool MethodOwnership::carriesTemporaryArgument(const ast::Expr& e) {

@@ -1730,11 +1730,8 @@ public:
     // // per §27.6, §28.3.8, §9.4, v0.361
     const ast::IdentifierExpr* methodReferenceCapture(const ast::Expr& value,
                                                      std::string& why);
-    // Whether `record` builds a record in place of values that borrow nothing.
-    bool holdsNoBorrow(const ast::Expr& record) const;
     // The no-temporary-source rule of §9.7 at one field or payload slot.
-    bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg,
-                                bool isCallArgument = false);
+    bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg);
     // Does a call that borrows `argument` borrow a temporary, and is the record,
     // span or choice `e` the result of a call that does?
     bool lendsTemporary(const ast::Expr& argument);

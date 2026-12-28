@@ -5,6 +5,8 @@
 // §9.7: "A borrow-bearing record may not be constructed from a temporary bound to one of
 // its borrow-carrying fields." The rule names no position.
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "support/refusal_table.hpp"
@@ -105,4 +107,66 @@ BEZEL_TEST(record_over_a_temporary_11186, record_over_a_named_object_is_kept_spe
         programs.push_back(
             {value, program("Console.WriteLine((var z := new Item(); " + value + "));"), "7\n"});
     BEZEL_EXPECT_EQ(wrongRuns(programs), std::string());
+}
+
+// §9.7 (v0.381, #11615): "The argument is judged by the borrows it carries". A record that is
+// built in place is one, and a span is another. The outer record is bounded by each of them,
+// so what keeps it is asked for the source that ends first.
+BEZEL_TEST(record_over_a_temporary_11186, nested_record_is_judged_by_its_borrows_spec_9_7) {
+    const std::string types = R"(end Program;
+public record Win(S: ArraySpan<int>, K: int);
+public record Outer(In: Pair, Log: Item);
+public record Two(A: Item, B: Item);
+public class Rest
+  public static method Nums(): owned Array<int> => [1, 2];
+end Rest;
+)";
+    const auto nested = [&](const std::string& body, const std::string& member = "") {
+        std::string text = program(body, member);
+        const std::string end = "end Program;\n";
+        return text.replace(text.rfind(end), end.size(), types);
+    };
+    BEZEL_EXPECT_EQ(
+        wrongRuns(
+            {{"bound", nested("using var s := new Item(); var o := new Outer(new Pair(s, 1), kept); "
+                              "Console.WriteLine(o.In.It.N);"),
+              "7\n"},
+             {"returned",
+              nested("Console.WriteLine(Get(kept).In.It.N);",
+                     "static method Get(p: Item): Outer => new Outer(new Pair(p, 1), p);"),
+              "7\n"},
+             {"span over a named array",
+              nested("using var xs := Rest.Nums(); Console.WriteLine(new Win(xs.AsSpan(), 1).S[1]);"),
+              "2\n"}}),
+        std::string());
+    BEZEL_EXPECT_EQ(
+        notRefused({{"inner over a temporary",
+                     nested("var o := new Outer(new Pair(new Item(), 1), kept);")},
+                    {"span over a temporary array",
+                     nested("var w := new Win(Rest.Nums().AsSpan(), 1);")}},
+                   "a borrow-bearing record may not be constructed from a temporary"),
+        std::string());
+    std::vector<std::pair<std::string, std::string>> stores, sets, closures;
+    const std::string inner = " do using var s := new Item(); ";
+    for (const auto& [value, type, read] :
+         {std::tuple{"new Outer(new Pair(s, 1), kept)", "Outer", "In.It.N"},
+          std::tuple{"new Two(kept, s)", "Two", "B.N"}}) {
+        const std::string v = value, t = type, r = read;
+        stores.push_back({v + " stored", nested("using var xs := new Array<" + t + ">();" + inner +
+                                                "xs.Add(" + v + "); end;")});
+        stores.push_back({v + " stored by name",
+                          nested("using var xs := new Array<" + t + ">();" + inner + "var b := " +
+                                 v + "; xs.Add(b); end;")});
+        const std::string first =
+            t == "Two" ? "new Two(kept, kept)" : "new Outer(new Pair(kept, 1), kept)";
+        sets.push_back({v + " set", nested("using var xs: Array<" + t + "> := [" + first + "];" +
+                                           inner + "xs[0] := " + v + "; end;")});
+        closures.push_back({v + " captured",
+                            nested("var f: () -> int := lambda() => 0;" + inner + "var b := " + v +
+                                   "; f := lambda() => b." + r + "; end; Console.WriteLine(f());")});
+    }
+    BEZEL_EXPECT_EQ(notRefused(stores, "borrow of `s` passed to `.Add(...)`"), std::string());
+    BEZEL_EXPECT_EQ(notRefused(sets, "borrow of `s` stored into `xs[...]`"), std::string());
+    BEZEL_EXPECT_EQ(notRefused(closures, "closure capturing `s` is assigned to `f`"),
+                    std::string());
 }
