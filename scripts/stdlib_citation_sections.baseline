@@ -16,7 +16,7 @@
 # -- and NO line number, because a line-numbered key would fail the
 # gate on every unrelated commit that moved a comment.
 #
-count: 497
+count: 493
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	IOwningEnumerable	4.5
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	Range	4.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	2.6
@@ -90,7 +90,6 @@ site:	src/common/BuiltinRegistry.cpp	wrong-section	Random	3
 site:	src/common/BuiltinRegistry.hpp	wrong-section	OwningDictionary	4.14
 site:	src/common/BuiltinRegistry.hpp	wrong-section	Span	3.2
 site:	src/driver/Driver.cpp	wrong-section	Result	7.1
-site:	src/ownership/Ownership.cpp	wrong-section	IDisposable	4.12
 site:	src/ownership/Ownership.cpp	wrong-section	Subscription	6.5
 site:	src/ownership/Ownership_Checks.cpp	wrong-section	CompareTo	4.18
 site:	src/ownership/Ownership_Checks.cpp	wrong-section	Shared	4.21
@@ -355,11 +354,8 @@ site:	tests/ownership/constraint_operator_owned_producer_4737_test.cpp	wrong-sec
 site:	tests/ownership/consume_site_freeze_span_reassign_1741_test.cpp	wrong-section	OwningBuffer	4.19
 site:	tests/ownership/event_subscribe_const_rejected_3694_test.cpp	wrong-section	Subscription	6.5
 site:	tests/ownership/fresh_store_indexer_key_3395_test.cpp	wrong-section	Dictionary	4.17
-site:	tests/ownership/iterable_interface_head_stored_view_exclusion_3295_test.cpp	wrong-section	IAsyncDisposable	4.12
-site:	tests/ownership/lambda_owned_return_direct_borrow_4005_test.cpp	wrong-section	IDisposable	4.12
 site:	tests/ownership/lazy_select_slice_minting_selector_7156_test.cpp	wrong-section	Select	9.6
 site:	tests/ownership/nullcond_builtin_collection_surface_8783_test.cpp	wrong-section	ToString	5
-site:	tests/ownership/shared_non_owning_iter_format_enumerable_head_predicate_4032_test.cpp	wrong-section	IAsyncDisposable	4.13
 site:	tests/ownership/span_field_store_1251_test.cpp	wrong-section	Array	4.15
 site:	tests/ownership/static_interface_constraint_disposal_1425_test.cpp	wrong-section	Zero	2.19
 site:	tests/ownership/textreader_readtoend_producer_leak_9199_test.cpp	wrong-section	ReadToEnd	1

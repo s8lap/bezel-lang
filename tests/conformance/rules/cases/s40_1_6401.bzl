@@ -7,6 +7,7 @@
 //! expect: reject
 //! diagnostic: closure
 module Conf;
+import System.Threading;
 import System.Threading.Tasks;
 
 public class K
