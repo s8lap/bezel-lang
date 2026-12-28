@@ -57,6 +57,7 @@ namespace bezel::ast {
 struct Expr;
 struct Stmt;
 struct ForStmt;
+struct CallArgument;
 struct CallExpr;
 struct IndexExpr;
 struct MethodDecl;
