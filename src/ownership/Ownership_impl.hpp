@@ -1749,9 +1749,10 @@ public:
     // Are the elements read from `e` borrows of what such a collection owns?
     bool lendsElementsOfTemporary(const ast::Expr& e);
     // Does the value of `e` outlive such a collection that it depends on: a lazy
-    // query over it, or a copy of borrows from it (§39.4, §41.1)? The start of
-    // the message, or null.
-    const char* holdsTemporaryCollection(const ast::Expr& e);
+    // query over it, or a copy of borrows from it (§39.4, §41.1)? A query holds the
+    // collection that it is called on, so that one asks whether the value leaves the
+    // body. The message, or null.
+    const char* holdsTemporaryCollection(const ast::Expr& e, bool leavesBody);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
     bool exprIsTemporary(const ast::Expr& e) const;
@@ -4733,7 +4734,9 @@ private:
     // returning it is an escape. Fired from handleLocalDecl, handleReturn, and
     // handleAssignment on the escaping expression `e`. A no-op unless `e` is such
     // a call with a temporary source. // per §28.3 v0.194
-    void checkBareBorrowTempLaunder(const ast::Expr& e);
+    // `leavesBody` says that the value goes to a caller, a field or a collection
+    // and not to a local of the body (§39.4 *Queries over a fresh value*).
+    void checkBareBorrowTempLaunder(const ast::Expr& e, bool leavesBody);
     // #2169 / §28.3 v0.226: reject a `Drain()` call bound to a local when the
     // receiver is a non-stable-named place (a temporary). The drain view
     // aliases the receiver's array (stdlib §4.5 v0.195), so the binding's

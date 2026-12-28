@@ -341,13 +341,13 @@ spec	39	Borrowing	0	0	0	0	0	0	0	0	n/a
 spec	39.1	Borrow lifetime rules	29	9	199	13	0	90	0	96	covered
 spec	39.2	The consume-site freeze	18	3	164	23	2	83	6	50	covered
 spec	39.3	Using a borrow after its value has ended	9	3	10	0	0	5	0	5	covered
-spec	39.4	Deferred activation	7	3	44	0	0	22	0	22	covered
+spec	39.4	Deferred activation	7	3	44	0	0	21	0	23	covered
 spec	39.5	Diagnostics	3	0	3	0	0	0	3	0	covered
 spec	40	Storing borrows	0	0	0	0	0	0	0	0	n/a
 spec	40.1	Scoped callback parameters: storage-bounded capture	28	12	230	4	1	118	1	106	covered
 spec	40.2	Borrow-bearing classes	17	0	17	0	8	0	8	1	covered
 spec	41	Owning collections and shared ownership	0	0	0	0	0	0	0	0	n/a
-spec	41.1	Collection element ownership	8	4	172	10	3	60	9	90	covered
+spec	41.1	Collection element ownership	8	4	172	10	3	62	9	88	covered
 spec	41.2	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
 spec	F.1	The ownership kernel (K1–K9)	13	0	88	2	0	32	0	54	covered
 spec	F.2	The axiom register (A1–A15)	4	0	0	0	0	0	0	0	UNCOVERED

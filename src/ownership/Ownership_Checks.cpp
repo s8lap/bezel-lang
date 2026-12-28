@@ -17741,9 +17741,9 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
                              : isOwningCollectionNameHead(type->headName()));
             if (!owns)
                 for (const auto& el : cl->elements)
-                    if (el) checkBareBorrowTempLaunder(*el);
+                    if (el) checkBareBorrowTempLaunder(*el, /*leavesBody=*/true);
             for (const auto& k : cl->keys)
-                if (k) checkBareBorrowTempLaunder(*k);
+                if (k) checkBareBorrowTempLaunder(*k, /*leavesBody=*/true);
         }
         return;
     }
@@ -23622,7 +23622,8 @@ void MethodOwnership::rejectSec154FreshStore(const ast::Expr& arg,
     if (!fresh) {
         // K8.4: nor does the slot keep a borrow of a temporary (#9434). The value
         // of an indexer-set has been asked by the assignment.
-        if (storeSpelling != "`coll[i] := …` store") checkBareBorrowTempLaunder(arg);
+        if (storeSpelling != "`coll[i] := …` store")
+            checkBareBorrowTempLaunder(arg, /*leavesBody=*/true);
         return;
     }
 
@@ -32517,8 +32518,28 @@ bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
            type->genericArgs.size() == 1 && isBorrowableType(type->genericArgs[0]);
 }
 
-const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e) {
-    const ast::Expr* const value = peelTopCastBang(&e);
+const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e,
+                                                      bool leavesBody) {
+    static constexpr const char* kCopy =
+        "the elements of this copy are borrows from a temporary collection, which is "
+        "disposed at the end of this full expression, so it may not be bound, stored, or "
+        "returned (K8.4, §39.4, §41.1); bind the collection to a name first";
+    const ast::Expr* value = peelTopCastBang(&e);
+    if (const auto* const marked = dynamic_cast<const ast::UnaryExpr*>(value);
+        marked && marked->op == "move")
+        value = peelTopCastBang(marked->operand.get());
+    // A query leaves the body under the name of the local that holds it as well.
+    if (const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(value);
+        name && leavesBody) {
+        auto* const local = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*name));
+        // LOCALDECL-ONLY: a `const` binds a value (§21.1)
+        const auto* const decl =
+            local ? dynamic_cast<const ast::LocalDecl*>(local->decl) : nullptr;
+        if (!decl || !decl->initializer || scopedAssignedSyms_.contains(local) ||
+            !isDeferredActivationCallResult(*peelTopCastBang(decl->initializer.get())))
+            return nullptr;
+        value = peelTopCastBang(decl->initializer.get());
+    }
     if (const ast::Expr* from = builtinMemberReceiver(*value)) {
         const sema::TypeRef* const type = ctx_.exprType(*value);
         // An enumerator over a temporary is not judged here: the corpus has programs
@@ -32530,11 +32551,30 @@ const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e) {
                            // The result of `st.Pop()` is the value itself.
                            &elementsPassedOnFrom(*value) != value &&
                            lendsElementsOfTemporary(*value)
-                       ? "the elements of this copy are borrows from"
+                       ? kCopy
                        : nullptr;
         while (from && isDeferredActivationCallResult(*from))
             from = builtinMemberReceiver(*from);
-        return from && isUnboundOwnedCollection(*from) ? "this query reads" : nullptr;
+        // A query takes over the fresh collection that it is called on, but not one
+        // that borrows from another temporary.
+        if (from && holdsTemporaryCollection(*from, leavesBody))
+            return "this query reads a temporary collection, which is disposed at the end "
+                   "of this full expression, so it may not be bound, stored, or returned "
+                   "(K8.4, §39.4, §41.1); bind the collection to a name first";
+        // Where the elements are references, the query does not leave the body. Those
+        // of a borrowing collection that a constructor call makes are checked where it
+        // is filled (§41.1).
+        const bool filledHere =
+            dynamic_cast<const ast::NewExpr*>(from) &&
+            !isOwningCollectionNameHead(ctx_.exprType(*from)->headName());
+        return leavesBody && from && isUnboundOwnedCollection(*from) && !filledHere &&
+                       type && type->genericArgs.size() == 1 &&
+                       usingPinTypeHoldsBorrow(type->genericArgs[0]) &&
+                       !sema::isBuiltinValueTypeRef(type->genericArgs[0])
+                   ? "this query holds a fresh collection, whose elements may end with it, "
+                     "so it may not be returned or stored outside this body (§39.4); return "
+                     "or store the collection instead"
+                   : nullptr;
     }
     const auto* const made = dynamic_cast<const ast::NewExpr*>(value);
     const sema::TypeRef* const type = made ? ctx_.exprType(*made) : nullptr;
@@ -32548,7 +32588,7 @@ const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e) {
         return nullptr;
     for (const auto& arg : made->args)
         if (arg.value && lendsElementsOfTemporary(*arg.value))
-            return "the elements of this copy are borrows from";
+            return kCopy;
     return nullptr;
 }
 

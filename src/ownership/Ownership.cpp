@@ -5545,6 +5545,9 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                 // TYPE PARAMETER is not the owning interface.
                 !returnTypeIsTypeParameter())
                 checkOwningYieldOperand(*ys->value);
+            if (const char* holds =
+                    holdsTemporaryCollection(*ys->value, /*leavesBody=*/true))
+                reportOnce(Severity::Error, ys->value->span.begin, holds);
             handleDischarge(*ys->value);
             // fix #1863 / §29.1 v0.196 (IOwningEnumerable ownership transfer): in
             // an OWNING iterator (return type IOwningEnumerable<T> /
@@ -6436,7 +6439,8 @@ MethodOwnership::analyzeBareBorrowCall(const ast::CallExpr& ce) {
     return info;
 }
 
-void MethodOwnership::checkBareBorrowTempLaunder(const ast::Expr& e) {
+void MethodOwnership::checkBareBorrowTempLaunder(const ast::Expr& e,
+                                                 bool leavesBody) {
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S3). An argument that is
     // an UNBOUND OWNED TEMPORARY (a fresh producer, a `move` result) bounds the
     // bare-type-parameter borrow result to the same full expression; a binding,
@@ -6484,13 +6488,8 @@ void MethodOwnership::checkBareBorrowTempLaunder(const ast::Expr& e) {
                    "rejected, never lifetime-extended); bind the receiver to "
                    "a name first (`using var h := <producer>;`), then read "
                    "through `h`");
-        } else if (const char* holds = holdsTemporaryCollection(e)) {
-            reportOnce(Severity::Error, e.span.begin,
-                       std::string(holds) +
-                           " a temporary collection, which is disposed at the end of "
-                           "this full expression, so it may not be bound, stored, or "
-                           "returned (K8.4, §39.4, §41.1); bind the collection to a "
-                           "name first");
+        } else if (const char* holds = holdsTemporaryCollection(e, leavesBody)) {
+            reportOnce(Severity::Error, e.span.begin, holds);
         } else if (carriesTemporaryArgument(e)) {
             report(Severity::Error, e.span.begin,
                    "the result borrows an argument that is a temporary, which is "
@@ -10646,7 +10645,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // temporary (`var m := Identity(new C());`) launders a fresh owned value
         // out through the borrow result — rejected (the temporary bounds the
         // result to the full expression). // per §28.3 v0.194
-        checkBareBorrowTempLaunder(*ld.initializer);
+        checkBareBorrowTempLaunder(*ld.initializer, /*leavesBody=*/false);
         // #2169 / §28.3 v0.226: `using var d := Temp.Drain();` and the plain-`var`
         // twin carry the temporary's array borrow through a binding boundary
         // the temporary does not outlive (stdlib §4.5 v0.195: "`Drain()` returns
@@ -13045,9 +13044,18 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // a borrow store below (handleOwnedFieldAssignment / the slot check), and
     // checkBorrowStoreEscape covers re-borrow-holder stores, so skip those to
     // avoid a duplicate diagnostic. // per §28.3 v0.194
-    if (!flagged386 && !flaggedBareLoop && !targetIsOwnedField(*as.target) &&
-        !targetIsOwningInlineArraySlot(*as.target))
-        checkBareBorrowTempLaunder(*as.value);
+    // The class disposes a query in its `owned` field, but not what the query's
+    // elements borrow from (§39.4), so that store is asked as well.
+    if (!flagged386 && !flaggedBareLoop &&
+        (isDeferredActivationCallResult(*as.value) ||
+         (!targetIsOwnedField(*as.target) &&
+          !targetIsOwningInlineArraySlot(*as.target)))) {
+        const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+        const auto* const local =
+            name ? dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*name)) : nullptr;
+        checkBareBorrowTempLaunder(*as.value,
+                                   /*leavesBody=*/!local || !localDepth_.contains(local->decl));
+    }
     // §28.3 / §28.5 / §28.8 (issue #402): an `owned` FIELD is an owned storage
     // location and may only receive an OWNED value. A BORROW RHS is the
     // double-free hazard (the field's owner and the borrow's real owner both
@@ -14906,7 +14914,7 @@ void MethodOwnership::handleReturn(const ast::Expr& e) {
     // Identity(new C());` launders a fresh owned temporary out through the borrow
     // result — the temporary bounds the result to the full expression, so
     // returning it is an escape. // per §28.3 v0.194
-    checkBareBorrowTempLaunder(e);
+    checkBareBorrowTempLaunder(e, /*leavesBody=*/true);
     checkCatchBorrowEscapesOnReturn(e);   // §31.1 caught-exception escape
     // §31.1 (issue #430): `return new Wrap(ex)` where Wrap's ctor stores
     // ex in a non-owned field. The returned object escapes the catch arm;

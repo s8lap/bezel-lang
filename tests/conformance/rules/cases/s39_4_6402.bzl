@@ -1,13 +1,13 @@
 //! case: s39_4_6402
 //! doc: spec
 //! section: 39.4
-//! title: a lazy query over a temporary collection may not be bound to a variable
-//! rule: it is treated as a borrow-carrying value whose sources are the call's receiver and the
-//!   sources its plain arguments contribute
+//! title: a query over a fresh array of numbers may be bound to a variable
+//! rule: The result holds what it took over, disposes it once, after its own cleanup, and
+//!   carries the sources that it carries
 //! cites: 29.11, 39.4
-//! expect: reject
-//! diagnostic: temporary
-//! issue: 9434
+//! expect: run
+//! output: 2
+//! issue: 11616
 module Conf;
 import System.Collections.Generic;
 import System.Collections.Linq;

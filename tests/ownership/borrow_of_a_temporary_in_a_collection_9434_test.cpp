@@ -4,7 +4,7 @@
 // §41.1 *Value-copy members*: "A copy of a fresh temporary's element borrows is rejected
 // wherever it lands: into a binding, as `var a := LoadAll().ToArray()` and `new
 // LinkedList<Item>(LoadAll())` are (K8.4), and into the receiver, as `_all.AddRange(LoadAll())`
-// and `_all.AddRange(LoadAll().Where(p))` are". §39.4: a lazy query holds its receiver.
+// and `_all.AddRange(LoadAll().Where(p))` are".
 #include <string>
 
 #include "support/refusal_table.hpp"
@@ -66,14 +66,61 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, copy_or_query_is_refused_
          {"return", program("using var a := Copy();", "static method Copy(): owned Array<Item> "
                                                       "return Make().ToArray(); end Copy;")}},
         "the elements of this copy are borrows from a temporary collection");
+    // §39.4 *Queries over a fresh value*: a copy that borrows from another temporary is
+    // not taken over by the query.
     wrong += notRefused(
-        {{"query", program("using var q := Make().Where(lambda(x: Item) => true);")},
-         {"chain", program("using var q := Make().Where(lambda(x: Item) => true).Select("
-                           "lambda(x: Item) => x.N);")},
-         {"query over numbers", program("using var q := Numbers().Where(lambda(x: int) => x > "
-                                        "1);")}},
+        {{"query over a copy",
+          program("using var q := Make().ToArray().Where(lambda(x: Item) => true);")},
+         {"query over a list",
+          program("using var q := new LinkedList<Item>(Make()).Where(lambda(x: Item) => true);")}},
         "this query reads a temporary collection");
     BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// §39.4 *Queries over a fresh value* (v0.381, #11616): the query holds the collection, so it
+// may be bound. Where its elements are objects, it does not leave the body.
+BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, query_holds_a_fresh_collection_spec_39_4) {
+    const std::string query = "Make().Where(lambda(x: Item) => x.N > 1)";
+    const std::string yields = "static method Get(): IEnumerable<Item> ";
+    const std::string use = "for var x in Get() do Console.WriteLine(x.N); end;";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"return", program(use, yields + "return " + query + "; end Get;")},
+             {"expression body", program(use, yields + "=> " + query + ";")},
+             {"named", program(use, yields + "var q := " + query + "; return q; end Get;")},
+             {"moved", program(use, yields + "var q := " + query + "; return move q; end Get;")},
+             {"`yield return`",
+              program("for var q in All() do Console.WriteLine(q.Count()); end;",
+                      "static method All(): IEnumerable<IEnumerable<Item>> yield return " + query +
+                          "; end All;")},
+             {"`out` parameter",
+              program("Give(out var q); Console.WriteLine(q.Count());",
+                      "static method Give(out q: IEnumerable<Item>) q := " + query +
+                          "; end Give;")}},
+            "this query holds a fresh collection, whose elements may end with it"),
+        std::string());
+    BEZEL_EXPECT_EQ(
+        wrongRuns(
+            {{"bound", program("using var q := Numbers().Where(lambda(x: int) => x > 1); "
+                               "Console.WriteLine(q.Sum());"),
+              "2\n0\n"},
+             {"numbers returned",
+              program("for var n in Get() do Console.WriteLine(n); end;",
+                      "static method Get(): IEnumerable<int> => Numbers().Where(lambda(x: int) => "
+                      "x > 1);"),
+              "2\n0\n"},
+             {"dates returned",
+              program("for var d in Get() do Console.WriteLine(d.Year); end;",
+                      "static method Days(): owned Array<DateTime> => [new DateTime(2026, 1, 1)]; "
+                      "static method Get(): IEnumerable<DateTime> => Days().Where(lambda(d: "
+                      "DateTime) => d.Year > 1);"),
+              "2026\n0\n"},
+             {"copy of a named one returned",
+              program("using var ys := Make(); for var x in Get(ys) do Console.WriteLine(x.N); end;",
+                      "static method Get(ys: OwningArray<Item>): IEnumerable<Item> => "
+                      "ys.ToArray().Where(lambda(x: Item) => x.N > 1);"),
+              "7\n0\n"}}),
+        std::string());
 }
 
 // K8.4: a literal that is an argument of a plain parameter ends with the same full
