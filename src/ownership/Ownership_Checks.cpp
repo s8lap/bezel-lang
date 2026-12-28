@@ -25251,10 +25251,8 @@ void MethodOwnership::noteBorrowThrow(const ast::Expr& e, std::uint32_t attribut
             dynamic_cast<const ast::NullCondMemberExpr*>(&part)) {
             const auto* const property =
                 dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(part));
-            const auto* const decl =
-                property ? dynamic_cast<const ast::PropertyDecl*>(property->decl) : nullptr;
-            return property && !(decl && decl->bodyKind == ast::PropertyBodyKind::Auto &&
-                                 decl->modifiers.empty() && property->parent &&
+            return property && !(property->isAutoProperty && property->modifiers.empty() &&
+                                 property->parent &&
                                  property->parent->kind != ast::TypeDeclKind::Interface);
         }
         return dynamic_cast<const ast::CallExpr*>(&part) ||
@@ -32521,8 +32519,8 @@ const char* MethodOwnership::holdsTemporaryCollection(const ast::Expr& e,
     if (const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(value);
         name && leavesBody) {
         auto* const local = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*name));
-        // LOCALDECL-ONLY: a `const` binds a value (§21.1)
         const auto* const decl =
+            // LOCALDECL-ONLY: a `const` binds a value (§21.1)
             local ? dynamic_cast<const ast::LocalDecl*>(local->decl) : nullptr;
         if (!decl || !decl->initializer || scopedAssignedSyms_.contains(local) ||
             !isDeferredActivationCallResult(*peelTopCastBang(decl->initializer.get())))

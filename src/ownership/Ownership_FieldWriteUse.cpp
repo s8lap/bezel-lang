@@ -659,9 +659,12 @@ private:
                 // What the statement does is not followed, a local over a value
                 // that runs nothing apart.
                 const auto* local = dynamic_cast<const ast::LocalDecl*>(&s);
+                const auto* constant = dynamic_cast<const ast::LocalConstDecl*>(&s);
+                const ast::Expr* const value = local      ? local->initializer.get()
+                                               : constant ? constant->value.get()
+                                                          : nullptr;
                 State before = st;
-                if (!local || !local->initializer ||
-                    !evalExpr(local->initializer.get(), before) || dropsAtScopeEnd(*local))
+                if (!value || !evalExpr(value, before) || (local && dropsAtScopeEnd(*local)))
                     st.disposed.clear();
                 // A statement nested in an expression (a block-bodied `case`
                 // arm, a binding atom's clause): a local it assigns no
