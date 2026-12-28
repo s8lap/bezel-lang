@@ -2,11 +2,9 @@
 //! doc: spec
 //! section: 13.7
 //! title: a protected member with an internal-typed parameter is rejected
-//! rule: Every type appearing in a member's signature must be at least as
-//!   visible as the member. The rule applies at every visibility level: a
-//!   `protected` member's signature types must be at least `protected` —
-//!   `internal` and `protected` are incomparable (§13.1), so an `internal`
-//!   type does not satisfy it.
+//! rule: Every type appearing in a member's signature must be at least as visible as the
+//!   member. ... A type is at least as visible as a member when all code that can see the
+//!   member can see the type
 //! cites: 13.7, 13.1, C.2
 //! expect: reject
 //! diagnostic: as visible

@@ -1,15 +1,12 @@
 //! case: s29_1_0005
 //! doc: spec
 //! section: 29.1
-//! title: a class implementing both IEnumerable and IEnumerator may return this from GetEnumerator
-//! rule: A class implementing both `IEnumerable<T>` and `IEnumerator<T>` may
-//!   return `this` from `GetEnumerator()` — the one receiver return the
-//!   announcement table's rows 2–3 admit (axiom A15); the disposal of a
-//!   self-returned frame runs the object's `Dispose()` and does not reclaim
-//!   it.
-//! cites: 29.1
-//! expect: run
-//! stdout: 3
+//! title: a class that implements both interfaces may not return this from GetEnumerator
+//! rule: `GetEnumerator()` returns a fresh or owned enumerator, so its body
+//!   may not `return this;`
+//! cites: 29.1, 36.6
+//! expect: reject
+//! diagnostic: borrow
 module Conf;
 
 public class CountUp: IEnumerable<int>, IEnumerator<int>

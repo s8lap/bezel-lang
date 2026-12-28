@@ -3,7 +3,7 @@
 //! section: 7.5
 //! title: a null-conditional read of a DateTime component performs the access
 //! rule: `x?.M` returns null if `x` is null; otherwise it performs the access.
-//!   The result type is always nullable:
+//!   The result type is always nullable
 //! cites: 7.5
 //! expect: run
 //! output: 2024

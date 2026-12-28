@@ -21,7 +21,7 @@ end Animal;
 public class MidBox: IEnumerable<Animal>
   public constructor() end constructor;
   public method GetEnumerator(): owned IEnumerator<Animal>
-    return new Array<Animal>(0).GetEnumerator();
+    yield break;
   end GetEnumerator;
 end MidBox;
 

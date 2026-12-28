@@ -29,7 +29,7 @@ module Conf;
 // and the captured source `res` is unfrozen: the move is admitted and the
 // program runs to its last line.
 
-class Res
+public class Res
   public method Ping() end Ping;
   destructor end;
 end Res;

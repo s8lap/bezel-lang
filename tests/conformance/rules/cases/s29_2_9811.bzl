@@ -1,7 +1,7 @@
 //! case: s29_2_9811
 //! doc: spec
 //! section: 29.2
-//! title: the iteration variable over an owned temporary's `Drain()` is owned and can be moved
+//! title: the iteration variable over a `Drain()` is owned and can be moved
 //! rule: The iteration variable `x` is a plain owned local, not a `using var`.
 //! cites: 29.2, 28.3.7, 28.3
 //! expect: run
@@ -9,6 +9,7 @@
 //! notes: Harvested from the #9697/#9698 review (r43-rev-c171-moveif). Accepting twin of
 //!   s29_2_9810: the source is expressed at IOwningEnumerable<T> (`.Drain()`), the owning
 //!   path. Trace: elements 1 and 2; each is moved into `y`; s is 1 + 2 = 3.
+//!   The array is bound first, since a loop source may not borrow from a temporary (§39.4).
 module Conf;
 import System;
 
@@ -27,7 +28,8 @@ public class Program
 
   public static method Run(): int
     var s := 0;
-    for var x in MakeArr().Drain() do
+    using var arr := MakeArr();
+    for var x in arr.Drain() do
       var y := move x;
       s := s + y.V;
     end for;

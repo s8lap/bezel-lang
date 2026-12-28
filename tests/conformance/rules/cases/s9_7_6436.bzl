@@ -10,7 +10,7 @@
 //! expect: run
 //! stdout: 200
 module Conf;
-record F(A: string, B: string);
+public record F(A: string, B: string);
 public class Holder
   private _k: int;
   public constructor(k: int) this._k := k; end;

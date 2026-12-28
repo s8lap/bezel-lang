@@ -11,7 +11,7 @@
 //! issue: 8626
 module Conf;
 
-record Box(Name: string, Age: int);
+public record Box(Name: string, Age: int);
 
 public static class Q
   public static method F<T, K>(xs: Array<T>, key: (T) -> K?): K?

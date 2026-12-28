@@ -9,17 +9,13 @@
 //! issue: 6447
 module Conf;
 
-public class SelfA: IEnumerable<int>, IEnumerator<int>
+public class Cursor: IEnumerator<int>
   private cur: int := 0;
   private hi: int;
 
   public constructor(hi: int)
     this.hi := hi;
   end constructor;
-
-  public method GetEnumerator(): IEnumerator<int>
-    return this;
-  end GetEnumerator;
 
   public method MoveNext(): bool
     cur := cur + 1;
@@ -28,7 +24,17 @@ public class SelfA: IEnumerable<int>, IEnumerator<int>
 
   public property Current: int get => cur;
   end Current;
-end SelfA;
+end Cursor;
+
+public class Numbers: IEnumerable<int>
+  private hi: int;
+
+  public constructor(hi: int)
+    this.hi := hi;
+  end constructor;
+
+  public method GetEnumerator(): IEnumerator<int> => new Cursor(hi);
+end Numbers;
 
 public class Holder<T>
   private owned _f: T;
@@ -48,7 +54,7 @@ public class Program
   public static method Main()
     var s := 0;
     for var i in 0..<200 do
-      var h := new Holder<SelfA>(new SelfA(3));
+      var h := new Holder<Numbers>(new Numbers(3));
       for var x in h.Seq do
         s := s + x;
       end;

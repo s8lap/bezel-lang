@@ -221,6 +221,8 @@ end TakeTransactions;
 
 Returning a lazy pipeline is fine, as long as it runs over your own inputs. A method may build and return a lazy query, an iterator or a `Task` over its own parameters or receiver, even though the returned frame borrows them: `static method Evens(xs: Array<int>): IEnumerable<int> => xs.Where(IsEven);`. An instance or extension method has the same contract in the same unmarked spelling, because every iterable-family call mints whatever the callee kind; `owned` is admissible as emphasis (spec §36.5). The caller re-establishes the borrow against its own argument and must keep that argument alive while it enumerates, or, for a returned `Task`, until the task settles. The returned task is itself caller-owned (task calls mint), so the caller discharges it like any other owned value.
 
+A pipeline over a fresh value is fine too, because the query takes that value over: `static method Words(path: string): IEnumerable<string> => File.ReadAllLines(path).Where(IsWord);`. Where the elements are objects, such a pipeline may not leave the method, since they may end with the query (spec §39.4).
+
 What you may not return this way is a pipeline over a local created inside the method, because that borrow would dangle. Materialize it instead, but only where materializing actually gives the elements an owner:
 
 - At a borrow-free value element type, return an `owned Array<T>`. A value element that holds a borrow, such as a span or a record over an object, is copied with its borrow, and the copy is checked where it lands, as the local's own `Add` was (spec §9.7).

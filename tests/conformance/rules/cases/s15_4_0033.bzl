@@ -1,9 +1,10 @@
 //! case: s15_4_0033
 //! doc: spec
 //! section: 15.4
-//! title: AddRange from a fresh borrowing collection is admitted
-//! rule: A fresh borrowing-family temporary is not such an argument: its reads are sourced where its elements came from
-//! cites: 15.4, 28.11
+//! title: AddRange from a fresh array over a class with a destructor is admitted
+//! rule: What a bulk copy takes from any other fresh borrowing-family
+//!   temporary is sourced where its elements came from
+//! cites: 15.4, 41.1
 //! expect: run
 //! stdout: 1
 //!   item disposed

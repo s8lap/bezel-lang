@@ -11,7 +11,7 @@
 //!   Max(n1, E.Hi) returns a = n1 (Key 1). 2 per iteration: 400. The stdlib
 //!   sentence continues `so a tie returns a in both`.
 module P;
-interface IFoo: IComparable<IFoo>
+public interface IFoo: IComparable<IFoo>
   method Key(): int;
 end IFoo;
 class Node: IFoo

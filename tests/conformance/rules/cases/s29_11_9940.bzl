@@ -9,7 +9,7 @@
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_borrow_init_using_var). The dominant filter-and-project shape: `d` is bound from the parameter's element, so the iterator frame owns nothing and its yield is a re-borrow (29.11); a rule keyed on the `using var` keyword would warn. Twin: s29_11_9946 (the same shape over an owned fresh producer warns).
 module Conf;
 
-class Probe
+public class Probe
   public readonly property Id: int;
 
   public constructor(id: int)

@@ -8,7 +8,7 @@
 //! expect: accept
 module Conf;
 
-enum Level
+public enum Level
   Legacy := 1, Current := 1, Retired := 2;
 end Level;
 

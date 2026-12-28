@@ -8,7 +8,7 @@
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_indirect_function_value). `Hold` yields an adopting local (it warns when called directly, twin s29_11_9946), but the call through `make` is statically untracked, so the accessor is silent.
 module Conf;
 
-class Probe
+public class Probe
   public readonly property Id: int;
 
   public constructor(id: int)

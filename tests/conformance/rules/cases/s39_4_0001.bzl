@@ -2,8 +2,10 @@
 //! doc: spec
 //! section: 39.4
 //! title: a loop over an iterator call whose plain argument is a fresh object is rejected
-//! rule: An unbound owned temporary passed as a plain argument to such a callee … is admissible only
-//!   when the returned frame is itself fully consumed within the same full expression
+//! rule: An unbound owned temporary that is the receiver of such a call and is not taken over
+//!   (*Queries over a fresh value*, below), or is passed to it as a plain argument … is
+//!   admissible only when the returned frame is itself fully consumed within the same full
+//!   expression
 //! cites: 39.4, 37.6
 //! expect: reject
 //! diagnostic: temporary

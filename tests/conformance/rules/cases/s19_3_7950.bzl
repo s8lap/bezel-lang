@@ -1,0 +1,47 @@
+//! case: s19_3_7950
+//! doc: spec
+//! section: 19.3
+//! title: an owned value may not be assigned to a pattern binding
+//! rule: so an owned value may not be assigned to it (§36.3's state match)
+//! cites: 19.3, 36.3
+//! expect: reject
+//! diagnostic: owned
+//! issue: 11618
+module Conf;
+
+public class Item
+  public N: int;
+
+  public constructor(n: int)
+    N := n;
+  end constructor;
+
+  destructor
+    Console.WriteLine($"disposed {N}");
+  end destructor;
+end Item;
+
+public choice Slot
+  Full(V: Item),
+  Empty;
+end Slot;
+
+public class Program
+  static method Read(s: Slot, other: Item): int
+    var n := 0;
+    case s of
+      Full(var v) => do
+        v := new Item(8);
+        n := v.N;
+      end,
+      Empty => do end
+    end case;
+    return n;
+  end Read;
+
+  public static method Main()
+    using var a := new Item(1);
+    using var b := new Item(2);
+    Console.WriteLine(Read(Slot.Full(a), b));
+  end Main;
+end Program;

@@ -10,7 +10,7 @@
 //! diagnostic: owned
 module Conf;
 
-enum Status
+public enum Status
   Ready, Busy;
 end Status;
 

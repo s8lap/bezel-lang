@@ -8,7 +8,7 @@
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_for_body_remedy_adopting). The same adopting iterator as s29_11_9946 consumed by a `for` whose body uses each borrow while it is valid: no terminal accessor, no warning.
 module Conf;
 
-class Probe
+public class Probe
   public readonly property Id: int;
 
   public constructor(id: int)

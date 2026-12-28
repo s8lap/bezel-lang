@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.377 — December 2026**
+**Companion to the Bezel Language Specification, v0.381 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17244,5 +17244,146 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Compiler tests that hold the old reading, to change with the implementation: for #11330, three files (`async_disposable_conformance_7569`, `linq_inherited_where_abstract_witness_8259` and `virtual_current_generic_ancestor_10076`); for #11133, eleven files that write `method Current()`; for #10934, `generic_iface_recursive_property_5343` and `generic_interface_widened_nullable_record_10812`; for #10922, `frozenarray_upcast_8257`, `frozen_array_element_type_restriction_9238`, `atomic_647` and `array_function_element_slot_ownership_9104`.
 
   Rule corpus: 41 new cases: `s11_2_9840`–`9855`, `s12_2_0007`–`0012`, `s12_7_0078`–`0083`, `s19_3_9964`, `s30_10_0026`–`0031`, `s30_14_9966`, `s31_2_1_9503`, `s31_2_3_3603`, `l4_19_0010`, `l4_19_0011` and `l6_4_0004`. One case changes its verdict: `s12_5_8902` now rejects an abstract class that lists `IList<int>` and leaves its members out. Nine keep their verdict and change their text: `s12_5_8901` and `s14_2_9963` declare the interface member `abstract`, and `s7_7_9990`, `s7_10_9990`, `s12_9_9990`, `s14_1_9990`, `s14_1_9991`, `s29_1_9940` and `s29_1_9941` declare `Current` as a property. Requoted: `s31_2_1_0013`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.378 changelog (v0.377 → v0.378)
+
+**Four rulings on null-conditional calls, records, visibility and variance (2026-12-26).** Each settles a case that the text left open or answered in two ways.
+
+- **§7.5: a `?.` chain that ends in a procedure call has the type `()` (ruling; [#11380](https://github.com/s8lap/bezel-lang/issues/11380)).** `user?.Log("Accessed");` draws no warning for a discarded result. The section now says how the type of a chain is found: `T` gives `T?`, a nullable type stays as it is, and `()` stays `()`, read with the receiver's type arguments in place. §7.6 already said so of `f?(args)`. Declined: the type `()?`, because the warning would then fall on every such statement, `x?.Dispose();` included.
+- **§9.2: the generated `ToString` prints no explicit field (ruling; [#11381](https://github.com/s8lap/bezel-lang/issues/11381)).** `equality skip` takes a member out of equality and adds it to nothing. A skipped auto-property, positional field or choice payload field is still printed. Declined: printing a skipped explicit field.
+- **§13.7: the visibility of a signature is compared as it takes effect (ruling; [#11382](https://github.com/s8lap/bezel-lang/issues/11382)).** A member is never more visible than the type that declares it, and a nested type is never more visible than the type around it (§11.6). Where one of the two is `internal` and the other `protected`, both limits apply. So a `public` member of an `internal` class may use an `internal` type. A `public` member of a `public` class may not, as before. The same comparison applies to the base class and the interfaces of a class. The section now names constructors, operators and the positional fields of a record, whose parameter and field types the rule always covered, and says that the types in a `where` clause are covered. Declined: comparing the declared keywords.
+- **§12.9: extended interfaces and method constraints take part in the variance check (ruling; [#11383](https://github.com/s8lap/bezel-lang/issues/11383)).** An interface that a declaration extends is an output position, and its arguments compose with the variance of the base's parameters: `interface IOut<out T>: IHold<T>` over an unmarked `IHold<T>` is a compile error. A constraint on a method's own type parameter is an input position, so `method Take<U>(x: U): int where U: T` is a compile error for an `out T`. Both forms let a call pass an `Animal` to code that has a `Dog`. The sentence that an extended interface does not alter the positions of T is gone. Declined: admitting the declaration and dropping the base after a variance conversion.
+
+**Classification.** Kernel: no contact. Body-locality: all four rulings are local, because they read declarations and the expression itself. The ruling on §12.9 closes a hole in type safety.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §7.5, §7.6, §9.2, §12.9, §13.7, Appendix C.1 and C.2. Rationale §6.4, §7.5, §8.6 (new) and §10.4.3. The code-generation reference (visibility, generics). Four rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.378).
+
+**Migration.**
+
+  Newly rejected: an interface with an `out` or `in` parameter that passes it to an unmarked parameter of an interface it extends (remove the marker, or mark the parameter of the extended interface); and an `out` parameter in the constraint of a method's type parameter (remove the marker, or constrain the method's parameter by a type that does not mention T). An `in` parameter is rejected in the same place inside a contravariant interface, as in `where U: ISink<T>`. Every interface of the standard library passes.
+
+  Newly admitted by the text: a `public` member of an `internal` class, a member of an `internal` interface and a positional field of an `internal` record may name an `internal` type. The compiler accepted them already.
+
+  Rejected by the spec before and after, and accepted by the compiler: a `public` member of a `public` class that names an `internal` type. The usual shape is a `record` or a `class` without a visibility keyword beside a `public class Program`. Write `public` on the type.
+
+  Changed at run time: a record's generated `ToString` no longer prints a skipped explicit field.
+
+  Implementation: the compiler on `main` already follows #11380, #11381 and #11383. It follows #11382 in part, and five points are open there. At a member that is visible to everyone, and at one that is visible in its module, it reports only a `private` type. It does not check the parameters of a constructor or an operator, or the positional fields of a record. It reads the declared visibility of a nested type, not the effective one. It leaves out the types of a method's `where` clause. It reads the outermost type only, so the `Item` in `Array<Item>` is not checked. The prerelease `r48-25714df8` is older than these fixes and has all four old behaviors.
+
+  Compiler tests that hold the old reading of §13.7, to change with the implementation: `nested_local_head_variance_6369` (a `public` interface over a `public` type nested in an `internal` class), `math_ref_constrained_typeparam_6295` (an `internal` interface in the constraint of a `public` method), and 16 lit tests that declare a type without `public` beside a `public class Program`. More gtest programs have that last shape.
+
+  Rule corpus: 33 new cases: `s7_5_7801`–`7804`, `s7_6_7801`, `s9_2_7801`, `s12_9_7801`–`7812` and `s13_7_7801`–`7815`. 42 programs broke §13.7 beside the rule they test. Their type is now `public`, and their expectations are unchanged: `l2_2_5301`, `s10_2_0002`, `s10_2_0003`, `s14_5_0026`, `s14_5_4825`, `s19_2_9911`, `s19_7_0005`, `s19_7_0006`, `s22_12_0004`, `s22_12_0006`, `s26_5_0044`, `s27_3_2003`, `s27_3_2004`, `s27_3_2017`, `s28_14_9987`, `s28_1_0004`, `s28_2_0002`, `s28_3_10_9903`, `s28_6_0060`, `s28_6_0061`, `s28_6_0062`, `s28_6_0063`, `s28_6_0065`, `s28_6_0067`, `s28_6_0069`, `s28_9_8008`, `s29_11_9940`, `s29_11_9941`, `s29_11_9944`, `s29_11_9946`, `s29_11_9947`, `s30_1_0012`, `s30_1_0015`, `s3_2_8904`, `s3_2_8905`, `s7_5_7640`, `s9_7_6436`, `s9_7_6901`, `s9_7_6902`, `s9_7_6903`, `s9_7_6905`, `s9_7_6906`. Requoted: `s7_5_0007`, `s7_5_0008`, `s7_5_4704`, `s7_5_7053`, `s7_5_9942`, `s13_7_0003` and `s13_7_6301`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.379 changelog (v0.378 → v0.379)
+
+**Thirteen rulings, ten of them on borrowing and disposal (2026-12-27).** Most confirm what the text implied and state it where a reader looks for it. Four change what a program may do: [#11612](https://github.com/s8lap/bezel-lang/issues/11612), [#11613](https://github.com/s8lap/bezel-lang/issues/11613), [#11615](https://github.com/s8lap/bezel-lang/issues/11615) and [#11434](https://github.com/s8lap/bezel-lang/issues/11434).
+
+Temporaries:
+
+- **§9.7: a record that would keep a fresh value is rejected wherever it is built (ruling; [#11614](https://github.com/s8lap/bezel-lang/issues/11614)).** The section gave a wrong reason, that a temporary ends with the construction. It ends with the full expression. The construction is rejected because a record's field announces that the borrow is kept (K8.4), so `Show(new Pair(new Item(4), 5))` is an error too. Declined: admitting a record that is used up in the same expression.
+- **§9.7: a value that only carries borrows is no temporary (ruling; [#11615](https://github.com/s8lap/bezel-lang/issues/11615)).** `new Box(new G(src), log)` over named sources is admitted, and so is a record built from a fresh span over a named array. The record takes over the sources. Declined: asking for a name.
+- **§15.4: a fresh element in a borrowing literal is rejected in a call argument too (ruling; [#11620](https://github.com/s8lap/bezel-lang/issues/11620)).** An element that borrows from a temporary is admitted where the collection is a temporary of the same full expression, and rejected where the collection outlives the statement. Declined: admitting the first, and rejecting the second everywhere.
+- **§39.4, §37.6, K6: the receiver of a query counts as an argument does (ruling; [#11616](https://github.com/s8lap/bezel-lang/issues/11616)).** `for var x in Make().Where(p) do` is rejected, and the array is bound first. A new clause, *Chained queries*, keeps `xs.Where(p).Select(f)` legal in a loop and in a declaration: a query operator takes over the unbound frame that is its receiver, and so does a `GetEnumerator()` call on an iterator's result. The sentence of §37.6 that a full expression includes the loop's `__source` is replaced. Deferred: temporaries of a `for` source that live as long as the loop.
+
+Moves and states:
+
+- **§39.2: the receiver counts in the same-call rule (ruling; [#11617](https://github.com/s8lap/bezel-lang/issues/11617)).** `x.Eat(move x)` and `x.Child().Eat(move x)` are rejected, and so are `x.Next := x;`, `x.Next := Wrap(move x);` and `x.F!.F := move x.F;`. A move-only receiver counts, and a copyable one does not. Declined: counting the arguments in parentheses only.
+- **§36.3, §19.3: the state match covers pattern bindings, loop variables and caught exceptions (ruling; [#11618](https://github.com/s8lap/bezel-lang/issues/11618)).** An owned value may not be assigned to one that is a borrow. Declined: letting the binding adopt the value, and forbidding every assignment.
+- **§38.1: an expression body is a `return` for the marker rule (ruling; [#11621](https://github.com/s8lap/bezel-lang/issues/11621)).** `=> move x` under an `owned` return is a spelling error, and `=> x` is the form. Taking a value out of a field, `=> move _child;`, is not affected. Declined: an exception for expression bodies.
+- **§39.2: a list walk that hands on a node is rejected as intended (ruling; [#11619](https://github.com/s8lap/bezel-lang/issues/11619)).** The section shows the walk and two remedies: store over the node, or take it out in a method of its own. Declined: telling the places of one iteration from those of another.
+- **§39.3: a null test and a `move` count as a read of a disposed field (ruling; [#11622](https://github.com/s8lap/bezel-lang/issues/11622)).** The disposal does not empty the field. Declined: admitting them.
+- **§41.1: a borrow read from a borrowing collection is checked against the collection (ruling; [#11623](https://github.com/s8lap/bezel-lang/issues/11623)).** The section now agrees with §36.4, and says that a store freezes nothing. Deferred: counting a use of the collection as a use of the borrows it holds.
+
+Declarations:
+
+- **§12.9: a `ref` parameter is an input and an output position (ruling; [#11612](https://github.com/s8lap/bezel-lang/issues/11612)).** Neither an `in` nor an `out` parameter may stand there, nor at a `ref` slot of a function type. Before, a `Dog` variable could end up holding an `Animal`. Declined: input only.
+- **§13.7: the visibility rule covers everything a declaration shows (ruling; [#11613](https://github.com/s8lap/bezel-lang/issues/11613)).** New in the text are the payload fields of a choice, the interfaces that a record, an enum, a choice or an interface lists, the type arguments written there, and the constraints of a generic type. Local types are left out. Declined: the shorter list.
+- **§23.3: an accessor body written `;` belongs to interfaces and `abstract` members (ruling; [#11434](https://github.com/s8lap/bezel-lang/issues/11434)).** Elsewhere it is a compile error. The section's `OwningArray<T>` example showed the library's own declaration and is replaced by a class that a program can write. The standard library document says that the form is a shorthand there. Declined: reading `get; set;` as an auto-property.
+
+**Classification.** Kernel: K3.3 and K6 clause 5 name a frame that another query or enumerator takes over, and K5 clause 5 names the receiver and the holder of an assignment target. No axiom changes. Body-locality: all rulings are local. The ruling on §12.9 closes a hole in type safety, and those on §36.3 and §39.2 close leaks, except the one through a local borrow that §39.2 names.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §9.7, §12.9, §13.7, §15.4, §19.3, §23.3, §36.3, §37.6, §38.1, §39.2, §39.3, §39.4, §41.1, Appendix C.1, C.2 and F (K3, K5 and K6). Rationale §5.24, §8.6 and §10.4.3. The conventions table of the standard library document. The code-generation reference. Fourteen rows in the decline index.
+
+**Migration.**
+
+  Newly rejected: an `in` or `out` parameter at a `ref` position (remove the marker); an internal type in a payload field of a `public` choice, or in the interface arguments or constraints of a `public` type (write `public` on it); a property of a concrete class whose accessors are written `get; set;` (write `property P: int;`, or give the accessors bodies); `x.F!.F := move x.F;`; and a call on a move-only receiver that also consumes it, `c.Eat(move c)`.
+
+  Newly admitted: a record or choice built from a nested record or a span over named sources.
+
+  Rejected by the text before and after, and accepted by the prerelease: a query, a task or an enumerator of a temporary receiver that is bound, looped over, stored or returned (`using var all := Make();` first), such as `return new Array<int>().GetEnumerator();`; a record or a borrowing literal built from a fresh value in an argument; an owned value assigned to a pattern binding or a loop variable; `x.Eat(move x)`, `x.Next := x;` and `x.Next := Wrap(move x);`; `=> move x` in a method or a lambda (write `=> x`); and a null test or a `move` of a field after its disposal (assign `null` to the field first).
+
+  Implementation, measured on the prerelease `r48-25714df8`: it follows none of the new rejections except an `out` parameter at a `ref` parameter and a `public` interface that extends an internal one, and it still refuses the nested record of #11615. Five programs that are legal run with a wrong disposal: a temporary that a literal argument or a finished query borrows from is not disposed (`s15_4_7951`, `s39_4_7953`), an owning literal in an argument is disposed at the end of the scope (`s15_4_7953`), a loop variable's old value is not disposed when an owned value is assigned to it (`s36_3_7952`), and an `owned` parameter of a method with an expression body is not disposed (`s39_2_7955`, `s39_2_7961`).
+
+  Compiler tests to change with the implementation: `call_arg_move_test`, `generic_owned_type_param_return_string_11005_test` and `move_iter_format_field_bare_take_7977_test` write `=> move x`; `new_on_choice_rejected_4163` has a `public` choice over an internal class; `owned_local_lambda_body_escape_3727_test` builds a choice from a fresh exception over a plain payload. These loop over, bind or return a frame of a temporary receiver: `fresh_receiver_deferred_iterator_dispose_2261_test`, `fresh_receiver_deferred_activation_dispose_3377_test`, `must_use_warning_text_4735_test`, `ienumerable_count_length_member_reject_6389_test`, `deferred_activation_capture_1818_test`, `unit_receiver_member_surface_3391_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`. The list comes from a text search, so there may be more.
+
+  Rule corpus: 61 new cases, numbered from 7950 in the sections 9.7, 12.9, 13.7, 15.4, 19.3, 23.3, 36.3, 38.1, 39.2, 39.3, 39.4 and 41.1. One case changes its verdict: `s9_7_7804` now runs. These keep their verdict and are rewritten, because they looped over or returned a frame of a temporary array: `s29_2_9811`, `s11_2_0163`, `s11_2_6104`, `s11_2_6106` and `s22_6_9936`–`9940`. Requoted: `s13_7_7806`–`7808`, `s39_4_0001` and `s39_4_0002`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.380 changelog (v0.379 → v0.380)
+
+**A query takes over the fresh value it is called on (2026-12-27).** This revision graduates [proposal 0226](proposals/0226-queries-over-fresh-values.md). `for var w in line.Split(' ').Where(p) do` is legal.
+
+- **§39.4: *Queries over a fresh value* replaces *Chained queries* ([#11616](https://github.com/s8lap/bezel-lang/issues/11616)).** v0.379 let a query take over another query that it is called on. Now a query operator, and a call that gives an enumerator, take over any fresh value that is their receiver: a collection, an object of a user's class, a query, or an iterable that a call returns. The result holds the value and disposes it with itself, so no temporary lives longer than its expression.
+- **§39.4: the elements.** The result stands for the collection or the object that it holds. A borrow of an element stays valid as long as the query does, and a copy of the elements is judged as a copy from the collection is (§15.4, §41.1). A copy into a collection that is taken over is judged where the query lands.
+- **§39.4: the limit.** Where the elements are references or values that hold borrows, a query that holds a collection or an object does not leave the body. The receiving side could not see that the elements may end with the query. A borrowing collection that the expression itself makes is an exception, as in `return new Array<Item>(0).GetEnumerator();`.
+- **§39.4, §40.2: what the held value carries.** The sources that a held collection or object carries are read by §40.2. This is the first verdict that section decides, and its *Staging* paragraph says so.
+- **§39.4: what stays rejected.** A fresh value that borrows from another temporary, a query in an argument, `Drain()` on a fresh collection, a user's iterator method on a fresh object, and a field read from one. The section names `for var x in new Src().Rows() do` as its example of a rejected loop.
+
+**Classification.** Kernel: K3.3 and K6 name any unbound owned temporary that a query or an enumerator takes over, where they named an iterable frame. No axiom changes, and K8 is untouched. Body-locality: the rule reads the expression and the declared types.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §15.4, §36.6, §37.6, §39.4, §40.2, §41.1, Appendix C.1 and F (K3 and K6). Standard library §5. Rationale §5.24. The code-generation reference. Guide 01 §6 and Guide 05 §4. In the decline index, one row moved from `rejected` to `retired`. Proposal 0226 added four rows when it was accepted.
+
+**Migration.**
+
+  Newly rejected: nothing that v0.379 admits.
+
+  Newly admitted: a query or an enumerator of a fresh value that is looped over or bound, `for var x in Make().Where(p) do`, `using var q := Make().Where(p);` and `using var e := Make().GetEnumerator();`; and one that is returned, stored or passed on within the limit above, such as `return File.ReadAllLines(path).Where(p);` and `return new Array<int>(0).GetEnumerator();`.
+
+  Changed order: a value that a query holds is disposed with the query. In `Make().Where(new Limit(3).Check).Count()` the array now ends before the `Limit`, and ended after it. No other disposal in an accepted program moves.
+
+  Implementation, measured on the prerelease `r48-25714df8`: it compiles and runs the forms named above, and refuses `Make().GetOwningEnumerator()` over an `OwningArray`. It does not dispose the elements of an owning collection that a query or an enumerator holds (`s39_4_7950`, `s39_4_7952`, `s39_4_7953`, `s39_4_7958`, `s39_4_7963`, `s39_4_7964`, `s39_4_7979`). It disposes an object of a user's class that a query holds before the loop starts, so the loop of `s39_4_7983` finds nothing. Of the forms that this section rejects, it rejects two, `s39_4_7987` and `s41_1_7970`.
+
+  Compiler tests: of the tests that v0.379 lists for a frame of a temporary receiver, these are legal again: `ienumerable_count_length_member_reject_6389_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `user_enumerator_delegating_wrapper_6343_test`, `overload_decidable_user_class_conformance_10830_test`, `pure_dispatch_rule1_10792_test`, `builtin_collection_iface_abstract_member_10639_test` and `constraint_bound_member_overload_order_10847_test`.
+
+  Rule corpus: 30 new cases, `s39_4_7960`–`7969`, `s39_4_7971`–`7989` and `s41_1_7970`. Three change their verdict from rejected to accepted: `s39_4_7950`, `s39_4_7952` and `s39_4_7958`. Requoted: `s15_4_0031`, `s28_3_11_9505`, `s28_11_0019`, `s28_11_0020`, `s28_11_0024`, `s39_4_0001`, `s39_4_0002`, `s39_4_7951`, `s39_4_7954` and `s39_4_7957`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.381 changelog (v0.380 → v0.381)
+
+**An enumerator is a separate object, and a copy of a fresh array that may own its elements is rejected (2026-12-27).** This revision graduates [proposal 0227](proposals/0227-no-self-returning-enumerator.md) and carries one ruling.
+
+- **§29.1: `GetEnumerator()` may not return `this` ([proposal 0227](proposals/0227-no-self-returning-enumerator.md)).** A class that implements both `IEnumerable<T>` and `IEnumerator<T>` could do so, and axiom A15 recorded the exception. The loop then disposed an object that its caller still held. A cursor class or a `yield return` body replaces the form, and the section has an example. Axiom A15 is retired, and §29.2, §36.5 and §36.6 lose the exception. Declined: a warning in place of the error, and a loop that skips the disposal when the two objects are one.
+- **§36.6: a `new` expression is in the list of what a body may return as an enumerator, an iterable or a task.** It was admitted before by the general clause and was not named.
+- **§15.4, §41.1: elements that a fresh collection may own (ruling; [#11624](https://github.com/s8lap/bezel-lang/issues/11624)).** An array that a call returns can own its elements as nodes of a literal, as `Rows(): owned Array<Array<int>> => [[1, 2], [3]]` does. §15.4 said that the reads of such an array are sourced where its elements came from, which is not true of a node. Now what is read from the array is sourced at the array, where the element, key or value type is an interface or a trivial-dispose class. A collection that a copy or a standard collection's constructor makes in the expression is not affected; a user's collection class may store a literal in its constructor, so its constructor call counts as a call, and §39.4 reads such a call in the same way when a query over it leaves the body. The rule covers copies through spans too, and §15.4, §41.1, Appendix C.1 and K8.4 name `CopyFrom` and `CopyTo` beside `AddRange` and `UnionWith`. §41.1 also names the `owned` argument among the places where a copy of a fresh temporary's elements is rejected, as §15.4 does for a literal. Declined: a trust clause, and a copy that takes the nodes over.
+
+**Classification.** Kernel: axiom A15 is retired, so ten axioms and five tombstones remain. K6.3 loses its one exception. The ruling is a derivation (K1, K8.4): a node is owned by whatever owns its literal, and a borrow of it ends with that owner. Body-locality: both rules read the expression and the declared types.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §15.4, §29.1, §29.2, §36.5, §36.6, §39.4, §41.1, Appendix C.1 and F (K6, K8 and the register). Stdlib §4 (the store positions, and a comment in §4.10). Rationale §5.26 and §5.28.6. The code-generation reference. In the decline index, one row changed from `deferred` to `rejected`, one gives a new reason, and five are new.
+
+**Migration.**
+
+  Newly rejected: `return this;` in `GetEnumerator()` (return `new Cursor(this)`, or give the elements with `yield return`); and a copy that outlives a fresh collection which may own its elements, `ws.AddRange(Rows())`, `var a := Rows().ToArray();` and `return Rows().Sorted(c);` (write `using var rows := Rows();` first; to return the elements sorted, bind the array with `var`, call `rows.Sort(c)` and return it). The second rule also reaches an array that only borrows its elements, since the signature does not tell the two apart.
+
+  Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: it rejects `return this;` where the member is declared `owned IEnumerator<T>`, and accepts it where the marker is left out (`s29_1_7990`). It accepts every form that the second rule rejects. Both replacements of §29.1 run, except a direct loop over a class whose own `GetEnumerator()` has a `yield return` body ([#11627](https://github.com/s8lap/bezel-lang/issues/11627)). It also accepts a loop over a class that does not implement `IEnumerable<T>` ([#11626](https://github.com/s8lap/bezel-lang/issues/11626)), so a class can keep the old form, until that is fixed, by leaving the interface out and declaring its own type as the return type.
+
+  Compiler tests to change with the implementation of §29.1 ([#11628](https://github.com/s8lap/bezel-lang/issues/11628)): `expression_body_slot_enumerable_wrap_6399_test`, `for_in_block_getter_field_lend_6447_test`, `for_in_getter_proven_lend_hops_6447_test`, `for_in_property_read_is_a_lend_6397_test`, `forin_delegating_enumerator_slot_disposal_6372_test`, `forin_fresh_self_source_disposal_6378_test`, `forin_selfenumerator_subclass_double_free_6376_test`, `get_enumerator_property_read_is_a_lend_6387_test`, `iface_ienumerable_poly_for_1779_test`, `imported_enumerator_wrapper_family_6379_test`, `interface_head_unwrapped_user_class_disposal_2975_test`, `iter_concrete_manual_getenumerator_2388_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `iter_selfreturning_wrap_2384_test`, `iter_temp_source_reclaim_2424_test`, `iter_wrapdispose_reclaim_2389_test`, `iterable_interface_head_stored_view_exclusion_3295_test`, `user_class_forin_delegating_enumerator_6361_test`, `user_enumerator_ad_family_subclass_6375_test`, `user_enumerator_delegating_wrapper_6343_test`, `user_getenumerator_return_decline_6326_test`, `wrap_clone_disposes_foreign_source_6382_test`, `wrap_property_read_is_a_lend_6387_test`, `wrap_property_read_is_a_lend_siblings_6387_test` and `wrap_user_class_argument_frame_leak_6406_test`. Some of them test the form itself, and the others use it as a convenient sequence. For the second rule a text search found no compiler test that needs a change.
+
+  Rule corpus: 37 new cases, `s15_4_7990`–`7999`, `s29_1_7990`–`7998`, `s36_6_7990`, `s39_4_8020`, `s41_1_7990`–`7999` and `s41_1_8000`–`8005`. One case changes its verdict from accepted to rejected, `s29_1_0005`, and its baseline row is `pass`. `s28_9_4702`–`4711` use a cursor class and keep their output. Requoted: `s15_4_0033`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

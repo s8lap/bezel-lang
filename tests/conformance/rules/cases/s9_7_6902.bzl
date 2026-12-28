@@ -12,7 +12,7 @@
 //! notes: A string a record reads from a collection is a runtime-managed value, so the
 //!   record outlives the collection and the source it was read from.
 module Conf;
-record E(Name: string, N: int);
+public record E(Name: string, N: int);
 public class Reg
   private owned _names: Array<string> := new Array<string>();
   public method Put(s: string) this._names.Add(s); end Put;

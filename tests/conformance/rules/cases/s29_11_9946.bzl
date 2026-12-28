@@ -9,7 +9,7 @@
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_for_body_remedy_adopting, its unremedied form). The warning twin of s29_11_9940 and s29_11_9944: the same yield shape with an owned initializer is adopting, so the accessor draws the warning (the element is disposed on `First`'s return).
 module Conf;
 
-class Probe
+public class Probe
   public readonly property Id: int;
 
   public constructor(id: int)

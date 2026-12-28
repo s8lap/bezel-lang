@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.5
 //! title: a null-conditional Remove over an ICollection yields bool? and removes the first equal element
-//! rule: The result type is always nullable:
+//! rule: The result type is always nullable
 //! cites: 7.5, stdlib 4.1
 //! expect: run
 //! output: True 2

@@ -11,7 +11,7 @@
 //! notes: A string a record reads from a collection is a runtime-managed value, so the
 //!   record outlives the collection and the source it was read from.
 module Conf;
-record E(Name: string, N: int);
+public record E(Name: string, N: int);
 public class Program
   public static method Wrap(f: Array<string>, i: int): E
     return new E(f[0], i);

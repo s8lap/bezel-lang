@@ -11,7 +11,7 @@
 //! notes: Pins #8964's fix-forward: the inner record's component stored via a parameter must
 //!   keep its cell alive.
 module Conf;
-record In(f: () -> int);
+public record In(f: () -> int);
 record Out(i: In, n: int);
 public class Program
   public static method Pull(i: In, fs: Array<() -> int>): int
