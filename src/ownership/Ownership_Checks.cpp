@@ -20286,88 +20286,25 @@ bool MethodOwnership::mayCarryBorrowInSlot(const sema::TypeRef* type) const {
                     isBorrowBearingChoice(type));
 }
 
-bool MethodOwnership::holdsNoElement(const sema::Symbol* sym) {
-    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
-    const std::string_view head =
-        local ? builtinCollectionHead(local->declType) : std::string_view{};
-    if (isBorrowingFamilyCollectionHead(head)) return true;
-    return !head.empty() && !local->declType->genericArgs.empty() &&
-           !builtinCollectionHead(local->declType->genericArgs.back()).empty();
-}
-
-const ast::Expr* MethodOwnership::borrowingCollectionReadFrom(
-    const ast::Expr& element) const {
-    const ast::Expr* read = lookThroughForceUnwrap(&element);
-    const ast::Expr* from = nullptr;
-    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(read)) {
-        from = index->target.get();
-    } else if (const auto* call = dynamic_cast<const ast::CallExpr*>(read)) {
-        // `First()`, `Pop()`, `Find(p)`: no argument that could be the result.
-        const auto* callee =
-            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-        const bool lendsArgument = std::any_of(
-            call->args.begin(), call->args.end(), [&](const auto& arg) {
-                const sema::TypeRef* type =
-                    arg.value ? ctx_.exprType(*arg.value) : nullptr;
-                if (type && type->kind == sema::TypeRef::Kind::Function)
-                    type = type->funcReturn;
-                return !type || type->kind != sema::TypeRef::Kind::Primitive;
-            });
-        if (callee && !ctx_.exprSymbol(*callee) && !lendsArgument)
-            from = callee->target.get();
-    }
-    if (!from || !builtinCollectionHead(ctx_.exprType(element)).empty())
-        return nullptr;
-    from = lookThroughForceUnwrap(from);
-    return isBorrowingFamilyCollectionHead(
-               builtinCollectionHead(ctx_.exprType(*from)))
-               ? from
-               : nullptr;
-}
-
 void MethodOwnership::collectElementSources(const ast::Expr& element,
                                             std::vector<sema::Symbol*>& out) {
-    // "The collection is a transit point, not a source": what is read out of a
-    // borrowing collection borrows what was stored in that one. The holder of the
-    // collection, one that owns it included, is no source of its elements.
-    if (const ast::Expr* from = borrowingCollectionReadFrom(element)) {
-        std::unordered_set<const sema::Symbol*> seen;
-        std::vector<sema::Symbol*> transit;
-        const auto addStoredOf = [&](sema::Symbol* collection) {
-            if (!seen.insert(collection).second) return;
-            const auto held = states_.find(collection);
-            if (held == states_.end()) return;
-            for (sema::Symbol* source : held->second.storedSources)
-                (holdsNoElement(source) ? transit : out).push_back(source);
-        };
-        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(from))
-            addStoredOf(ctx_.exprSymbol(*id));
-        for (sema::Symbol* source : borrowSourcesForExpr(*from).all)
-            transit.push_back(source);
-        while (!transit.empty()) {
-            sema::Symbol* const collection = transit.back();
-            transit.pop_back();
-            addStoredOf(collection);
-        }
+    // An element of a borrowing collection inside another one: what that
+    // collection borrows is not tracked, and the outer one does not own it.
+    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(
+            lookThroughForceUnwrap(&element));
+        read && read->target &&
+        !dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(read->target.get())) &&
+        isBorrowingFamilyCollectionHead(
+            builtinCollectionHead(ctx_.exprType(*read->target))))
         return;
-    }
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
             lookThroughForceUnwrap(&element)))
         if (const auto* var =
-                dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id))) {
-            // `var x := bucket[0];` holds what the read does.
-            // LOCALDECL-ONLY: a `const` binds a value (§21.1)
-            if (const auto* decl = dynamic_cast<const ast::LocalDecl*>(var->decl);
-                decl && decl->initializer &&
-                !scopedAssignedSyms_.count(ctx_.exprSymbol(*id)) &&
-                borrowingCollectionReadFrom(*decl->initializer)) {
-                collectElementSources(*decl->initializer, out);
-                return;
-            }
+                dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
             if (const auto* loop = dynamic_cast<const ast::ForStmt*>(var->decl);
                 loop && loop->iterable)
                 collectStoredSources(*loop->iterable, out, true);
-        }
     BorrowSources sources = borrowSourcesForExpr(element);
     if (sema::Symbol* carried = carriedBorrowSourceOfValueExpr(element))
         sources.all.push_back(carried);
@@ -20430,7 +20367,6 @@ void MethodOwnership::collectStoredSources(const ast::Expr& value,
                                           return mayCarryBorrowInSlot(arg);
                                       }))
                 return;
-            const std::ptrdiff_t before = std::ssize(out);
             if (const auto* callee = dynamic_cast<const ast::MemberAccessExpr*>(
                     call->callee.get());
                 callee && callee->target)
@@ -20438,14 +20374,6 @@ void MethodOwnership::collectStoredSources(const ast::Expr& value,
             for (const ast::CallArgument& arg : call->args)
                 if (arg.value && arg.modifier.empty())
                     collectStoredSources(*arg.value, out, true);
-            // `SelectMany` reads objects out of the collections that were
-            // stored, and those are transit points too.
-            const sema::TypeRef* yields = type->genericArgs.back();
-            if (yields && yields->declaration &&
-                yields->declaration->kind == ast::TypeDeclKind::Class)
-                out.erase(std::remove_if(out.begin() + before, out.end(),
-                                         holdsNoElement),
-                          out.end());
         } else if (const auto* built = dynamic_cast<const ast::NewExpr*>(&arm)) {
             // `Array<T>(size, fill)`, `Set<T>(items)`, `OwningBuffer<T>(size,
             // init)` over a value type: §41.1's *Value-copy members*, shape (i).

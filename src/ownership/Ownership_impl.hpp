@@ -7170,12 +7170,6 @@ private:
     bool isEnumeratorOwnedLoopVariable(const sema::Symbol* sym) const;
     void collectElementSources(const ast::Expr& element,
                                std::vector<sema::Symbol*>& out);
-    // Whether `sym` is a collection that owns no object: one that borrows its
-    // elements, or one whose elements are collections.
-    static bool holdsNoElement(const sema::Symbol* sym);
-    // The borrowing collection that `element` is read out of, or null: `c[i]`,
-    // `c.First()`. A read that is a collection itself is none.
-    const ast::Expr* borrowingCollectionReadFrom(const ast::Expr& element) const;
     bool mayCarryBorrowInSlot(const sema::TypeRef* type) const;
     void noteStoredValues(sema::LocalSymbol* local, const ast::Expr& value);
     void noteStoredValues(const ast::AssignmentStmt& as);

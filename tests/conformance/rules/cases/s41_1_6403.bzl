@@ -1,14 +1,13 @@
 //! case: s41_1_6403
 //! doc: spec
 //! section: 41.1
-//! title: a local that names an element of a borrowing collection does not borrow from that
+//! title: a local that names an element of a borrowing collection may not outlive that
 //!   collection
-//! rule: A borrowing collection is a transit point, not a source: an element read from it borrows
-//!   from the original holders
+//! rule: the borrow may not outlive the collection that it was read from
 //! cites: 41.1, 39.1
-//! expect: run
-//! output: 1
-//!   3
+//! expect: reject
+//! diagnostic: borrow
+//! issue: 11623
 module Conf;
 
 public class Item
