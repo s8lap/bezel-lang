@@ -9670,7 +9670,7 @@ A choice body may declare, after the case list, exactly what an enum body may ([
 
 A choice has no user constructors, instance fields, or storage-backed properties by design: a choice's construction is case selection — a user constructor would have to pick a case, which the qualified case form already spells — and independent instance storage alongside the payload union would make every value part-product-part-sum, destroying the one-active-case invariant that exhaustiveness and disposal both lean on.
 
-A `static` method takes the place of a constructor:
+A choice with a property, an instance method, and a `static` method that computes the payloads of a case:
 
 ```bezel
 public choice Shape
@@ -9717,7 +9717,7 @@ end ParsePercent;
 public method CachedOutcome(): FetchOutcome => NotModified;   // bare payload-free case value
 ```
 
-Everywhere else the case is written with its type:
+In every other expression position, a construction names the type:
 
 ```bezel
 var a := FetchOutcome.NotModified;
@@ -9784,7 +9784,7 @@ var t2 := t;                               // a copy: both borrow `conn` and may
 var u := Target.Local(new Connection("x"));  // ERROR: the payload would borrow from a temporary
 
 var o := client.Fetch(url);
-var o2 := o;                               // a move: `o` may not be used any more
+var o2 := o;                               // a move: `o` may not be read until it is reassigned
 o2 := FetchOutcome.NotModified;            // disposes the Response, if `o2` held one
 ```
 
@@ -10048,7 +10048,7 @@ var a := Slot<int>.Full(5);                             // value-like at `int`
 var b := a;                                             // a copy
 
 var c := Slot<Connection>.Full(new Connection("db"));   // owning at `Connection`
-var d := c;                                             // a move: `c` may not be used any more
+var d := c;                                             // a move: `c` may not be read until it is reassigned
 ```
 
 Method bodies of a generic choice type-check once, against `this`-as-borrow ([§35.2](#sec-choice-members)), so their checking is classification-independent; classification-dependent admissibility rules — boxing conversions, sendability, equality, conformance conversion, [§19.3](#sec-patterns)'s write-point rule for a move-only payload binding of a type-parameter payload, [§22.3](#sec-ref-and-out-argument-locations)'s owned-state bound at a `ref` or `out` argument naming a location whose declared type is or contains a type parameter, [§9.4](#sec-value-receivers-are-borrows)'s rejection of an `async` or iterator member call on a move-only receiver, and its call bound on a closure over a move-only `this` — are enforced at the instantiation or use site with [§3.6](#sec-derived-type-properties) rule 2's diagnostics. Rendering is not among them: where an instantiation is not auto-hashable and the choice declares no `ToString`, a generic body that renders an operand typed by the choice at type arguments that are or contain a type parameter in scope renders the instantiated type's qualified name ([§8.5](#sec-tostring)). (The compiler-provided members of stdlib `Result<T, E>` are outside this check-once discipline — their bodies exist only where the members are admissible; [§35.2](#sec-choice-members)'s `this`-as-borrow rule is unchanged for them.)

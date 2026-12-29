@@ -17407,6 +17407,6 @@ Declarations:
 
   Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws that diagnostic.
 
-  Rule corpus: no change to a case. The coverage matrix is regenerated where the revision number requires it.
+  Rule corpus: no change to a case. The coverage matrix is regenerated: its counts for §35.4, §35.6 and §35.11 rise, because comments in the new examples contain phrases that it counts.
 
   Doc-example corpus: not regenerated (#1380).
