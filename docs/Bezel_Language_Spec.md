@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.381 — December 2026**
+**Version 0.382 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -9615,7 +9615,7 @@ end BankAccount;
 <a id="sec-choices"></a>
 ## 35. Choices
 
-A choice is a closed nominal sum: a value type whose values are drawn from a fixed, named set of cases, where each case may carry a positional payload. Conceptually it sits between enums (closed, named, no payloads) and records (field products, no case discrimination). Construction is qualified (`FetchOutcome.Failed(504, "upstream timeout")`) — or bare in a declared-result position ([§35.3](#sec-choice-construction)); consumption is `case` with positional destructuring and full static exhaustiveness ([§19.6](#sec-exhaustiveness) — no `_` arm needed when every case is covered). (the section is numbered here to preserve every existing section number and anchor — its conceptual home in the [§3.1](#sec-type-kinds) kind ordering is between enums and classes.)
+A choice is a closed nominal sum: a value type whose values are drawn from a fixed, named set of cases, where each case may carry a positional payload. Conceptually it sits between enums (closed, named, no payloads) and records (field products, no case discrimination). Construction is qualified (`FetchOutcome.Failed(504, "upstream timeout")`) — or bare in a declared-result position ([§35.3](#sec-choice-construction)); consumption is `case` with positional destructuring and full static exhaustiveness ([§19.6](#sec-exhaustiveness) — no `_` arm needed when every case is covered).
 
 ```bezel
 public choice FetchOutcome
@@ -9637,6 +9637,30 @@ Each value of a choice type has exactly one active case at a time; the active ca
 
 A choice payload field may not, directly or transitively through value-typed components (record fields, inline-array elements, other choices' payloads), have the declaring choice's own type: a value type cannot contain itself. Recursive sums are expressed with a class node in the cycle (an `owned` class payload whose class holds the nested choice), exactly as recursive records are.
 
+```bezel
+public choice Expr
+  Number(value: int),
+  Sum(owned parts: ExprPair);              // `Sum(left: Expr, right: Expr)` is an error: Expr would contain itself
+
+  public method Eval(): int => (case this of
+    Number(var n) => n,
+    Sum(var p)    => p.Left.Eval() + p.Right.Eval());
+end Expr;
+
+public class ExprPair
+  public readonly Left: Expr;
+  public readonly Right: Expr;
+
+  public constructor(left: Expr, right: Expr)
+    Left := left;
+    Right := right;
+  end constructor;
+end ExprPair;
+
+using var e := Expr.Sum(new ExprPair(Expr.Number(2), Expr.Number(3)));
+Console.WriteLine(e.Eval());               // 5
+```
+
 The `owned` payload marker's admissibility follows [§36.2](#sec-where-the-owned-modifier-can-appear)'s type requirement verbatim: admissible on class types, interface types, and bare type parameters; admitted-but-redundant on move-only value types; a compile error on any other type. For a bare type parameter payload the marker follows §36.2's per-instantiation erasure — the payload slot is owned at class and interface substitutions and the marker is erased at value and runtime-managed substitutions. Case-payload position is among §36.2's admissible positions.
 
 <a id="sec-choice-members"></a>
@@ -9645,6 +9669,27 @@ The `owned` payload marker's admissibility follows [§36.2](#sec-where-the-owned
 A choice body may declare, after the case list, exactly what an enum body may ([§10.4](#sec-methods-properties-static-members)'s exhaustive list; the grammar admits A.4's full `Member` on a choice body and this list rejects the rest): instance methods, expression-bodied read-only instance properties, static methods, `static readonly` fields (including `static owned readonly`), `const` members, and operator overloads. `this` in a choice instance method is a borrow of the receiver value — [§9.4](#sec-value-receivers-are-borrows)'s general value-receiver rule, which choices satisfy by construction: no assignable instance storage exists, so its store rejection is vacuous here; owned-consuming operations through `this` are rejected — the same reasoning as [§19.3](#sec-patterns)'s move-only scrutinee rule (a method invocation must not silently consume its receiver), and for a generic choice this keeps method-body checking independent of the instantiation's classification ([§35.11](#sec-choice-generics)). Choice members take the value kinds' dispatch-modifier rule ([§9.2](#sec-record-dispatch-modifiers), *Dispatch modifiers on value kinds*) — statically dispatched, `override` admitted exactly where [§10.5](#sec-restrictions) admits it on an enum — `Equals` taking the choice's own type, `GetHashCode()` and `ToString()`, and rejected on any other signature of those names — and an `Equals` taking `Object?` or `Object` rejected in either spelling, at every classification, as §10.5 rejects it on an enum, the `Object`-virtual surface spelled `override` or plain, and the three names reserved against a `static` member, a `const` or a nested type as [§9.2](#sec-record-dispatch-modifiers) states — and §10.5's `Equals`/`GetHashCode`/`ToString` replacement rule carries over for the boxable classifications (a declared `Equals` or `GetHashCode` also takes a value-like choice out of the auto-hashable set, [§35.7](#sec-choice-equality)). That clause scopes replacement, not declarability: a choice of any classification — owning and borrow-bearing included — may declare plain `Equals(other: C): bool` and `GetHashCode(): int` members, statically dispatched like every choice method; on a non-boxable classification they replace nothing, no box existing to dispatch `Object`'s virtuals through, and are reachable by static dispatch only. [§25.2](#sec-operator-overloading-restrictions)'s co-declaration obligation is therefore declarable on every classification; the operand and `Equals(T)`-parameter positions of a move-only choice bind borrows ([§25.2](#sec-operator-overloading-restrictions)). At an owning classification `this` borrows the receiver's storage in place, and an `async` or iterator member is not callable on the receiver ([§9.4](#sec-value-receivers-are-borrows) *Move-only receivers*); a borrowing match over `this` binds a move-only payload under [§19.3](#sec-patterns)'s write-point rule.
 
 A choice has no user constructors, instance fields, or storage-backed properties by design: a choice's construction is case selection — a user constructor would have to pick a case, which the qualified case form already spells — and independent instance storage alongside the payload union would make every value part-product-part-sum, destroying the one-active-case invariant that exhaustiveness and disposal both lean on.
+
+A `static` method takes the place of a constructor:
+
+```bezel
+public choice Shape
+  Circle(radius: int),
+  Rectangle(width: int, height: int),
+  Empty;
+
+  public property IsEmpty: bool => this = Shape.Empty;
+
+  public method Area(): double => (case this of
+    Circle(var r)           => Math.Pi * r * r,
+    Rectangle(var w, var h) => double(w * h),
+    Empty                   => 0.0);
+
+  public static method Square(side: int): Shape => Rectangle(side, side);
+end Shape;
+
+var area := Shape.Square(3).Area();        // 9.0
+```
 
 **Compiler-provided per-instantiation members.** The standard library's `Result<T, E>` (stdlib [§2.20](Bezel_Standard_Library.md#sec-result)) carries four conditionally-admitted members ([§14.2](#sec-conditionally-admitted-members)) — the value-payload combinators `Map`, `MapError`, `AndThen`, `UnwrapOr` — declared in its own listing and admissible only where the receiver instantiation and the member's result instantiation are both value-like ([§35.4](#sec-choice-classification) rule 3) — for `Map<U>`/`AndThen<U>` the result is `Result<U, E>`, for `MapError<F>` it is `Result<T, F>`, so a call whose inferred `U` or `F` would make the result instantiation borrow-bearing or owning is rejected exactly as a call on such a receiver is; the rejection lands at the use site under [§3.6](#sec-derived-type-properties) rule 2, the diagnostic naming the classification, the deciding payload, and the owning-match remedy ([§35.5](#sec-choice-matching)). These members stand outside [§35.11](#sec-choice-generics)'s once-and-classification-independent body discipline — their bodies are compiler-provided and exist only where the members are admissible — under [§14.2](#sec-conditionally-admitted-members) rule 1, whose compiler-known-standard-library footing is [§3.6](#sec-derived-type-properties)'s behavior-dispatch reservation together with the compiler-provided-conformance precedent of [§11.8](#sec-static-interface-members); a user-declared choice method cannot be conditioned on the instantiation's classification. A call to one of these members is an ordinary call: [§22.5](#sec-optional-parameters-and-named-arguments)'s argument-evaluation order governs it unchanged — every supplied argument expression is evaluated at the call site before the call, whichever case the receiver holds — and being compiler-provided grants no evaluation-order exemption.
 
@@ -9670,6 +9715,16 @@ public method ParsePercent(text: string): Result<int, string>
 end ParsePercent;
 
 public method CachedOutcome(): FetchOutcome => NotModified;   // bare payload-free case value
+```
+
+Everywhere else the case is written with its type:
+
+```bezel
+var a := FetchOutcome.NotModified;
+var b: FetchOutcome := NotModified;        // ERROR: a declaration is not a declared-result position
+var c := FetchOutcome.NotModified();       // ERROR: NotModified has no payload
+var d := Result<int, string>.Ok(5);
+var e := Result.Ok(5);                     // ERROR: the type arguments are missing
 ```
 
 Payload arguments bind to the case's payload fields as to a parameter list, and the `owned` payload marker has exactly an `owned` parameter's call-site semantics ([§22.3](#sec-parameter-modifiers), [§38.1](#sec-move-semantics-for-owned-locals)):
@@ -9699,6 +9754,39 @@ The choice classification is then:
 1. A choice is owning if any case has a payload field marked `owned` (a class, interface, or — at a class or interface instantiation — bare-type-parameter payload), or a payload field of a move-only value type ([§15.3](#sec-move-only-value-types) — an owning inline array or another owning choice, transitively).
 2. Otherwise, a choice is borrow-bearing if it holds borrows.
 3. Otherwise the choice is value-like: every payload is a value, a `string`, a runtime-managed type, or (transitively) a value-like record or choice. A value-like choice is an ordinary copyable value type.
+
+One choice of each kind, and what an assignment does to it:
+
+```bezel
+public choice Shape                        // value-like: every payload is a value
+  Circle(radius: int),
+  Rectangle(width: int, height: int),
+  Empty;
+end Shape;
+
+public choice Target                       // borrow-bearing: a class payload without `owned`
+  Local(conn: Connection),
+  Remote(address: string);
+end Target;
+
+public choice FetchOutcome                 // owning: an `owned` payload
+  Fetched(owned response: Response),
+  NotModified,
+  Failed(status: int, message: string);
+end FetchOutcome;
+
+var s := Shape.Circle(2);
+var s2 := s;                               // a copy: `s` and `s2` are independent
+
+using var conn := new Connection("db");
+var t := Target.Local(conn);
+var t2 := t;                               // a copy: both borrow `conn` and may not outlive it
+var u := Target.Local(new Connection("x"));  // ERROR: the payload would borrow from a temporary
+
+var o := client.Fetch(url);
+var o2 := o;                               // a move: `o` may not be used any more
+o2 := FetchOutcome.NotModified;            // disposes the Response, if `o2` held one
+```
 
 Payloads whose declared types are runtime-managed reference types (`string`, `Type`, function types) are classification-neutral — and neutral for holds-borrows — exactly as in [§9.7](#sec-records-and-disposal): such values have unbounded lifetime by construction. And exactly as there, it is the payload's declared type that is read: a payload declared `Object` or an interface type is borrow-carrying, so a choice with such a payload holds borrows and is borrow-bearing by rule 2 above — it never reaches rule 3, whose enumeration does not admit it in any case ([#3281](https://github.com/s8lap/bezel-lang/issues/3281)).
 
@@ -9792,6 +9880,22 @@ If no arm of an owning match selects: in statement position the construct comple
 - A payload case may not be matched bare: `Fetched` without parentheses is a compile error naming the arity — matching a payload while ignoring it is spelled visibly as `Fetched(_)`, the same explicitness §19.3 demands of record destructuring arity.
 - Payload-free case names are admissible members of `|` alternative lists (and count toward exhaustiveness, [§19.6](#sec-exhaustiveness)); payload-carrying case patterns are not, even in the all-discard form — they are destructurings, not constants ([§19.3](#sec-patterns)).
 
+```bezel
+public choice Layer
+  Filled(shape: Shape, name: string),
+  Outline(shape: Shape),
+  Hidden,
+  Locked;
+end Layer;
+
+case layer of
+  Filled(Circle(var r), _) => Console.WriteLine($"disc of radius {r}"),   // a nested pattern
+  Filled(name = var n)     => Console.WriteLine($"filled {n}"),           // a slot matched by name
+  Outline(_)               => Console.WriteLine("outline"),               // `Outline` alone is an error
+  Hidden | Locked          => ()                                          // payload-free cases as alternatives
+end;
+```
+
 <a id="sec-owning-match-traces"></a>
 #### Disposal traces (the four paths of an owning match)
 
@@ -9857,6 +9961,18 @@ Per [§3.6](#sec-derived-type-properties) rule 4, the new errors name the classi
 
 The static-proof rule for choice scrutinees is [§19.6](#sec-exhaustiveness)'s choice bullet: coverage is counted per case name, one level deep — a payload-free case by a constant-style pattern naming it (directly or in a `|` list), a payload case by a destructuring whose every slot is irrefutable. Guarded arms and refutable-slot arms contribute nothing to the static proof. Because the case set is closed by the declaration, exhaustiveness holds across module boundaries, and adding a case to a published choice is a source-breaking change for consumers exactly as adding a sealed leaf is.
 
+```bezel
+var name := (case shape of
+  Circle(_)       => "circle",
+  Rectangle(_, _) => "rectangle",
+  Empty           => "nothing");           // every case is covered: no `_` arm is needed
+
+var kind := (case shape of
+  Circle(0)       => "point",              // covers a radius of 0 only
+  Rectangle(_, _) => "rectangle",
+  Empty           => "nothing");           // WARNING: Circle is not covered; Circle(5) raises MatchFailureException
+```
+
 Generic choices need no per-instantiation machinery: for `case r of Ok(var v) => …, Error(var e) => … end` over a `Result<int, ParseError>` scrutinee, coverage is by case name — the bindings take the substituted payload types. Class-hierarchy sums put the discriminant in the runtime type, which is why generic-leaf coverage over a closed hierarchy is not statically proven and requires an irrefutable arm ([§19.6](#sec-exhaustiveness-generic-leaves)); a choice's discriminant is a name, and the problem does not arise — for a value-shaped generic sum a choice is the steered spelling, and none of §19.6's generic-hierarchy limitation applies to it. Nested refutable patterns (`Ok(0)`) are admitted syntactically and contribute nothing statically; a program wanting nested totality writes nested `case` constructs, which are proven exhaustive level by level.
 
 <a id="sec-choice-equality"></a>
@@ -9867,6 +9983,19 @@ A value-like choice is auto-hashable ([§3.6](#sec-derived-type-properties), the
 A choice that is not auto-hashable — any borrow-bearing or owning choice (class-typed payloads are outside the admissible-component rule, exactly as class-typed record fields are), any value-like choice with an inadmissible payload, and any choice declaring `Equals` or `GetHashCode` or carrying a homogeneous `=`/`<>` overload (the paragraph above) — draws [§9.2](#sec-body-records)'s use-site compile error on `=`, `<>`, direct `Equals`/`GetHashCode` calls, and — no default rendering being generated off the auto-hashable set either ([§8.5](#sec-tostring) carries the row) — a `ToString()` call at a statically-known receiver type, a choice-typed interpolation hole included; a boxed receiver's dispatched call cannot be rejected statically and renders the qualified type name, as a `T`-typed operand, an operand typed by a generic choice whose type arguments are or contain a type parameter (`Result<T, E>` in a generic body) and a component of a generated rendering do ([§8.5](#sec-tostring)). Each is drawn unless the author declares the member itself ([§9.2](#sec-body-records)'s per-member rule; for `=`/`<>`, the operators under [§25.2](#sec-operator-overloading-restrictions)'s co-declaration rule). Declaring the choice is fine; comparing it is the error, with the same remedies §9.2 names. The exemption for direct `Equals`/`GetHashCode` calls is keyed on the declared members, not on the operators: a choice that declares plain `Equals(other: C): bool` and/or `GetHashCode(): int` ([§35.2](#sec-choice-members)) admits the declared member's call on every classification, owning and borrow-bearing included — they resolve statically to the declared members, which is what §35.2's reachable by static dispatch only states. The exemption is therefore per member, its ground being per member: a choice declaring only `Equals(other: C): bool`, which [§8.3](#sec-equals-and-gethashcode)'s pairing leaves possible only on a choice owning at every instantiation, admits `.Equals(…)` and still draws the use-site error on `.GetHashCode()`, and conversely. No co-declared pair is required — [§25.2](#sec-operator-overloading-restrictions)'s co-declaration rule is keyed to operators, which this exemption explicitly is not. The `=`/`<>` half stays keyed on the operators, there being nothing for `a = b` to invoke without an overload ([§25.2](#sec-operator-overloading-restrictions)). Declaring the pair grants a call on every classification, and the hashable property ([§3.6](#sec-derived-type-properties)) only on a value-like choice (the last paragraph of this section): an owning or borrow-bearing choice does not thereby become hashable, and is no more usable as a hash-container key than before. A boxed receiver's `Equals` and `GetHashCode` are decided member by member, as [§9.2](#sec-body-records) decides a non-auto-hashable record's. Where the choice declares the member, the box reaches it: [§35.2](#sec-choice-members) carries [§10.5](#sec-restrictions)'s replacement rule to the boxable classifications in either spelling, so a declared `Equals(other: C)` fills the box's `Object` slot, and an argument that is not a boxed `C`, `null` included, compares unequal. Otherwise the box reaches the inherited `Object` member: `Equals` is reference equality of the two boxes, and `GetHashCode` is the box's identity hash, assigned as for a class instance ([§8.3](#sec-identity-hash-assignment)). No structural comparison or hash is synthesized for the boxed path. A `T`-typed operand is not a boxed receiver: its `Equals`, `GetHashCode`, `=` and `<>` uses are read at the substitution under [§9.2](#sec-equality-through-a-type-parameter)'s per-instantiation rule. (This follows the record precedent, not [§15.3](#sec-move-only-value-types)'s inline-array borrowing-equality precedent: reference equality smuggled inside a value type's `=` is virtually never the intended semantics — rationale [§9.6](Bezel_Design_Rationale.md#sec-choices-why-a-new-kind).)
 
 Value-like auto-hashable choices are hashable and usable as hash-container keys, as is a value-like choice outside auto-hashable that declares its own equality — `Equals(other: C)` with `GetHashCode`, with or without a homogeneous `=`/`<>` overload beside them ([§25.2](#sec-operator-overloading-restrictions) obliges the pair beside the overload) — on the strength of those members, which supply every member [§9.2](#sec-equality-through-a-type-parameter)'s three kinds reach: without that arm the language would oblige an author to declare an equality surface it then refused to use; the other classifications are not hashable, the pair declared or not ([§3.6](#sec-derived-type-properties)'s hashable row).
+
+```bezel
+var a := Shape.Circle(2);
+Console.WriteLine(a = Shape.Circle(2));    // True: the same case and equal payloads
+Console.WriteLine(a);                      // Shape.Circle(radius: 2)
+
+var seen: Set<Shape> := [a, Shape.Empty];
+Console.WriteLine(seen.Contains(Shape.Circle(2)));   // True
+
+var x := client.Fetch(url);
+var y := client.Fetch(url);
+if x = y then Skip(); end;                 // ERROR: FetchOutcome is owning and has no generated `=`
+```
 
 <a id="sec-choice-boxing"></a>
 ### 35.8 Boxing and interfaces
@@ -9886,6 +10015,14 @@ A choice may declare interface conformance (interfaces only, as for records — 
 
 `C?` is the ordinary nullable value type ([§7.2](#sec-nullable-value-types)): a `C?` scrutinee adds [§19.6](#sec-exhaustiveness)'s explicit-`null`-arm requirement on top of the choice clause; `?.`/`??`/narrowing compose as for any nullable; boxing strips the wrapper per [§8.6](#sec-boxing)'s nullable-value-type rule (for the boxable classifications).
 
+```bezel
+public method Describe(found: Shape?): string => (case found of
+  null            => "no shape",           // needed, because `found` is nullable
+  Circle(_)       => "circle",
+  Rectangle(_, _) => "rectangle",
+  Empty           => "empty shape");
+```
+
 For an owning `C`, the wrapper `C?` is itself move-only (it contains a move-only value), with two consequences: `null` assignment into an owned-state `C?` location is drop-on-overwrite — the displaced value's payloads are disposed ([§35.4](#sec-choice-classification)) — and `default(C?)` is a valid null move-only value, on the precedent of [§17.11](#sec-the-default-operator)'s owning-inline-array form. The polymorphic-null-state row of [§36.4](#sec-producers)'s producers table applies to `var x: C? := null;` unchanged.
 
 <a id="sec-choice-default-with"></a>
@@ -9900,6 +10037,19 @@ For an owning `C`, the wrapper `C?` is itself move-only (it contains a move-only
 ### 35.11 Generics
 
 A choice may declare type parameters and constraints, as records do; payload fields may use the parameters. Classification is evaluated per instantiation under [§3.6](#sec-derived-type-properties) rule 2, with the payload marker's meaning fixed by [§36.2](#sec-where-the-owned-modifier-can-appear)'s per-instantiation erasure: a choice with `Ok(owned value: T)` is value-like at `T = int` (marker erased, payload an admissible value) and owning at `T = Connection` (marker means owned). An unmarked bare-type-parameter payload is classification-neutral at a runtime-managed substitution and at a copyable value substitution that carries no borrow, a payload of a move-only value type at a move-only value substitution (so the choice is owning by [§35.4](#sec-choice-classification) rule 1: `Opt<Bundle>` over an owning choice `Bundle`), and borrow-carrying at a class or interface substitution and at a value substitution that holds borrows ([§35.4](#sec-choice-classification)'s property, read through [§9.7](#sec-records-and-disposal)'s field predicate after substitution, so `Opt<Pair>` over `record Pair(It: Item)` is borrow-bearing by rule 2 and draws [§35.7](#sec-choice-equality)'s use-site error on `=`) — the same reading as a concrete unmarked payload of that type, making the marked/unmarked split uniform at every level of genericity: unmarked class payload = borrow (borrow-bearing choice), marked = owned (owning choice).
+
+```bezel
+public choice Slot<T>
+  Full(owned value: T),
+  Free;
+end Slot;
+
+var a := Slot<int>.Full(5);                             // value-like at `int`
+var b := a;                                             // a copy
+
+var c := Slot<Connection>.Full(new Connection("db"));   // owning at `Connection`
+var d := c;                                             // a move: `c` may not be used any more
+```
 
 Method bodies of a generic choice type-check once, against `this`-as-borrow ([§35.2](#sec-choice-members)), so their checking is classification-independent; classification-dependent admissibility rules — boxing conversions, sendability, equality, conformance conversion, [§19.3](#sec-patterns)'s write-point rule for a move-only payload binding of a type-parameter payload, [§22.3](#sec-ref-and-out-argument-locations)'s owned-state bound at a `ref` or `out` argument naming a location whose declared type is or contains a type parameter, [§9.4](#sec-value-receivers-are-borrows)'s rejection of an `async` or iterator member call on a move-only receiver, and its call bound on a closure over a move-only `this` — are enforced at the instantiation or use site with [§3.6](#sec-derived-type-properties) rule 2's diagnostics. Rendering is not among them: where an instantiation is not auto-hashable and the choice declares no `ToString`, a generic body that renders an operand typed by the choice at type arguments that are or contain a type parameter in scope renders the instantiated type's qualified name ([§8.5](#sec-tostring)). (The compiler-provided members of stdlib `Result<T, E>` are outside this check-once discipline — their bodies exist only where the members are admissible; [§35.2](#sec-choice-members)'s `this`-as-borrow rule is unchanged for them.)
 

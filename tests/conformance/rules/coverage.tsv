@@ -304,14 +304,14 @@ spec	35	Choices	0	1	2	1	0	1	0	0	covered
 spec	35.1	Declaration	5	1	16	2	0	13	0	1	covered
 spec	35.2	Members	4	1	12	3	0	6	0	3	covered
 spec	35.3	Construction and payload ownership	2	0	51	3	0	24	0	24	covered
-spec	35.4	The classification	8	5	31	2	1	7	0	21	covered
+spec	35.4	The classification	10	5	31	2	1	7	0	21	covered
 spec	35.5	Matching	6	4	61	7	2	12	1	39	covered
-spec	35.6	Exhaustiveness	0	0	2	0	0	0	1	1	covered
+spec	35.6	Exhaustiveness	1	0	2	0	0	0	1	1	covered
 spec	35.7	Equality, hashing, ToString	5	2	11	0	0	5	0	6	covered
 spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
 spec	35.9	Nullable C?	0	0	2	0	0	0	0	2	covered
 spec	35.10	default, with, and the small surface	2	1	6	0	0	4	0	2	covered
-spec	35.11	Generics	0	0	4	0	0	2	0	2	covered
+spec	35.11	Generics	1	0	4	0	0	2	0	2	covered
 spec	35.12	Sendability	0	1	23	0	0	16	0	7	covered
 spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 spec	36	Owned and borrowed values	1	0	0	0	0	0	0	0	covered-elsewhere

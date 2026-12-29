@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.381 — December 2026**
+**Companion to the Bezel Language Specification, v0.382 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17385,5 +17385,28 @@ Declarations:
   Compiler tests to change with the implementation of §29.1 ([#11628](https://github.com/s8lap/bezel-lang/issues/11628)): `expression_body_slot_enumerable_wrap_6399_test`, `for_in_block_getter_field_lend_6447_test`, `for_in_getter_proven_lend_hops_6447_test`, `for_in_property_read_is_a_lend_6397_test`, `forin_delegating_enumerator_slot_disposal_6372_test`, `forin_fresh_self_source_disposal_6378_test`, `forin_selfenumerator_subclass_double_free_6376_test`, `get_enumerator_property_read_is_a_lend_6387_test`, `iface_ienumerable_poly_for_1779_test`, `imported_enumerator_wrapper_family_6379_test`, `interface_head_unwrapped_user_class_disposal_2975_test`, `iter_concrete_manual_getenumerator_2388_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `iter_selfreturning_wrap_2384_test`, `iter_temp_source_reclaim_2424_test`, `iter_wrapdispose_reclaim_2389_test`, `iterable_interface_head_stored_view_exclusion_3295_test`, `user_class_forin_delegating_enumerator_6361_test`, `user_enumerator_ad_family_subclass_6375_test`, `user_enumerator_delegating_wrapper_6343_test`, `user_getenumerator_return_decline_6326_test`, `wrap_clone_disposes_foreign_source_6382_test`, `wrap_property_read_is_a_lend_6387_test`, `wrap_property_read_is_a_lend_siblings_6387_test` and `wrap_user_class_argument_frame_leak_6406_test`. Some of them test the form itself, and the others use it as a convenient sequence. For the second rule a text search found no compiler test that needs a change.
 
   Rule corpus: 37 new cases, `s15_4_7990`–`7999`, `s29_1_7990`–`7998`, `s36_6_7990`, `s39_4_8020`, `s41_1_7990`–`7999` and `s41_1_8000`–`8005`. One case changes its verdict from accepted to rejected, `s29_1_0005`, and its baseline row is `pass`. `s28_9_4702`–`4711` use a cursor class and keep their output. Requoted: `s15_4_0033`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.382 changelog (v0.381 → v0.382)
+
+**Examples for the chapter on choices (2026-12-29).** A clarification: no rule changes.
+
+- **§35: nine more examples.** The chapter had its examples in the introduction, §35.3 and §35.5 only. §35.1, §35.2, §35.4, §35.6, §35.7, §35.9 and §35.11 now have one each, and so does the part of §35.5 on case patterns. §35.3 has one more, for a construction outside a declared-result position. They show a recursive choice, members, what an assignment does to a choice of each kind, nested and named patterns, a match that covers every case and one that does not, equality, a nullable choice, and a generic choice that is value-like at one type and owning at another.
+- **§35, introduction:** a remark on the numbering of the chapter is removed.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §35.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws that diagnostic.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated where the revision number requires it.
 
   Doc-example corpus: not regenerated (#1380).
