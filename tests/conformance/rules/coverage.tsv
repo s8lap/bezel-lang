@@ -129,7 +129,7 @@ spec	15.1.2	Members and operations	7	3	7	0	0	1	0	6	covered
 spec	15.1.3	FFI	2	0	1	1	0	0	0	0	covered
 spec	15.2	Heap arrays	0	0	2	0	0	0	0	2	covered
 spec	15.3	Move-only value types	21	9	73	2	0	33	0	38	covered
-spec	15.4	Collection literals	14	2	123	1	0	52	0	70	covered
+spec	15.4	Collection literals	15	2	123	1	0	52	0	70	covered
 spec	15.4.1	The user-defined sequence-literal protocol	8	0	11	0	0	3	0	8	covered
 spec	15.5	Length and Count	0	0	1	0	0	0	0	1	covered
 spec	15.6	Slicing	1	0	3	0	0	2	0	1	covered
@@ -201,7 +201,7 @@ spec	22.11	Object initializer blocks (retired)	1	1	4	0	0	1	0	3	covered
 spec	22.12	Static members	13	7	45	8	5	11	6	15	covered
 spec	22.13	Static initialization order	13	2	19	3	0	6	1	9	covered
 spec	22.14	No params, no ref returns	0	0	1	0	0	0	0	1	covered
-spec	22.15	Pure members	12	4	60	3	0	46	0	11	covered
+spec	22.15	Pure members	13	4	60	3	0	46	0	11	covered
 spec	22.16	Contract clauses	36	5	64	11	0	35	0	18	covered
 spec	23	Properties and Indexers	0	0	0	0	0	0	0	0	n/a
 spec	23.1	Auto-properties	0	0	13	1	0	9	0	3	covered
@@ -345,7 +345,7 @@ spec	39.4	Deferred activation	7	3	42	0	0	21	0	21	covered
 spec	39.5	Diagnostics	3	0	3	0	0	0	3	0	covered
 spec	40	Storing borrows	0	0	0	0	0	0	0	0	n/a
 spec	40.1	Scoped callback parameters: storage-bounded capture	28	12	229	4	1	117	1	106	covered
-spec	40.2	Borrow-bearing classes	17	0	17	0	8	0	8	1	covered
+spec	40.2	Borrow-bearing classes	18	0	17	0	8	0	8	1	covered
 spec	41	Owning collections and shared ownership	0	0	0	0	0	0	0	0	n/a
 spec	41.1	Collection element ownership	8	4	168	10	3	59	9	87	covered
 spec	41.2	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered

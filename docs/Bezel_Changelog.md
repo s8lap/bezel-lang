@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.386 — December 2026**
+**Companion to the Bezel Language Specification, v0.387 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17506,6 +17506,43 @@ Rule and clause numbers, anchors, code examples, tables, and the names of bullet
 **Interface deltas (Appendix E).** None.
 
 **Documents touched.** Spec chapters 22, 23, 25 to 27, 29 to 33 and 35 to 41, and Appendices A, B, C, E and F.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.387 changelog (v0.386 → v0.387)
+
+**Corrected pointers, completed lists and removed remarks (2026-12-30).** A clarification: no rule changes. About 100 passages are corrected. Most were flaws of the older text that the rewrite of v0.385 and v0.386 brought to light.
+
+Some passages gave an incomplete list or left a case open that another passage decides. They now state the case themselves:
+
+- **§15.4, §41.1 clause 4 and Appendix C.3.** A fresh value that a borrowing collection may not hold is of class or interface type, and the result of a `Task`-family or iterable-family call is one (§36.6, *Calls mint for the mint-announcing families*). This holds in a collection literal as it does at a store: `[Task.Delay(1)]` at an `Array<Task>` is rejected. A `null` and a read of an unclassified local are admitted, and the type read is the element expression's own.
+- **§37.3 and §37.4.** The result of an iterable-family call is owned, as that of a `Task`-family call is. The two passages named the `Task` family alone.
+- **§15.3.** The discharge on an exception path covers both move-only kinds, the owning inline array and the owning choice.
+- **§16.4.** A `with` over a range and deserialization produce a `Range<T>` value, as a range expression does.
+- **§22.12.** The store semantics apply to a mutable static of form (i) or (ii), and to none of form (iii). The diagnostic of an `error` cell names rule 4 where the cell cites 4(g) or 4(j).
+- **§35.4.** A payload declared `Object` or an interface type makes a choice borrow-bearing only where the payload is not `owned` and no other payload makes the choice owning.
+- **§37.8.** The two summaries of the trivial-dispose definition name its condition on the base class.
+- **§39.1 clause 5.** The captures of an `async` lambda are in the state machine, as §30.1 lists them.
+- **§40.2.** A store that fails an order test is a compile error.
+
+Other corrections:
+
+- **Pointers** that named the wrong place, or no place, are corrected in §11.2, §14.2, §15.4, §27.1.1, §27.5, §27.6, §30.5 and §30.15.
+- **Unclear sentences** are reworded in §8.7, §9.2, §9.4, §9.8, §16.1, §22.15, §25.2, §29.2, §30.13, §30.15, §33.3, §37.6 and §40.1.
+- **§22.13.** A paragraph on the state of the compiler is removed. The specification states the rules only.
+- **Remarks on earlier revisions** are removed throughout, the comments of Appendix A included.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** The spec, one pointer of the rationale (§2.4), and one quotation in the code-generation reference.
 
 **Migration.**
 
