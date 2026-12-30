@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.385 — December 2026**
+**Companion to the Bezel Language Specification, v0.386 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17479,6 +17479,33 @@ Rule and clause numbers, anchors, and the names of bullets and paragraphs that o
 **Interface deltas (Appendix E).** None.
 
 **Documents touched.** Spec chapters 2 to 12 and 14 to 21, and §13.3.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.386 changelog (v0.385 → v0.386)
+
+**Shorter paragraphs in chapters 22 to 41 and the appendices (2026-12-30).** A clarification: no rule changes. About 640 long paragraphs and list items are rewritten as short paragraphs and lists, in the form v0.385 gave chapters 2 to 21. No paragraph or list item of the specification is longer than 150 words; 236 of these chapters were.
+
+Rule and clause numbers, anchors, code examples, tables, and the names of bullets and paragraphs that other sections cite are unchanged. A few passages change in more than form:
+
+- **§22.3.** The remark about the transfer marker stands in the `owned` bullet, which it is about, and no longer in the `scoped` bullet.
+- **§22.8.** A garbled sentence on what a field initializer may reference is made whole: operators, indexing and calls apply to admitted references, and the prohibition on instance state still holds.
+- **§30.14.** The paragraph on mutually recursive `owned` references stands beside the numbered rules for class types; the layout had made it part of rule 3.
+- **§36.3, §39.1, §39.5 and §40.1.** Pointers such as "the next sentence" that named the wrong place are corrected.
+- **Appendix C.1.** The entries on the `Object`-slot `Equals` and on member hiding are split into sub-lists.
+- **Remarks on earlier revisions** are removed from §22.2, §22.5, §27.1, §30.5, §30.7, §30.12, §30.14, §35.7, §37.3 and Appendix B.2.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec chapters 22, 23, 25 to 27, 29 to 33 and 35 to 41, and Appendices A, B, C, E and F.
 
 **Migration.**
 
