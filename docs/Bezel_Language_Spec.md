@@ -1502,7 +1502,7 @@ public record Cached
   end constructor;
 end Cached;
 
-var same := new Cached(1) = new Cached(1);       // ERROR: declare `=` and `<>`, or make `Size` an auto-property
+var same := new Cached(1) = new Cached(1);       // ERROR: `Cached` has no `=`; it would have one if `Size` were an auto-property
 ```
 
 A body record is not auto-hashable — and `=` on it without an explicit overload is a compile error — when it contains:
@@ -9033,7 +9033,7 @@ try
 catch
   FileNotFoundException => Console.WriteLine("missing"),                              // no binding
   var e: FormatException | OverflowException => Console.WriteLine(e.Message),         // `e` has their nearest common base type
-  var e: IOException when attempts < 3 => Console.WriteLine($"again: {e.Message}")    // any other exception propagates
+  var e: IOException when attempts < 3 => Console.WriteLine($"again: {e.Message}")    // an exception that no arm takes propagates
 end;
 ```
 
@@ -12046,7 +12046,7 @@ public class Slot
   private _part: Part?;                // a plain field: it holds a borrow
 
   public method Show(part: Part)
-    _part := part;                     // admitted: the caller keeps `part` alive as long as this object uses it
+    _part := part;                     // admitted: keeping `part` alive while this object uses it is the caller's obligation
   end Show;
 
   public method Take(owned part: Part)
@@ -12106,12 +12106,12 @@ public class Panel
     var show := lambda() => Console.WriteLine(part.Name);   // a local: the closure ends with `part`
     show();
     _onClick := lambda() => Console.WriteLine("clicked");   // admitted: it captures nothing
-    _onClick := show;                                       // ERROR: the field outlives `part`
+    _onClick := show;                                       // ERROR: `show` captures `part`; a plain field takes only a closure that holds no borrow
   end Wire;
 
   public method Shower(): () -> ()
     using var part := new Part("a");
-    return lambda() => Console.WriteLine(part.Name);        // ERROR: the caller would hold it after `part` ends
+    return lambda() => Console.WriteLine(part.Name);        // ERROR: a method returns only a closure that holds no borrow
   end Shower;
 end Panel;
 ```
