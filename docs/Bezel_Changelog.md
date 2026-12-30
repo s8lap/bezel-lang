@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.382 — December 2026**
+**Companion to the Bezel Language Specification, v0.383 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17408,5 +17408,31 @@ Declarations:
   Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws that diagnostic.
 
   Rule corpus: no change to a case. The coverage matrix is regenerated: its counts for §35.4, §35.6 and §35.11 rise, because comments in the new examples contain phrases that it counts.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.383 changelog (v0.382 → v0.383)
+
+**Examples for patterns, static members, ownership basics and the object members (2026-12-30).** A clarification: no rule changes.
+
+- **§19.3: five examples.** Constants, alternatives, ranges and relational patterns; type patterns; positional destructuring; named destructuring; and a binding as a borrow.
+- **§22.12: two examples.** The common forms of a static member, with the forms that draw a warning or an error, and the static state of a generic class. The paragraph on static members of a generic class is split in two at the second one.
+- **§36.2 and §36.3: three examples.** The positions of `owned`, the state that a declaration or an assignment gives a local, and a local that one of two paths has moved.
+- **§8.3, §8.5 and §8.6: three examples.** An own-typed `Equals` with its `GetHashCode`, the default renderings, and a box that holds a copy.
+- **§5.1: two examples.** Numeric and constant conversions, and reference conversions.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §5.1, §8.3, §8.5, §8.6, §19.3, §22.12, §36.2, §36.3.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws a diagnostic.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

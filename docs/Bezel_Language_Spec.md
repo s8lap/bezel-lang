@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.382 — December 2026**
+**Version 0.383 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -732,6 +732,19 @@ The following are never implicit:
 
 **Nullable conversions.** For any type `T`, `T` implicitly converts to `T?`: for a reference type, the same reference viewed as nullable ([§7.1](#sec-non-nullable-and-nullable-types)); for a value type, the present-value wrapping ([§7.2](#sec-nullable-value-types)). Each implicit conversion of this section also lifts to the nullable forms: `S?` implicitly converts to `T?` whenever `S` implicitly converts to `T` — a present value converts by the underlying conversion, `null` converts to `null` (`int?` → `long?`); constant narrowing (above) participates for a present constant value. The two rules compose through at most one `?` on each side ([§7.10](#sec-generics-and-nullability): `?` is idempotent): `S` converts to `T?` via `S → T → T?`, so an `int` is admissible where a `long?` is expected.
 
+```bezel
+var i: int := 7;
+var l: long := i;             // every int is a long
+var d: double := i;
+var n: long? := i;            // int to long, long to long?
+var b: byte := 50;            // a constant that fits
+
+var c: byte := 300;           // ERROR: the constant does not fit
+var e: byte := i;             // ERROR: `i` is not a constant; write byte(i)
+var u: uint := i;             // ERROR: signed to unsigned; write uint(i)
+var m: decimal := d;          // ERROR: between a binary float and decimal
+```
+
 <a id="sec-reference-conversions"></a>
 **Reference conversions.** The following conversions are implicit, and the term *implicit conversion* throughout this document — including every citation of "the §5.1 conversions" — includes them:
 
@@ -767,6 +780,16 @@ The following are never implicit:
   reverse.
 
 (Function-typed values additionally convert under the identity-preserving variance rule of [§27.1.1](#sec-function-type-assignability), and method-reference formation may bridge any conversion of this section at a by-value slot by synthesizing an adapter, [§27.6](#sec-method-references) — both stated there.)
+
+```bezel
+using var rex := new Dog("Rex", 3);   // `Dog` derives from `Animal`, which implements `INamed`
+var a: Animal := rex;                 // to the base class: the same object
+var n: INamed := rex;                 // to an interface
+var o: Object := rex;
+var five: Object := 5;                // a boxed int
+
+var d: Dog := a;                      // ERROR: not in this direction; `a as Dog` tests it
+```
 
 A reference conversion of a reference-typed value is representation-preserving — the same reference viewed at a wider static type; the boxing rows allocate the box but preserve the value ([§8.6](#sec-boxing) — subject to §8.6's borrow-lifetime constraints for borrow-bearing records and reference-element inline arrays). The ownership state of the source expression carries through unchanged: upcasting an owned value yields an owned value of the wider type (the usual transfer rules apply at the receiving position, [§38.2](#sec-ownership-transfer)), and upcasting a borrow yields a borrow with the same source — a reference conversion never transfers, discharges, or creates a disposal obligation. The nullable lifting above composes: `Dog?` converts to `Animal?` (a present reference by the underlying conversion, `null` to `null`). Constant narrowing is unrelated to this subsection. A reference conversion into an owning position of the wider type places the source's value in that position: a class whose owning positions the standard library restricts — `TaskScope`, owned only by its `await using var` binding (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope)) — is rejected there as at any other owning position, while its borrow conversions are unaffected. For overload resolution, reference conversions rank co-equal with the other implicit conversions ([§22.6](#sec-implicit-conversion-ranking)): given `M(a: Animal)` and `M(o: Object)`, the call `M(dog)` is ambiguous — upcast explicitly. No finer ranking among implicit conversions applies (rationale [§14.5](Bezel_Design_Rationale.md#sec-no-implicit-conversion-operators)).
 
@@ -1203,6 +1226,23 @@ end Object;
 
 A type that overrides `Equals` must also override `GetHashCode`. The compiler enforces this. Overriding `Equals` is filling the `Object` slot — on a class, `override Equals(other: Object?)` or the own-typed spelling below; on a value kind, the own-typed `Equals` in either spelling — and the obligation is the slot's zero-parameter `GetHashCode()`, `override` on a class: an `Equals` that fills no slot obliges nothing, an `override` of a user base's virtual `Equals` at another parameter list (`Equals(a: int, b: int)`) included, and nothing but `GetHashCode()` discharges the obligation. On a value kind — a record, an enum or a choice — whose `Object`-slot `Equals` takes its own type and is declared `override` or plain, the two spellings declaring one member ([§9.2](#sec-record-dispatch-modifiers), [§10.5](#sec-restrictions), [§35.2](#sec-choice-members)), the rule reads both spellings of both members: a plain `Equals` obliges `GetHashCode`, and a plain `GetHashCode` discharges the obligation. A choice that no boxing reaches, one owning at every instantiation ([§35.4](#sec-choice-classification), [§35.11](#sec-choice-generics)), has no slot to fill, so its declared `Equals` carries no such obligation ([§35.7](#sec-choice-equality)). On a class, an `Equals` whose one parameter is the declaring class's own type, `C` or `C?` (`C` with its own type parameters), is the `Object` slot's implementation, as a value kind's own-typed `Equals` is ([§9.2](#sec-record-dispatch-modifiers), [§10.5](#sec-restrictions), [§35.2](#sec-choice-members)); unlike the value kinds, a class keeps the slot's `Object?` spelling too, so the own-typed `Equals` and `override Equals(other: Object?)` are two spellings of one virtual member. A class writes one spelling — the own-typed one with or without `override` — and a second declaration in the other is a compile error ([§12.2](#sec-hiding-is-not-allowed)). The slot's parameter declares no default value ([§22.5](#sec-optional-parameters-and-named-arguments)): on a class in either spelling and on a value kind alike, `Equals(other: C := …)` is a compile error at the declaration — every path to the slot passes one argument, so a default there could serve only a direct `x.Equals()` call, and the member's signature, not a default on it, is what fills the slot. To [§22.6](#sec-overloading) the member is one candidate, applicable at every argument and an exact match at the parameter type of its nearest declaration in the receiver's static type's chain — `Object?` where that declaration is `Object`'s own or is spelled at `Object?`. Every path reaches that one member, virtually: `=` and `<>` ([§8.4](#sec-=-and)), a `Set<C>` or `Dictionary<C, V>` built without a comparer, a use through a type parameter at `C` or at a class deriving from `C` ([§9.2](#sec-equality-through-a-type-parameter)), `IEquatable<C>`, and an `Object`- or interface-typed receiver; a deriving class overrides it in either spelling (`override Equals(other: D)`, `D` its own type, or `override Equals(other: Object?)`, [§12.1](#sec-members-are-non-virtual-by-default)). Through the slot an argument that is not a `C`, `null` included, compares unequal without the body running, so a `C?`- or `Object?`-typed argument reaches the member the same way. The own-typed spelling obliges `override GetHashCode()` as the `Object?` spelling does; an `Equals` taking any other type (`Equals(other: int)` for `IEquatable<int>`, `Equals(other: I)` for an interface `I`, an `override` of a user base's `Equals(a: K, b: K)`) fills no slot and obliges nothing. On a class the obligation is the declaring class's own: an inherited `GetHashCode` override does not discharge it, so a class whose base declares `sealed override GetHashCode()` declares the slot in neither spelling.
 
+```bezel
+public class Tag
+  public readonly Name: string;
+
+  public constructor(name: string)
+    Name := name;
+  end constructor;
+
+  public override method Equals(other: Tag): bool => Name = other.Name;
+  public override method GetHashCode(): int => Name.GetHashCode();     // an error without this member
+end Tag;
+
+using var a := new Tag("x");
+using var b := new Tag("x");
+Console.WriteLine(a = b);     // True; without the two members, False: they are two objects
+```
+
 <a id="sec-identity-hash-assignment"></a>
 **Identity hashes are assigned, not derived.** The identity-based default `GetHashCode` for classes is assigned on first request, not derived from the object's storage address: the runtime draws the value from a per-domain deterministic sequence (objects first hashed outside any domain draw from the startup/shutdown thread's sequence, [§30.13](#sec-runtime-model)) and stores it with the object thereafter. Identity hash codes are therefore a function of the order in which objects' hashes are first requested — deterministic under [§30.13](#sec-determinism) — and never expose addresses. Programs must continue to treat identity hashes as opaque per-run values; only their stability within a run and their address-independence are promised.
 
@@ -1229,6 +1269,30 @@ For classes, `=` always invokes `Equals`. Operator overloading of `=` and `<>` i
 - For inline arrays (all forms, including move-only `[N owned]…` arrays, whose receiver is borrowed for the call) and for the unit type: the type's name — `"[3]int"`-style for an inline array, `"()"` for unit (element-listing output is deliberately not synthesized — an inline array's elements may be class-typed borrows whose formatting is not the container's business). An inline array's name is its stdlib [§2.13](Bezel_Standard_Library.md#sec-the-type-class) `FullName` rendering (rule 4, the element recursing in that form, as the class bullet's type arguments do): `"[2]M.Rec"` for an element type `Rec` declared in module `M`, `"[2 owned]M.Res"` for an owning `[2 owned]Res` — an inline array's default, like a class's, is only a name ([#7794](https://github.com/s8lap/bezel-lang/issues/7794)).
 - For function values ([§27.1](#sec-function-types)): the stdlib [§2.13](Bezel_Standard_Library.md#sec-the-type-class) `FullName` rendering of the value's own function type — the type it was formed at ([§12.7](#sec-type-tests-is-is-not-as) *Function-typed targets*, [§27.6](#sec-method-references)) — `"(int) -> int"`, `"() -> ()"` for a procedure, parameter names not rendered; a lambda and a method reference render alike, through `Object` ([§8.1](#sec-definition)) and at an interpolation hole alike.
 
+```bezel
+module App;
+
+public record Point(X: int, Y: int);
+
+public enum Level
+  Low,
+  High;
+end Level;
+
+public class Account
+end Account;
+
+public class Order(id: int)
+  public override method ToString(): string => $"order {id}";
+end Order;
+
+Console.WriteLine(new Point(1, 2));            // Point(X: 1, Y: 2)
+Console.WriteLine(Level.High);                 // App.Level
+Console.WriteLine(Level.NameOf(Level.High));   // High
+Console.WriteLine(new Account());              // App.Account
+Console.WriteLine(new Order(7));               // order 7
+```
+
 The record heads' unqualified spelling is a deliberate asymmetry: positional-record and auto-equality formatting keeps the unqualified head (`"Point(X: 10, Y: 20)"`, [§9.1](#sec-positional-records)) — a record rendering already identifies itself by shape, while a bare class or enum default is only a name and therefore carries the module path.
 
 The defaults above are generated for every type of the applicable kind, wherever declared — user modules and the standard library alike. The standard library's positional records (`Span<T>`, `ReadOnlySpan<T>`, `ArraySpan<T>`, `ReadOnlyArraySpan<T>`, …) carry the positional-record default like any other record (stdlib [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans): the span records are purely user-level Bezel, standard language features throughout); `Range<T>` (a compiler-intrinsic body record, stdlib [§9.8](Bezel_Standard_Library.md#sec-ranget)) carries the auto-equality body-record default of the bullet above, rendering the declared auto-property surface — all six of stdlib §9.8's properties, the intrinsically-derived pair recomputed, equality indifferent to the count: the ruling at [#3131](https://github.com/s8lap/bezel-lang/issues/3131); record: rationale [§9.3](Bezel_Design_Rationale.md#sec-auto-equality-on-body-only-records)) resolved for the declared surface, and [§9.2](#sec-body-records)'s declaration-surface rule is its normative statement, read here — so the rendered `IsOpenEnded`/`IsEmpty` and the member reads cannot disagree (an open-ended range renders `IsEmpty: False`, agreeing with `r.IsEmpty`, [§16.3](#sec-range-operations)). Each component renders as its own `ToString` renders it (virtual dispatch — a class-typed component with no override renders its class default, the qualified name per the bullet above); a `null`-valued nullable component renders as the text `null` ([§18.5](#sec-interpolated-strings)'s rule). Rendering is a call-bounded borrow of the receiver and its components: the default's own execution neither retains, consumes, nor extends any borrow ([§9.7](#sec-records-and-disposal) is unaffected). A boxed receiver's rendering borrows the box's payload for the call, exactly as an unboxed receiver's borrows the value — the uniform value-receiver borrow of [§9.4](#sec-value-receivers-are-borrows) ([#3124](https://github.com/s8lap/bezel-lang/issues/3124)).
@@ -1237,6 +1301,18 @@ The defaults above are generated for every type of the applicable kind, wherever
 ### 8.6 Boxing
 
 When a value type is used where `Object` (or an interface implemented by the value type) is expected, the value is boxed: a heap-allocated wrapper holds the value. A type-test operand ([§12.7](#sec-type-tests-is-is-not-as)) and a pattern scrutinee ([§19.3](#sec-patterns)) are not such positions. Boxed values are runtime-managed ([§37.8](#sec-runtime-managed-types)). The wrapper's payload is fixed at boxing: a value enters a box by being copied in and leaves it by being read out — a narrowed read ([§12.7](#sec-type-tests-is-is-not-as)), an unboxing `as` ([§17.4](#sec-the-is-is-not-and-as-operators)), or a typed-pattern binding over a boxed scrutinee ([§19.3](#sec-patterns)); a member call on the box reads nothing out — it borrows the payload for the call's duration ([§9.4](#sec-value-receivers-are-borrows)'s value-receiver rule; [§8.5](#sec-tostring)'s rendering case) — and no operation writes it. The payload a member call borrows stays alive for the call ([§9.4](#sec-value-receivers-are-borrows)'s fixed receiver, [K8.4](#sec-kernel-k8)): releasing the last reference to the box during the call does not end the borrow. The shapes that could appear to are compile errors at their own sites: a write through a [§12.7](#sec-type-tests-is-is-not-as) value-narrowed binding at an `Object` or interface location, in any of the positions §12.7 enumerates, and a member-body store landing in the receiver's own storage in a value kind — including the settable-member interface conformance that would dispatch one — under [§9.4](#sec-value-receivers-are-borrows) ([#3124](https://github.com/s8lap/bezel-lang/issues/3124)).
+
+```bezel
+var p := new Point(1, 2);
+var o: Object := p;           // the box holds a copy of `p`
+p := new Point(5, 5);
+Console.WriteLine(o);         // Point(X: 1, Y: 2)
+
+var q := o as Point;          // reads the value out; `q` is a `Point?`, `null` if `o` holds something else
+if o is Point then
+  Console.WriteLine(o.X);     // 1
+end;
+```
 
 <a id="sec-boxing-of-the-unit-value"></a>
 #### Boxing of the unit value
@@ -4376,11 +4452,29 @@ Because the alternative separator `|` is distinct from the slot separator `,`, a
 
 **Relational:** `> 70`, `< 50`, `<= 100`, `>= 0`. Compares the scrutinee against the right-hand operand, under the intrinsic ordering of the scrutinee's type ([§3.5](#sec-operators-on-primitive-types)) — over an integer scrutinee a constant operand converts to the scrutinee's type under [§5.1](#sec-implicit-conversions) as a constant pattern's constant does (*Constants*, above), so `> 300` over a `byte` is a compile error; the scrutinee types that have one are stated under *Ordered scrutinee types* below. A nullable scrutinee — value or reference — is a compile error at a relational pattern, and at a range pattern ([§16.6](#sec-empty-ranges-and-equal-bound-ranges)) alike: ordering admits no absent participant ([§7.11](#sec-lifted-operators)), and pattern position performs no narrowing of its own. A scrutinee [§7.4](#sec-member-access-on-nullable-values) has narrowed non-null at the `case` is non-nullable ([§19.1](#sec-forms)), and a relational or range pattern over it is admitted, as `v in r` over it is ([§17.5](#sec-the-in-operator), [§16.6](#sec-empty-ranges-and-equal-bound-ranges)). The rejection is keyed on the kind of pattern, not on which bounds are written, so it reaches the open-ended forms and the fully open `..` with the closed ones (the fully open form's reading over a nullable scrutinee, "any present value", is the type pattern `int`, [§19.5](#sec-type-pattern-matching-never-matches-null)). The absent case is separated first and the ordering interrogated on the bound value — `case n of null => …, var m: int when m > 70 => …, _ => … end` ([§19.5](#sec-type-pattern-matching-never-matches-null): a typed binding pattern matches only non-null values). Constant patterns over a nullable scrutinee are unaffected: a constant pattern is the equality test of [§8.4](#sec-=-and), which is total on `null` and does not equal a constant.
 
+```bezel
+var band := (case n of
+  0            => "zero",             // a constant
+  1 | 2 | 3    => "a few",            // alternatives
+  4..9         => "several",          // a range: 4 and 9 belong to it
+  10..<100     => "many",             // 100 does not belong to it
+  < 0 | > 1000 => "out of range",     // relational patterns as alternatives
+  _            => "a lot");           // every other value
+```
+
 **Ordered scrutinee types.** A relational pattern is admitted over a scrutinee whose type has an intrinsic ordering: the integer types, `float`, `double`, `decimal` and `char` ([§3.5](#sec-operators-on-primitive-types) orders every primitive except `bool`), and `string` (ordinal, [§4.6](#sec-string)). A range pattern is admitted over a scrutinee whose type [§16.3](#sec-the-ranget-type) admits as a range's `T` — the integer types and `char` — because its test is that range's membership ([§16.6](#sec-empty-ranges-and-equal-bound-ranges)). Over `float`, `double`, `decimal` and `string`, therefore, `>= lo` is admitted and `lo..` is not, and a test bounded on both sides is written as a guard. Over `float` and `double` the comparison is [§4.3.1](#sec-equality-semantics-for-floating-point-types)'s IEEE one, so a `NaN` scrutinee satisfies no relational pattern. Over every other scrutinee type either pattern is a compile error naming the type: `bool`, the unit type, an inline array, a record, an enum, a choice, a class, an interface, `Object`, a function type, and a type parameter, whatever its constraints, in the generic body. The verdict is keyed on the type, never on whether a declaration supplies ordering operators for it: an `operator <` group ([§25](#sec-operator-overloading)) and the `<` a constraint grants a type parameter ([§25.2](#sec-operator-overloading-restrictions)) are methods that `a < b` resolves to in an expression, not the ordering a pattern reads, and such a test is written as a guard over a binding: `case w of var x when x < limit => …` ([§19.4](#sec-guards)). The rule holds at every position the two patterns take — an arm, an alternative member, and a destructuring slot, whose tested type is the slot's type under the scrutinee's type arguments — and, as with the nullable rule above, a scrutinee [§7.4](#sec-member-access-on-nullable-values) has narrowed non-null is tested at its non-nullable type. Over a `char` scrutinee — nullable or not, read at its underlying type, as an integer one is (*Constants*, above) — every pattern constant is a `char`: a constant pattern's constant, a relational pattern's constant operand and a range pattern's bounds convert to `char` under [§5.1](#sec-implicit-conversions), which converts no integer to `char`, so `case c of 65`, `case c of >= 65` and `case c of 65..90` are compile errors at the pattern — written `'A'`, `>= 'A'` and `'A'..'Z'`, or matched over an explicit `int(c)` — while the expression `c = 65` keeps [§3.5](#sec-operators-on-primitive-types)'s promotion, as `b > 300` does beside the rejected `case b of > 300`.
 
 **Type patterns without binding:** `string`, `int`, `Dog`. Subtypes match: a `Dog` value matches an `Animal` pattern, and an interface pattern matches where `is` would succeed, variance included ([§12.7](#sec-type-tests-is-is-not-as)). Subtype matching is a property of reference-typed scrutinees. Over an unboxed value-typed scrutinee (a primitive, record, enum, choice, inline array, or the unit type — [§12.7](#sec-type-tests-is-is-not-as)'s operand kinds; a choice's case patterns, a case name or a case destructuring, are not type patterns, [§35.5](#sec-case-patterns)), a type pattern is a static test — the value's runtime and static type coincide ([§8.2](#sec-gettype)) — so over a non-nullable value scrutinee a type pattern naming its exact type always matches (over a nullable value scrutinee `T?` — one [§7.4](#sec-member-access-on-nullable-values) has not narrowed non-null at the `case` ([§19.1](#sec-forms)) — the `T` pattern remains the null-rejecting refutable test of [§19.5](#sec-type-pattern-matching-never-matches-null)), and a pattern naming any reference type (a class, an interface — including one the value type implements — `string`, or `Object`) is a compile error: the pattern could never discriminate at runtime, and matching it would require an implicit boxing conversion, which pattern position never performs ([§8.6](#sec-boxing) boxing is a conversion at value-use sites; a pattern naming any other type is likewise rejected under this section's pattern/scrutinee compatibility rules). To test a value against an interface it implements, box explicitly via an `Object`-ascribed binding and match the boxed scrutinee: `var o: Object := p;` then `case o of var q: IShape => …` (a move-only value — an owning choice or owning inline array — cannot be boxed, [§8.6](#sec-boxing); its conformance is static and needs no test). The same applies to type patterns with binding (`var q: IShape`). Against a reference type `R` (a class, an interface, `string` or `Object`) — written, or a pattern type parameter's substitution (*Type parameters as pattern types* below), a nullable substitution counting as its underlying type — a type-parameter scrutinee `v: T` or `v: T?`, and a value scrutinee against such a substituted `R`, is decided per instantiation ([§3.6](#sec-derived-type-properties) rule 2), as [§12.7](#sec-type-tests-is-is-not-as) decides `is` and `as` over such a carrier or target: where the scrutinee's type at the instantiation is a reference type it is the ordinary runtime test; where it is a value type — a value substitution, or the scrutinee's own value type — a type pattern without binding, and a named destructuring's class head (its slot bindings are member reads and are not rejected; at a value substitution the head never matches), takes, allocating nothing, the answer [§12.7](#sec-type-tests-is-is-not-as) gives the same `is R` test there, so an arm that can never match is admitted and never selected, while a type pattern with binding is rejected at the instantiation site whatever the static answer, as `as` is; against a value-type pattern, see *Type parameters as pattern types* below. Such an answer neither supplies nor removes a [§19.6](#sec-exhaustiveness) static proof, which is a verdict about the generic body.
 
 **Type patterns with binding:** `var n: int`, `var d: Dog`. The bound name is in scope in that arm's `when` guard and body (matching the `catch`-arm rule, [§31.2](#sec-try-catch-finally)). The binding has the pattern's written type. Where that type is nullable — `var s: string?`, the test the pattern `string` makes ([§19.5](#sec-type-pattern-matching-never-matches-null)) — the binding enters the arm's guard and body narrowed non-null, as a local [§7.4](#sec-member-access-on-nullable-values) narrows after a test it has passed (the pattern binds no `null`), so `s.Length` needs no `!`, and §7.4's invalidating forms apply to it as to any local; it is not retyped, as a binding at a pattern type parameter substituted to a nullable type cannot be (*Type parameters as pattern types*, below), where the body's binding keeps the written `T`.
+
+```bezel
+var greeting := (case pet of          // `pet` is an `Animal?`
+  null                       => "nobody",
+  var d: Dog when d.Age > 10 => $"old {d.Name}",   // `d` is a `Dog` in the guard and in the body
+  Dog                        => "a dog",           // a type test without a binding
+  _                          => "another animal");
+```
 
 **Type parameters as pattern types:** in a generic body, a type parameter may be used as a pattern type — `var x: T` and bare `T` test against the substituted type argument, per instantiation, the same rule as catch arms ([§31.2.1](#sec-arm-patterns)); all type-pattern rules then apply to the substituted type, including the null rule ([§19.5](#sec-type-pattern-matching-never-matches-null)), save the two rejections of a pattern over a value scrutinee (above), which a substitution never re-applies: an instantiation-site rejection tracks the box, not the answer, so only a binding to a reference type, which would form the box, is rejected there. Where a value scrutinee meets a reference type at the instantiation — whichever side the type parameter stands on (`case v of IShape` over `v: T` at `T = int`; `case p of T` over `p: int` at `T = Object`) — the pattern takes the per-instantiation answer above: `case p of T` over `p: int` matches at `T = Object` and never matches at `T = string`, and `var x: T` is rejected at the instantiation site at both, since a true answer would bind a reference over a value no box holds. Where a pattern and scrutinee are both value types at the instantiation (`case v of int` over `v: T`; `case p of T` over `p: int`), no box is ever formed, and the rejection of a pattern naming another value type is not re-applied. The pattern is decided per instantiation ([§3.6](#sec-derived-type-properties) rule 2), allocating nothing: it matches exactly when the two substituted types are identical with nullability stripped from both — a nullable substitution of a pattern type parameter counts as its underlying type, and a nullable scrutinee type, written or substituted, matches on its non-null values only ([§19.5](#sec-type-pattern-matching-never-matches-null)), so `var x: int` over `v: T` at `T = int?` binds `42` and declines `null` — with or without binding, and otherwise never matches, the arm being admitted and never selected. As for a reference pattern, such an answer neither supplies nor removes a [§19.6](#sec-exhaustiveness) static proof.
 
@@ -4389,6 +4483,17 @@ Because the alternative separator `|` is distinct from the slot separator `,`, a
 Positional destructuring applies to records and choice cases ([§35.5](#sec-choice-matching)) — the positional binding is over a record's positional fields ([§9.1](#sec-positional-records)) or a choice case's payload fields. Classes do not have a positional-destructuring surface, even when they declare a primary constructor ([§22.10](#sec-methods-and-constructors-primary-constructors)): primary-constructor parameters are not auto-promoted to public properties, and the positional shape is not part of the class's pattern-match surface. The restriction is on the positional surface only: the *Named destructuring* form below is admitted over a class-typed head (`Dog(Name = var n)`), and a class hierarchy is otherwise matched with a type-test pattern (`Dog`, `var d: Dog`) and member access through the bound name — the [§19.6](#sec-exhaustiveness) exhaustive-match example over a `closed` class hierarchy uses the type-test form.
 
 Inside a positional destructuring pattern, a naked identifier is interpreted as a binding for that position — `Point(x, y)` binds `x` and `y` (it does not type-test the positions against types named `x` and `y`). The naked-identifier form is the common shorthand; the explicit `Point(var x, var y)` is also accepted and means the same thing. The naked-identifier form is not available outside positional destructuring: at the top level of a pattern, an identifier alone is parsed as a type test, so a binding requires the explicit `var` form (`var x` or `var x: T`). Nested patterns inside a destructuring (e.g. `Outer(Inner(x))`) follow the same rule recursively.
+
+```bezel
+public record Point(X: int, Y: int);
+public record Line(From: Point, To: Point);
+
+case line of
+  Line(Point(0, 0), Point(x, y))  => Console.WriteLine($"from the origin to {x}, {y}"),   // `x` and `y` are bindings
+  Line(_, Point(x, _)) when x < 0 => Console.WriteLine("ends on the left"),
+  Line(a, b)                      => Console.WriteLine($"{a} to {b}")                     // binds two whole points
+end;
+```
 
 **Named destructuring:** `Rect(Width = var w, Height = var h)`, `Header(Version = 1, Body = var b)`. A destructuring pattern's parenthesized slot list may be written by name instead of by position: each named slot is `Identifier "=" Pattern` (grammar A.7 `NamedSlot`), where the `Identifier` names a member of the pattern's type and the pattern after `=` interrogates that member. A slot list is either positional or named, never mixed in one pattern (v1); mixing (`Rect(3, Height = var h)`) is a compile error naming the rule. At least one slot is required, as for the positional form, and a named list may name any subset of the type's members: a member it omits is not read (an owning match disposes the un-transferred remainder at construct completion, [§35.5](#sec-owning-match)).
 
@@ -4406,6 +4511,16 @@ Matching `T(N1 = p1, …, Nk = pk)` proceeds like the positional form: the type 
 
 A naked identifier on a named slot's right-hand side is not a binding. Directly after `=` — the interrogation operator — it resolves as at the top level of a pattern: a constant reference or a type test by name resolution, so `Rect(Width = w)` is an equality test when `w` names a `const`. The positional naked-binding shorthand (above) is scoped to positional slots, where there is no `=` to misread; a binding in a named slot is spelled `var w`.
 
+```bezel
+public record Rect(Width: int, Height: int);
+
+var size := (case rect of
+  Rect(Width = 0)                     => "empty",             // `Height` is not tested
+  Rect(Width = var w, Height = > 100) => $"tall, {w} wide",   // a binding and a relational pattern
+  Rect(Height = 1 | 2)                => "flat",
+  _                                   => "ordinary");
+```
+
 **Named-slot bindings and ownership.** *Pattern binding and ownership* (below) applies verbatim to every named slot: the binding is a borrow, non-destructive on the scrutinee — for a class property, a borrow whose source is the scrutinee ([§36.4](#sec-producers) producers, the instance-getter row); for a copyable value-typed record/choice payload, a copy; for a payload of move-only value type, a borrow ([§15.3](#sec-move-only-value-types) — copies are forbidden); for `string`/runtime-managed, a shared reference. A named slot never transfers: a getter may not return a fresh owned value ([§37.3](#sec-leak-prevention)), so no slot read can mint an obligation, and in an owning match ([§35.5](#sec-owning-match)) an owned or move-only value payload matched by a named slot is borrowed during the arm and disposed at construct completion by the standard [§35.5](#sec-owning-match-traces) machinery, exactly as a discarded slot. A program that wants an owned or move-only value payload transferred writes the positional destructure, which transfers every obligation-bearing slot at once, a `_` slot disposing a sibling with the construct; `move` is not a slot spelling (`Fetched(move response = var r)` is a compile error at the pattern naming the positional form — retired v0.338).
 
 **Var patterns:** `var t`. Matches any value, binds it. Almost always combined with a `when` guard.
@@ -4413,6 +4528,15 @@ A naked identifier on a named slot's right-hand side is not a binding. Directly 
 **Discard `_`:** Matches any value, binds nothing. When used as a top-level pattern (a catch-all arm), it must be the last arm (see [§19.6](#sec-exhaustiveness)); inside destructuring patterns (`Point(_, y)`), `_` may appear in any position with no last-arm restriction.
 
 **Pattern binding and ownership.** A pattern binding (`var d: Dog`, the naked identifier `x` in `Point(x, y)`, or the unconstrained `var t`) is non-destructive on the scrutinee: the scrutinee retains whatever ownership state it had, and the bound name is a borrow whose source is the scrutinee's source, so an owned value may not be assigned to it ([§36.3](#sec-ownership-state-of-locals)'s state match). This matches the `as` operator's behavior ([§17.4](#sec-the-is-is-not-and-as-operators)). When the scrutinee is an owned local of class type and the user wants to transfer ownership through a pattern match, the user moves from the original scrutinee variable after the case construct selects an arm — the case construct itself never moves from the scrutinee. For value-type scrutinees, the binding is a copy by the standard value-type rules; for runtime-managed scrutinees (`string`, function values), the binding is a shared reference. For a scrutinee of move-only value type ([§15.3](#sec-move-only-value-types) — an owning inline array; for an owning choice scrutinee, the borrowing/owning match split of [§35.5](#sec-choice-matching) governs), the binding is a borrow of the value: a copy is forbidden and the case construct never moves from the scrutinee, so the borrow form is the only consistent option — the same reasoning as closure capture of a move-only local ([§37.8](#sec-runtime-managed-types)). Slot reads through the binding are admitted; `move s[i]` through the binding is rejected (the binding does not own the array). A binding over a field of move-only type that survives a whole-value `move` of the field reads the replacement that `move` stored ([§38.4](#sec-the-replacing-move); [§15.3](#sec-move-only-value-types) *Local lifetime*). The narrowing produced by the case arm is purely informational about the type tag; it does not change the ownership state of the scrutinee.
+
+```bezel
+var pet: Animal := new Dog("Rex", 3);       // `pet` owns the dog
+case pet of
+  var d: Dog => Console.WriteLine(d.Name),  // `d` borrows it; `kennel.Keep(move d)` is an error here
+  _          => ()
+end;
+kennel.Keep(move pet);                      // `Keep(owned guest: Animal)`: the dog moves from `pet`
+```
 
 **Move-only payload bindings across a write point.** A borrowing-match binding of a payload of move-only value type, at any depth of the pattern ([§35.5](#sec-choice-borrowing-match); an owning inline array, or a nested owning choice), borrows the payload in place: it addresses storage inside the scrutinee's source, which a store to that source while the binding is live would re-purpose for another case's bytes, with no disposed flag to backstop the confusion ([K4.1](#sec-kernel-k4)). A binding of the whole scrutinee is such a binding too when the scrutinee is itself one (`case inner of var z => …`): it addresses the same payload storage. Such a binding may therefore not be live at a write point of the construct, unless the scrutinee's source is provably unwritten during the construct. Live has [K5.5](#sec-kernel-k5)'s meaning: some later use on a normal or exceptional path, a live closure that captured the binding included. A use of the binding as the receiver of a call, as an operand or `Equals(T)` argument of an operator ([§25.2](#sec-operator-overloading-restrictions)), or as the operand of a compiler-provided operation that invokes the element type's members (an inline array's equality, `Contains` and so `in`, `ToString` or `GetHashCode`) is live across that call, because the callee holds the borrow for its activation; so is a closure that captured the binding, at a call that invokes it or takes it as an argument. A write point is a point of the construct, in evaluation order ([§22.5](#sec-optional-parameters-and-named-arguments), [K9.5](#sec-kernel-k9)), in the pattern after the case test that selected the binding's payload, in the guard, or in the arm, at which one of the following happens:
 
@@ -5479,6 +5603,23 @@ Retired. The object-initializer block (`new T(args) with(...)` on a class type) 
 <a id="sec-static-members"></a>
 ### 22.12 Static members
 
+The common forms:
+
+```bezel
+public class Metrics
+  public const Limit: int := 64;                                          // a compile-time constant
+  public static readonly Prefix: string := "app.";                        // never changes after its initialization
+  private static owned readonly _requests: AtomicInteger<int> := new(0);  // synchronized: every domain may use it
+  private static _verbose: bool := false;                                 // WARNING: use it in one domain only
+  private static owned readonly _log: Logger := new Logger("app.log");    // WARNING: use it in one domain only
+  private static _names: Dictionary<string, int> := new();                // ERROR: a mutable static of this type
+
+  public static method CountRequest(): int => _requests.Increment();
+end Metrics;
+
+var n := Metrics.CountRequest();
+```
+
 **Statics and domains.** Static state is process-global — one instance across all domains — which makes unrestricted static mutability a side door through [§30.14](#sec-sendable-types)'s no-shared-mutable-state discipline. The rules:
 
 1. Lazy static initialization is runtime-synchronized: a type's static initializer runs exactly once process-wide; a domain touching a type mid-initialization by another domain blocks until initialization completes (or observes the failed state, [§22.7](#sec-constructors)). Exit disposal order ([§22.13](#sec-static-initialization-order)) is therefore well-defined: the runtime records the single global initialization order.
@@ -5559,7 +5700,27 @@ Static methods, properties, fields, and constructors are declared with `static`.
 
 `const` declarations (with or without `static`) require a compile-time-constant expression ([§17.14](#sec-constant-expressions) — the referenced definition) and a primitive value type or `string`; local `const` declarations are classified by [§21.1](#sec-variable-declarations)'s split: the same two conditions make a compile-time constant, and any other initializer makes a runtime const. `static readonly` accepts any value but is read at runtime.
 
-A static member of a generic class is accessed by supplying the type arguments on the type name in receiver position — `Registry<int>.Register()`, `Cache<string>.Default` — inside the class's own declaration as outside it: there `Registry<T>.Register()` names the current instantiation's member, as the bare `Register()` does ([§14.1](#sec-generic-declarations)). Each distinct instantiation has its own static state ([§22.13](#sec-static-initialization-order)). A static member declared on a base class is a member of every class derived from it ([§2.7](#sec-name-resolution-order)'s enclosing-type rule counts inherited statics; [§12.2](#sec-hiding-is-not-allowed)'s inherited members are visible at the derived declaration site) and may be named through a derived type: where `class D<T>: B<T>` declares no `_c` of its own, `D<string>._c` names the declaring type's cell at the substitution the base clause supplies — `B<string>._c` — and the two spellings are one cell. There is one cell per declaring instantiation, whatever type name reaches it. This is one form of the broader "generic arguments in an expression" family the grammar admits ([Appendix A.7](#sec-expressions)): generic type arguments on a name in receiver position (the static-member form here), and explicit method type arguments at a call site, `obj.Method<int>(args)`, or on a method reference, `obj.Method<int>` ([§27.6](#sec-method-references)). Both supply generic arguments where an expression is expected, which raises the classic generics-vs-less-than ambiguity. The resolution is normative and purely syntactic (no name-resolution feedback):
+A static member of a generic class is accessed by supplying the type arguments on the type name in receiver position — `Registry<int>.Register()`, `Cache<string>.Default` — inside the class's own declaration as outside it: there `Registry<T>.Register()` names the current instantiation's member, as the bare `Register()` does ([§14.1](#sec-generic-declarations)). Each distinct instantiation has its own static state ([§22.13](#sec-static-initialization-order)). A static member declared on a base class is a member of every class derived from it ([§2.7](#sec-name-resolution-order)'s enclosing-type rule counts inherited statics; [§12.2](#sec-hiding-is-not-allowed)'s inherited members are visible at the derived declaration site) and may be named through a derived type: where `class D<T>: B<T>` declares no `_c` of its own, `D<string>._c` names the declaring type's cell at the substitution the base clause supplies — `B<string>._c` — and the two spellings are one cell. There is one cell per declaring instantiation, whatever type name reaches it.
+
+```bezel
+public class Registry<T>
+  private static _count: int := 0;          // WARNING: use it in one domain only
+
+  public static method Register()
+    _count := _count + 1;
+  end Register;
+
+  public static method Total(): int => _count;
+end Registry;
+
+Registry<int>.Register();
+Registry<int>.Register();
+Registry<string>.Register();
+Console.WriteLine(Registry<int>.Total());     // 2
+Console.WriteLine(Registry<string>.Total());  // 1
+```
+
+This is one form of the broader "generic arguments in an expression" family the grammar admits ([Appendix A.7](#sec-expressions)): generic type arguments on a name in receiver position (the static-member form here), and explicit method type arguments at a call site, `obj.Method<int>(args)`, or on a method reference, `obj.Method<int>` ([§27.6](#sec-method-references)). Both supply generic arguments where an expression is expected, which raises the classic generics-vs-less-than ambiguity. The resolution is normative and purely syntactic (no name-resolution feedback):
 
 > After an identifier in expression position, a `<` opens generic arguments iff scanning forward finds a balanced `<…>` group (respecting nesting) whose closing `>` is immediately followed by a token that can continue a primary expression — `.`, `?.`, `(`, or `[` — or by a token that cannot begin an operand — `)`, `]`, `,`, or `;` (a relational `>` always has a right operand, so no relational reading is lost; this is how a method reference at explicit type arguments, `xs.Select(Util.Id<int>)` or `var k := Util.Keep<Pair>;`, parses as one, [§27.6](#sec-method-references)). Otherwise the `<` is the relational operator.
 
@@ -10142,6 +10303,37 @@ The modifier is not admissible in the following positions:
 - Inline-array element types. Writing `[N](owned T)` is not a well-formed syntax — `owned` on inline arrays appears in the slot-marker position `[N owned]T`, not on the element type. To hold owned elements in a resizable collection, use `OwningArray<T>`.
 - Generic type arguments. This version does not admit `owned` on generic type arguments ([§14.4](#sec-owned-as-a-generic-argument)). Use named owning collection types (stdlib [§4](Bezel_Standard_Library.md#sec-system-collections-generic)) or `OwningTask<T>` (stdlib [§6](Bezel_Standard_Library.md#sec-system-threading)) when the use case requires an owning generic.
 
+```bezel
+public class Pool
+  private owned _spare: Connection?;                             // a field
+
+  public constructor(owned first: Connection)                    // a parameter
+    _spare := first;
+  end constructor;
+
+  public method Take(): owned Connection?                        // a return type
+    return move _spare;
+  end Take;
+
+  public static method TryOpen(name: string, out owned conn: Connection?): bool   // an `out` parameter
+    conn := (if name = "" then null else new Connection(name));
+    return name <> "";
+  end TryOpen;
+end Pool;
+
+public choice Answer
+  Reply(owned body: Connection),                                 // a choice payload
+  Nothing;
+end Answer;
+
+var open: (string) -> owned Connection := lambda(name) => new Connection(name);   // the return slot of a function type
+var slots: [2 owned]Connection? := [new Connection("a"), null];  // the slots of an inline array
+
+public record Pair(owned A: Connection, B: int);                 // ERROR: a record field
+private owned _all: Array<owned Connection>;                     // ERROR: a type argument; use `OwningArray<Connection>`
+public method Keep(owned name: string) ... end Keep;             // ERROR: a `string` has no disposal obligation
+```
+
 **Type requirement.** In the method-parameter, return-type, `out`-parameter, lambda-parameter, choice-payload ([§35.1](#sec-choice-declaration)), and function-type parameter/return slot positions above, `owned` requires the declared type to be a class type other than `Type` ([§37.8](#sec-runtime-managed-types): the process-interned type-identity token is runtime-managed and carries no obligation to transfer), an interface type, or a bare type parameter. `Object` is such a class type ([§8.1](#sec-definition)), here and at an `owned` field ([§36.7](#sec-owned-fields)): the marker transfers whatever value the position holds, and a runtime-managed value there — a boxed value, a `string`, a function value — carries no obligation, the discharge points disposing nothing for it ([§8.7](#sec-dispose-is-not-on-object)). The clauses:
 
 1. Move-only value types ([§15.3](#sec-move-only-value-types)): the modifier is admitted-but-redundant — the type's own move semantics already transfer the obligation.
@@ -10163,6 +10355,19 @@ A local's ownership state is one of [K1](#sec-kernel-k1)'s classifications, infe
 - `using var x := expr;` where `expr` is an owned producer or a marked transfer (`using var x := move y;`) is owned, additionally subject to scope-based disposal at the end of the enclosing block. When `expr` is a borrow — for example a call without an owned return, a field or indexer read, or an unmarked read of a borrow-state named binding — `x` is instead a borrow-pin with no disposal obligation ([§37.4](#sec-using-var)); an unmarked read of a class- or interface-typed named owned binding — or a binding atom whose body is one, or an `if`, `case` or `??` arm-meet whose every arm is one — is rejected there ([§37.4](#sec-using-var)), and an unmarked read of a move-only value binding moves instead ([§15.3](#sec-move-only-value-types)).
 - `var x := expr;` takes the ownership state of `expr` (see *Producers*, [§36.4](#sec-producers)); plain `var` does not change the state. A read of a named owned class- or interface-typed binding on the right-hand side is a borrow unless it carries the explicit transfer marker — `var y := move x;` ([§22.3](#sec-parameter-modifiers); see *Move semantics for owned locals*, [§38.1](#sec-move-semantics-for-owned-locals)). A move-only value moves without a marker ([§15.3](#sec-move-only-value-types)).
 - `var x: T;` without an initializer at a non-defaultable `T` is uninitialized: it holds no value, carries no obligation and no borrow source, and may not be read until assigned ([§7.9](#sec-definite-assignment-for-non-nullable-fields)); at a defaultable `T` the declaration is the initialization ([§7.9](#sec-definite-assignment-for-non-nullable-fields)'s *Default initialization*) and the binding carries no obligation and no borrow source either. The declaration fixes no ownership state (the adoption clause below).
+
+```bezel
+var a := new Item(1);         // owned: a fresh value
+var b := a;                   // borrowed: `a` still owns the item
+a := b;                       // ERROR: an owned local takes an owned value
+b := new Item(2);             // ERROR: a borrowed local takes a borrow
+
+var c := move a;              // owned: the item moves from `a` to `c`
+a := new Item(3);             // `a` holds a value again and may be read
+c := new Item(4);             // disposes the item that `c` held
+
+using var d := new Item(5);   // owned, and disposed at the end of the block
+```
 
 #### Assigning to a local that has a state
 
@@ -10194,6 +10399,15 @@ At a join where one edge leaves the local unclassified and another leaves it cla
 #### Where two paths meet
 
 At every control-flow join the compiler applies [K7](#sec-kernel-k7)'s meet to each variable's tracked state (K7.1–K7.4). Two consequences are worth naming: merging a parameter-sourced borrow with a receiver-sourced borrow is fine — K7.2 carries the union, and rejection arises only at a later use or escape that violates a carried constraint; and after a K7.4 join to maybe-consumed the variable may not be read, borrowed from, or consumed, and may not flow around a loop back edge into any use, while scope-end auto-drop applies per-path.
+
+```bezel
+var item := new Item(1);
+if done then
+  Archive(move item);         // `Archive(owned item: Item)`
+end;
+Console.WriteLine(item.N);    // ERROR: on one path `item` has been moved
+// At the end of the scope, the item is disposed on the path that did not move it.
+```
 
 A join at which one edge leaves the local uninitialized is not a meet of two classifications and does not reach K7's lattice at all: after such a join the local is not definitely assigned and may not be read ([§7.9](#sec-definite-assignment-for-non-nullable-fields)), while the classification each assigning edge adopted is carried per-path — an owned value live at scope end on an assigning path is disposed there by [K3.14](#sec-kernel-k3)'s auto-drop, exactly as on any other path, using the same per-path machinery [K7.4](#sec-kernel-k7) names. The analysis is keyed on the definite-assignment machinery of [§7.9](#sec-definite-assignment-for-non-nullable-fields); diagnostics should point at the offending use, not the declaration.
 
