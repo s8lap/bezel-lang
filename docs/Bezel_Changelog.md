@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.384 — December 2026**
+**Companion to the Bezel Language Specification, v0.385 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17459,5 +17459,31 @@ Declarations:
   Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws a diagnostic, with one exception: `rgb[3] := 7;` in §15.1.2 compiles and raises `IndexOutOfRangeException` at run time ([#7437](https://github.com/s8lap/bezel-lang/issues/7437)).
 
   Rule corpus: no change to a case. The coverage matrix is regenerated: its count for §27.1.1 rises by one, because a comment in the new example contains a phrase that it counts.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.385 changelog (v0.384 → v0.385)
+
+**Shorter paragraphs in chapters 2 to 21 (2026-12-30).** A clarification: no rule changes. About 370 long paragraphs and list items are rewritten as short paragraphs and lists. A passage opens with its main rule, and its conditions, exceptions, examples and reasons follow. No paragraph of these chapters is longer than 150 words; 203 were.
+
+Rule and clause numbers, anchors, and the names of bullets and paragraphs that other sections cite are unchanged. A few passages change in more than form:
+
+- **§14.4, *Nullable class types*.** The owning types it speaks of are those that *Class-only restriction on owning generics* lists. The text pointed to "the paragraph above", which lists others.
+- **§8.1.** The rule that a method-local type may not take the name `Object` stands beside the ban, and no longer in the list of declarations that are ordinary.
+- **§8.5, `Range<T>`.** A sentence with unbalanced parentheses is made whole.
+- **§9.2, *Dispatch modifiers on value kinds*.** "An interface member at that signature" stands directly after the sentence that names the signature.
+- **Remarks on earlier revisions** are removed from §6.6, §9.2, §9.4, §11.2, §15.3, §17.15 and §19.3.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec chapters 2 to 12 and 14 to 21, and §13.3.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
 
   Doc-example corpus: not regenerated (#1380).
