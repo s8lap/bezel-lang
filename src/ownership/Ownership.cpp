@@ -3983,14 +3983,7 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
                 condTrueEdgeOutOwnedSyms_[&block] = std::move(trueSyms);
         }
         // §39.2: read before the condition's own consumes take effect.
-        if (!suppressDiag_)
-            common::forEachSyncSubExpr(
-                block.condition, [&](const ast::Expr& node) {
-                    if (const auto* call = dynamic_cast<const ast::CallExpr*>(&node))
-                        checkArgumentConsumeFreeze(call->args);
-                    else if (const auto* made = dynamic_cast<const ast::NewExpr*>(&node))
-                        checkArgumentConsumeFreeze(made->args);
-                });
+        if (!suppressDiag_) checkOperandConsumesIn(*block.condition);
         handleDischarge(*block.condition);
         // §27 / §28.3 v0.184 (#1967): a controlling expression (if / while
         // condition) is reached by handleDischarge but not by the
@@ -18594,6 +18587,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             // fix #9085 (§28.2, v0.359): the `const` twin of the `var` bind
             // above — §28.2 names both spellings. // per §28.2, §21.1
             bindHeldBorrows(findLocalSymbol(*lc), lc->value.get());
+            checkOperandConsumesIn(*lc->value);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*lc->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -18705,6 +18699,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         if (auto* heldTid =
                 dynamic_cast<const ast::IdentifierExpr*>(as->target.get()))
             dropHeldBorrowsOnSourceStore(*heldTid);
+        checkStoreConsumeFreeze(*as);
         // fix #8935 (§28.3.7, v0.359): the lambda-body store into an `owned`
         // field gets the same redundant-marker check as a method-body store
         // (the helper is shared with visitStmt; no second copy of the rule).
@@ -19365,6 +19360,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     }
     if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
         if (ts->value) {
+            checkOperandConsumesIn(*ts->value);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*ts->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19374,6 +19370,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     }
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
         if (ifs->ifBranch.condition) {
+            checkOperandConsumesIn(*ifs->ifBranch.condition);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*ifs->ifBranch.condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19453,6 +19450,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         for (const auto& el : ifs->elifBranches) {
             states_ = savedIfStates;
             if (el.condition) {
+                checkOperandConsumesIn(*el.condition);
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
                 collectBodyLambdasExpr(*el.condition, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19501,6 +19499,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     }
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
         if (ws->condition) {
+            checkOperandConsumesIn(*ws->condition);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*ws->condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19581,6 +19580,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     }
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         if (fs->iterable) {
+            checkOperandConsumesIn(*fs->iterable);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*fs->iterable, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19779,6 +19779,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     }
                 }
             }
+            checkOperandConsumesIn(*ds->value);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*ds->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -19956,6 +19957,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 // same order as the ExpressionStmt arm (discharge first, then
                 // nested lambdas).
                 handleDischarge(*arm.guard);
+                checkOperandConsumesIn(*arm.guard);
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
                 collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -20038,6 +20040,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     }
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
         if (cs->scrutinee) {
+            checkOperandConsumesIn(*cs->scrutinee);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
             collectBodyLambdasExpr(*cs->scrutinee, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
@@ -20078,12 +20081,14 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         for (const auto& arm : cs->arms) {
             states_ = savedCaseStates;
             if (arm.guard) {
+                checkOperandConsumesIn(*arm.guard);
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
                 collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyUsingVarBorrowPinInLambdaBody(*nested);
             }
             if (arm.exprBody) {
+                checkOperandConsumesIn(*arm.exprBody);
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
                 collectBodyLambdasExpr(*arm.exprBody, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)

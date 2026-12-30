@@ -4530,7 +4530,32 @@ private:
     void checkEnumeratedQueryOverDisposedCaptures(const ast::Expr& source);
     void checkQueriesEnumeratedByCall(const ast::Expr& call, const ast::Expr* callee,
                                       const std::vector<ast::CallArgument>& args);
-    void checkArgumentConsumeFreeze(const std::vector<ast::CallArgument>& args);
+    // §39.2: a consume in an argument of a call, or on the right side of a store, of a
+    // value that the call's receiver or an earlier argument, or the object that holds
+    // the store's target, borrows.
+    void checkOperandConsumeFreeze(const ast::Expr& operation);
+    void checkOperandConsumesIn(const ast::Expr& e);  // in `e` and what is in it
+    void checkStoreConsumeFreeze(const ast::AssignmentStmt& store);
+    // The operands that borrow while a later one is evaluated: their holder sources,
+    // and the expressions, for a consume of a field they are read through.
+    struct LentOperands {
+        std::vector<sema::Symbol*> sources;
+        std::vector<const ast::Expr*> values;
+    };
+    bool isSameWrittenPlace(const ast::Expr& left, const ast::Expr& right) const;
+    bool isReadThrough(const ast::Expr& e, const ast::Expr& place) const;
+    static std::string writtenPlaceText(const ast::Expr& e);
+    void lendOperand(const ast::Expr& operand, LentOperands& lent);
+    void lendInPlace(const ast::Expr& object, LentOperands& lent);
+    const ast::Expr* consumedMoveOnlyArgument(const ast::Expr* callee,
+                                              const CalleeFormals& formals,
+                                              const ast::CallArgument& arg) const;
+    // Visit each binding or place whose value the evaluation of `value`, stored at a
+    // slot of `slotType`, consumes.
+    void forEachConsumedPlace(const ast::Expr& value, const sema::TypeRef* slotType,
+                              const std::function<void(const ast::Expr&)>& fn);
+    bool refuseConsumeOfLent(const ast::Expr& consumed, const LentOperands& lent,
+                             std::string_view holder);
     sema::Symbol* disposedCaptureOf(const ast::Expr& value) const;
     // §28.2 (v0.357), #7435: the lambda literal a function-typed local names
     // when it is invoked — its own initializer (`scopedLambdaLocalInit_`), or

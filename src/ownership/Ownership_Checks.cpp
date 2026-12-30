@@ -3208,6 +3208,7 @@ void MethodOwnership::markCaseExprOwnedScrutineeInStmt(const ast::Stmt& s) {
 }
 
 void MethodOwnership::handleDischarge(const ast::Expr& e) {
+    if (lambdaPrepassStmtDepth_ > 0) checkOperandConsumeFreeze(e);  // per §39.2
     // §31.1 / §28.8 / §17.12 (issue #406): a `throw` in EXPRESSION position
     // (`x ?? throw new Wrap(b)`, `case ... => throw new Wrap(b)`) is a
     // `ThrowExpr` wrapping its operand, whereas a statement-level `throw` is a
@@ -5612,7 +5613,6 @@ void MethodOwnership::checkInvokedClosureOverDisposedCapture(
         const ast::CallExpr& call) {
     if (lambdaPrepassStmtDepth_ == 0) return;
     checkPassedClosuresOverDisposedCaptures(call, call.callee.get(), call.args);
-    checkArgumentConsumeFreeze(call.args);
     const auto* calleeId =
         dynamic_cast<const ast::IdentifierExpr*>(call.callee.get());
     if (!calleeId) return;
@@ -5625,6 +5625,9 @@ void MethodOwnership::checkInvokedClosureOverDisposedCapture(
 }
 
 void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
+    // A lambda body is not reached by `scanCapturedOwnedConsumeExpr`, which asks this
+    // for a method body.
+    if (lambdaPrepassStmtDepth_ > 0) checkOperandConsumeFreeze(e);
     // §17.15 (v0.216, #2098): a binding atom reached in ANY read position is
     // processed exactly once per block visit (clauses → body → boundary);
     // handleDischarge's fallback routes here too, so this one arm covers
@@ -7597,43 +7600,301 @@ sema::Symbol* MethodOwnership::disposedCaptureOf(const ast::Expr& value) const {
     return nullptr;
 }
 
+// Whether two written places are one: the same binding, or the same field or slot of
+// the same place. `!`, casts and a written `this.` change nothing.
+bool MethodOwnership::isSameWrittenPlace(const ast::Expr& left,
+                                         const ast::Expr& right) const {
+    const auto withoutThis = [](const ast::Expr& e) {
+        const ast::Expr* const place = peelTopCastBang(&e);
+        const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(place);
+        const auto* root = member ? dynamic_cast<const ast::IdentifierExpr*>(
+                                        peelTopCastBang(member->target.get()))
+                                  : nullptr;
+        return std::pair(place, !member || (root && root->name == "this"));
+    };
+    const auto [a, aIsRoot] = withoutThis(left);
+    const auto [b, bIsRoot] = withoutThis(right);
+    if (const auto* n = dynamic_cast<const ast::IntLiteralExpr*>(a)) {
+        const auto* m = dynamic_cast<const ast::IntLiteralExpr*>(b);
+        return m && n->text == m->text;
+    }
+    const auto* const ai = dynamic_cast<const ast::IndexExpr*>(a);
+    const auto* const bi = dynamic_cast<const ast::IndexExpr*>(b);
+    if (ai || bi) {
+        if (!ai || !bi || ai->indices.size() != bi->indices.size() ||
+            !isSameWrittenPlace(*ai->target, *bi->target))
+            return false;
+        for (std::size_t i = 0; i < ai->indices.size(); ++i)
+            if (!ai->indices[i].value || !bi->indices[i].value ||
+                !isSameWrittenPlace(*ai->indices[i].value, *bi->indices[i].value))
+                return false;
+        return true;
+    }
+    const sema::Symbol* const named = ctx_.exprSymbol(*a);
+    if (!named || named != ctx_.exprSymbol(*b) || aIsRoot != bIsRoot) return false;
+    if (aIsRoot) return true;
+    return isSameWrittenPlace(
+        *dynamic_cast<const ast::MemberAccessExpr*>(a)->target,
+        *dynamic_cast<const ast::MemberAccessExpr*>(b)->target);
+}
+
+// Whether the value of `e` is read through `place`: `x.F!.Child()` through `x.F`.
+bool MethodOwnership::isReadThrough(const ast::Expr& e, const ast::Expr& place) const {
+    for (const ast::Expr* link = peelTopCastBang(&e); link;) {
+        if (isSameWrittenPlace(*link, place)) return true;
+        const ast::Expr* next = nullptr;
+        if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(link))
+            next = member->target.get();
+        else if (const auto* nullable =
+                     dynamic_cast<const ast::NullCondMemberExpr*>(link))
+            next = nullable->target.get();
+        else if (const auto* index = dynamic_cast<const ast::IndexExpr*>(link))
+            next = index->target.get();
+        else if (const auto* call = dynamic_cast<const ast::CallExpr*>(link))
+            next = call->callee.get();
+        else if (const auto* maybe = dynamic_cast<const ast::NullCondCallExpr*>(link))
+            next = maybe->callee.get();
+        link = next ? peelTopCastBang(next) : nullptr;
+    }
+    return false;
+}
+
+// The spelling of a place, for a message.
+std::string MethodOwnership::writtenPlaceText(const ast::Expr& e) {
+    const ast::Expr* const place = peelTopCastBang(&e);
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(place))
+        return std::string(name->name);
+    if (const auto* number = dynamic_cast<const ast::IntLiteralExpr*>(place))
+        return std::string(number->text);
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(place))
+        return writtenPlaceText(*member->target) + "." + std::string(member->member);
+    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(place)) {
+        std::string text = writtenPlaceText(*index->target) + "[";
+        for (std::size_t i = 0; i < index->indices.size(); ++i) {
+            if (i) text += ", ";
+            if (index->indices[i].value) text += writtenPlaceText(*index->indices[i].value);
+        }
+        return text + "]";
+    }
+    return "…";
+}
+
+void MethodOwnership::lendOperand(const ast::Expr& operand, LentOperands& lent) {
+    std::vector<sema::Symbol*> from = borrowSourcesForExpr(operand).all;
+    // "A live local of a value type that holds borrows … counts as a live local borrow
+    // of every held borrow's source": a record, a span, a frame.
+    if (const ast::IdentifierExpr* const root = identifierRoot(operand);
+        root && usingPinTypeHoldsBorrow(ctx_.exprType(operand)))
+        anyCarriedSourceLiveAt(ctx_.exprSymbol(*root), operand.span.begin.offset,
+                               [&](sema::Symbol* held) {
+                                   from.push_back(held);
+                                   return false;
+                               });
+    lent.sources.insert(lent.sources.end(), from.begin(), from.end());
+    if (!from.empty()) lent.values.push_back(&operand);
+}
+
+// A receiver or a store's target object is lent in place where it is a move-only
+// value or an inline array (§9.4), at which no borrow is read.
+void MethodOwnership::lendInPlace(const ast::Expr& object, LentOperands& lent) {
+    lendOperand(object, lent);
+    const ast::Expr* const place = peelTopCastBang(&object);
+    if (sema::Symbol* const whole = ctx_.exprSymbol(*place); ownsMoveOnlyValue(whole))
+        lent.sources.push_back(whole);
+    const sema::TypeRef* const type = ctx_.exprType(*place);
+    const char* kind = nullptr;
+    if (!type || (type->kind != sema::TypeRef::Kind::InlineArray &&
+                  !common::isMoveOnlyValueType(type, ctx_, kind)))
+        return;
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(place))
+        lendInPlace(*member->target, lent);
+    else if (const auto* index = dynamic_cast<const ast::IndexExpr*>(place))
+        lendInPlace(*index->target, lent);
+}
+
+// The binding of a move-only value that `arg` gives to the callee without a marker
+// (§15.3 *Parameter passing*), or null.
+const ast::Expr* MethodOwnership::consumedMoveOnlyArgument(
+    const ast::Expr* callee, const CalleeFormals& formals,
+    const ast::CallArgument& arg) const {
+    const ast::Expr* const passed =
+        arg.value ? peelTopCastBang(arg.value.get()) : nullptr;
+    return formals.valid() && dynamic_cast<const ast::IdentifierExpr*>(passed) &&
+                   ownsMoveOnlyValue(ctx_.exprSymbol(*passed)) &&
+                   moveOnlyArgIsConsumed(callee, arg)
+               ? passed
+               : nullptr;
+}
+
+void MethodOwnership::forEachConsumedPlace(
+    const ast::Expr& value, const sema::TypeRef* slotType,
+    const std::function<void(const ast::Expr&)>& fn) {
+    const auto literal = [&](const ast::Expr* e, const sema::TypeRef* type) {
+        const auto* elements = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+        if (!elements || !type) return;
+        forEachOwningLiteralSlotBinding(
+            *elements, type,
+            [&](const ast::CollectionLiteralExpr&, std::size_t,
+                const ast::IdentifierExpr* element, sema::Symbol*) {
+                if (element) fn(*element);
+            });
+    };
+    const auto arguments = [&](const ast::Expr* callee, const CalleeFormals& formals,
+                               const std::vector<ast::CallArgument>& args) {
+        if (!formals.valid()) return;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (!args[i].value) continue;
+            literal(args[i].value.get(), boundFormalTypeRef(ctx_, args, i, formals));
+            if (const ast::Expr* const passed =
+                    consumedMoveOnlyArgument(callee, formals, args[i]))
+                fn(*passed);
+        }
+    };
+    literal(&value, slotType);
+    common::forEachSyncSubExpr(&value, [&](const ast::Expr& node) {
+        if (dynamic_cast<const ast::MarkedTransferExpr*>(&node))
+            fn(node);
+        else if (const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&node);
+                 unary && unary->op == "move" && unary->operand)
+            fn(*peelTopCastBang(unary->operand.get()));
+        else if (const auto* call = dynamic_cast<const ast::CallExpr*>(&node))
+            arguments(call->callee.get(),
+                      calleeOrChainFormals(call->callee.get(), call->args), call->args);
+        else if (const auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&node))
+            arguments(nc->callee.get(),
+                      calleeOrChainFormals(nc->callee.get(), nc->args), nc->args);
+        else if (const auto* made = dynamic_cast<const ast::NewExpr*>(&node))
+            arguments(nullptr, resolveCtorParams(*made, ctx_), made->args);
+    });
+}
+
+bool MethodOwnership::refuseConsumeOfLent(const ast::Expr& consumed,
+                                          const LentOperands& lent,
+                                          std::string_view holder) {
+    const sema::Symbol* const binding = ctx_.exprSymbol(consumed);
+    const auto* const marked = dynamic_cast<const ast::MarkedTransferExpr*>(&consumed);
+    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&consumed);
+    const bool isLent =
+        (binding && std::find(lent.sources.begin(), lent.sources.end(), binding) !=
+                        lent.sources.end()) ||
+        (!marked && std::any_of(lent.values.begin(), lent.values.end(),
+                                [&](const ast::Expr* value) {
+                                    return isReadThrough(*value, consumed);
+                                }));
+    if (!isLent) return false;
+    const std::string place = marked ? std::string(marked->name)
+                              : name ? std::string(name->name)
+                                     : writtenPlaceText(consumed);
+    reportOnce(Severity::Error, consumed.span.begin,
+               "cannot consume `" + place + "` here: " + std::string(holder) +
+                   " (§39.2) — transfer `" + place +
+                   "` first and borrow from the new owner, or borrow after the "
+                   "transfer");
+    return true;
+}
+
 // §39.2: "A borrow of the consumed binding passed as an argument or operand
 // evaluated before a consuming argument of the same call" is live at that argument,
-// "its use being the call itself": `Sink(x, move x)`, `Sink(x.Child(), move x)`.
-void MethodOwnership::checkArgumentConsumeFreeze(
-    const std::vector<ast::CallArgument>& args) {
-    std::vector<sema::Symbol*> lent;
-    for (const ast::CallArgument& arg : args) {
-        if (!arg.value) continue;
-        const auto freeze = [&](const ast::Expr& consumed, std::string_view name) {
-            const sema::Symbol* const sym = ctx_.exprSymbol(consumed);
-            if (sym && std::find(lent.begin(), lent.end(), sym) != lent.end())
-                reportOnce(Severity::Error, consumed.span.begin,
-                           "cannot consume `" + std::string(name) +
-                               "` here: an earlier argument of this call is a live "
-                               "borrow of it, which the callee would hold beside its "
-                               "`owned` parameter (§39.2) — transfer `" +
-                               std::string(name) +
-                               "` first and borrow from the new owner, or borrow "
-                               "after the call");
-        };
-        bool moves = false;
-        common::forEachSyncSubExpr(arg.value.get(), [&](const ast::Expr& node) {
-            if (const auto* marked = dynamic_cast<const ast::MarkedTransferExpr*>(&node)) {
-                moves = true;
-                freeze(*marked, marked->name);
-            } else if (const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&node);
-                       unary && unary->op == "move" && unary->operand) {
-                moves = true;
-                if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
-                        peelTopCastBang(unary->operand.get())))
-                    freeze(*name, name->name);
-            }
-        });
-        if (moves || !arg.modifier.empty()) continue;
-        const std::vector<sema::Symbol*> from = borrowSourcesForExpr(*arg.value).all;
-        lent.insert(lent.end(), from.begin(), from.end());
+// "its use being the call itself": `Sink(x, move x)`, `Sink(x.Child(), move x)`. "The
+// receiver of the call counts too, an extension method's included": `x.Eat(move x)`.
+void MethodOwnership::checkOperandConsumeFreeze(const ast::Expr& operation) {
+    const ast::Expr* callee = nullptr;
+    const std::vector<ast::CallArgument>* args = nullptr;
+    CalleeFormals formals;
+    LentOperands receiver;
+    bool isFunctionValue = false;
+    const auto lendCaptures = [&](const ast::Expr& function) {
+        isFunctionValue = true;
+        forEachSinkCapture(function,
+                           [&](const ast::IdentifierExpr&, sema::Symbol* captured) {
+                               receiver.sources.push_back(captured);
+                           });
+    };
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(&operation)) {
+        callee = call->callee.get();
+        args = &call->args;
+        if (isFunctionValueCall(*call)) lendCaptures(*callee);
+        else if (const auto* member =
+                     dynamic_cast<const ast::MemberAccessExpr*>(callee))
+            lendInPlace(*member->target, receiver);
+        else if (const auto* nullable =
+                     dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+            lendInPlace(*nullable->target, receiver);
+    } else if (const auto* nc =
+                   dynamic_cast<const ast::NullCondCallExpr*>(&operation)) {
+        callee = nc->callee.get();
+        args = &nc->args;
+        lendCaptures(*callee);
+    } else if (const auto* made = dynamic_cast<const ast::NewExpr*>(&operation)) {
+        args = &made->args;
+        formals = resolveCtorParams(*made, ctx_);
+    } else if (const auto* read = dynamic_cast<const ast::IndexExpr*>(&operation)) {
+        args = &read->indices;
+        lendInPlace(*read->target, receiver);
+    } else {
+        return;
     }
+    if (callee) formals = calleeOrChainFormals(callee, *args);
+    LentOperands earlier;
+    for (std::size_t i = 0; i < args->size(); ++i) {
+        const ast::CallArgument& arg = (*args)[i];
+        if (!arg.value) continue;
+        bool consumes = false;
+        const auto refuse = [&](const ast::Expr& consumed) {
+            consumes = true;
+            if (!refuseConsumeOfLent(consumed, receiver,
+                                     isFunctionValue
+                                         ? "the function value that this call invokes "
+                                           "captures it, so its body would read a value "
+                                           "that its `owned` parameter took"
+                                         : "the receiver of this call is a live borrow "
+                                           "of it, which the callee would hold beside "
+                                           "its `owned` parameter"))
+                refuseConsumeOfLent(consumed, earlier,
+                                    "an earlier argument of this call is a live borrow "
+                                    "of it, which the callee would hold beside its "
+                                    "`owned` parameter");
+        };
+        if (const ast::Expr* const passed = consumedMoveOnlyArgument(callee, formals, arg))
+            refuse(*passed);
+        forEachConsumedPlace(*arg.value,
+                             formals.valid() ? boundFormalTypeRef(ctx_, *args, i, formals)
+                                             : nullptr,
+                             refuse);
+        if (!consumes && arg.modifier.empty()) lendOperand(*arg.value, earlier);
+    }
+}
+
+void MethodOwnership::checkOperandConsumesIn(const ast::Expr& e) {
+    common::forEachSyncSubExpr(
+        &e, [&](const ast::Expr& node) { checkOperandConsumeFreeze(node); });
+}
+
+// §39.2: "So does the target of an assignment that consumes its right side" count.
+// "What counts is the object that holds the target, `x` in `x.Next`", and "it counts
+// for every consume on the right side"; and "A `move` out of a field or an owning slot
+// that the target is reached through is rejected too".
+void MethodOwnership::checkStoreConsumeFreeze(const ast::AssignmentStmt& store) {
+    if (!store.target || !store.value) return;
+    const ast::Expr* const target = peelTopCastBang(store.target.get());
+    const auto* const member = dynamic_cast<const ast::MemberAccessExpr*>(target);
+    const auto* const index = dynamic_cast<const ast::IndexExpr*>(target);
+    if (!member && !index) return;
+    LentOperands holder;
+    lendInPlace(member ? *member->target : *index->target, holder);
+    const auto refuse = [&](const ast::Expr& consumed) {
+        refuseConsumeOfLent(consumed, holder,
+                            "the target of this assignment is reached through a live "
+                            "borrow of it, so the value would be stored in itself or "
+                            "in an object that has ended");
+    };
+    forEachConsumedPlace(*store.value, ctx_.exprType(*target), refuse);
+    const ast::Expr* const value = peelTopCastBang(store.value.get());
+    if (dynamic_cast<const ast::IdentifierExpr*>(value) &&
+        (targetIsOwnedField(*target) || indexerSetterTakesOwned(*target) ||
+         propertySetterTakesOwned(*target) || targetIsOwningInlineArraySlot(*target) ||
+         ownsMoveOnlyValue(ctx_.exprSymbol(*value))))
+        refuse(*value);
 }
 
 // §28.2 (v0.357), #7435: see the declaration.
@@ -8706,7 +8967,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             checkPassedClosuresOverDisposedCaptures(*call, call->callee.get(),
                                                     call->args);
             checkQueriesEnumeratedByCall(*call, call->callee.get(), call->args);
-            checkArgumentConsumeFreeze(call->args);
+            checkOperandConsumeFreeze(*call);
         }
         for (const auto& a : call->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -8743,7 +9004,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*nc, nc->callee.get(), nc->args);
             checkQueriesEnumeratedByCall(*nc, nc->callee.get(), nc->args);
-            checkArgumentConsumeFreeze(nc->args);
+            checkOperandConsumeFreeze(*nc);
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -8808,7 +9069,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             checkPassedClosuresOverDisposedCaptures(*ne, nullptr, ne->args);
             if (!resolveCtorParams(*ne, ctx_).primaryCtor)
                 checkQueriesEnumeratedByCall(*ne, nullptr, ne->args);
-            checkArgumentConsumeFreeze(ne->args);
+            checkOperandConsumeFreeze(*ne);
         }
         for (const auto& a : ne->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -8827,6 +9088,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                     argConsumesBareBinding(a, /*ownedSinkParam=*/false))
                     recordStatementConsumedBinding(*a.value);
         }
+        if (!insideLambda) checkOperandConsumeFreeze(*ix);
         if (ix->target) scanCapturedOwnedConsumeExpr(*ix->target, insideLambda);
         for (const auto& a : ix->indices)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -9015,6 +9277,7 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         return;
     }
     if (const auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+        if (!insideLambda) checkStoreConsumeFreeze(*as);
         // Reassignment / compound assignment of a captured owned binding: §28.3
         // "assignment to it … [is a] compile error." (A plain `:=` rebind would
         // drop the still-owned value while the enclosing scope disposes it.)
