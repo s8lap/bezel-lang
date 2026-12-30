@@ -17431,8 +17431,8 @@ Declarations:
 
   Newly rejected: nothing. Newly admitted: nothing.
 
-  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws a diagnostic.
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, with one exception, and every line marked `ERROR` or `WARNING` draws a diagnostic. The exception is the last example of §36.3: without its `ERROR` line the compiler still rejects it, because it does not yet dispose a local per path at the end of the scope when only one path has moved it ([#7410](https://github.com/s8lap/bezel-lang/issues/7410)).
 
-  Rule corpus: no change to a case. The coverage matrix is regenerated.
+  Rule corpus: no change to a case, and none to the coverage matrix.
 
   Doc-example corpus: not regenerated (#1380).
