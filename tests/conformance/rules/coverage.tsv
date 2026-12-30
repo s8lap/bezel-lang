@@ -226,7 +226,7 @@ spec	26.6	Multiple blocks for the same type	1	0	3	0	0	1	0	2	covered
 spec	26.7	Ownership in extensions	1	0	44	3	0	22	0	19	covered
 spec	27	Lambdas and Function Types	0	0	6	0	0	0	0	6	covered
 spec	27.1	Function types	2	0	11	3	0	4	0	4	covered
-spec	27.1.1	Function-type assignability	4	1	52	4	0	34	0	14	covered
+spec	27.1.1	Function-type assignability	5	1	52	4	0	34	0	14	covered
 spec	27.2	Nullable function types	0	0	6	0	0	3	0	3	covered
 spec	27.3	Lambda expressions	7	1	109	3	0	38	0	68	covered
 spec	27.4	Parameter type inference	3	0	6	0	0	3	0	3	covered

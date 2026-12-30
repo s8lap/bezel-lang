@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.383 — December 2026**
+**Version 0.384 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -1136,6 +1136,27 @@ A field whose type is defaultable ([§17.11](#sec-the-default-operator) — ever
 
 The same split applies in the standard `var`-declaration case: a local of defaultable type can be declared without an initializer (it gets the type's default — `0` for `var n: int;`, `null` for a nullable local, and per-slot for an inline array, [§15.1](#sec-inline-arrays)); a local of non-defaultable type must be assigned before it is read.
 
+```bezel
+public class Account
+  public Name: string;                 // no default: every constructor assigns it
+  public Currency: string := "EUR";    // a field initializer
+  public Balance: decimal;             // defaultable: starts at 0
+  public Parent: Account?;             // defaultable: starts at null
+
+  public constructor(name: string)
+    Name := name;
+  end constructor;
+
+  public constructor()                 // ERROR: `Name` has no value when this constructor returns
+  end constructor;
+end Account;
+
+var n: int;
+Console.WriteLine(n);                  // 0
+var s: string;
+Console.WriteLine(s);                  // ERROR: `s` has no default and is not assigned
+```
+
 <a id="sec-generics-and-nullability"></a>
 ### 7.10 Generics and nullability
 
@@ -1160,6 +1181,15 @@ Inside the generic body, T is non-nullable under any type-bound constraint.
 `T?` always means "the nullable form of T," regardless of constraint. Under `where T: notnull`, `T` is the non-nullable form and `T?` is the nullable companion.
 
 **`?` is idempotent under substitution.** When an unconstrained `T` is instantiated with a nullable type `U?`, the substituted `T?` denotes `U?` itself — there is no two-level optional, consistent with the grammar (Appendix A: `Type ::= TypeNoNullable "?"?`, at most one `?`) and with [§8.6](#sec-boxing)'s single-wrapper boxing. Consequently an API whose result type is `T?` (e.g. the stdlib `FirstOrNull` family) cannot distinguish "no value" from "a present `null`" when instantiated at a nullable `T`; callers who need the distinction use the shape that carries it (`Count`/index checks, or the `Try` pattern). A field or local of bare type `T` under an unconstrained parameter — or of any type the constraints in scope do not establish defaultable ([§17.11](#sec-the-default-operator); an inline array `[3]T` among them) — follows [§7.9](#sec-definite-assignment-for-non-nullable-fields)'s non-nullable-reference rules (must-initialize, no vacuous `null` default), since T may be instantiated non-nullable or non-defaultable; reads remain conservatively possibly-null per this section.
+
+```bezel
+public static method First<T>(items: Array<T>): T? => (if items.Count = 0 then null else items[0]);
+
+var numbers: Array<int> := [];
+var a := First<int>(numbers);          // `a` is an `int?`
+var names: Array<string?> := [null, "Ann"];
+var b := First<string?>(names);        // `b` is a `string?`: this null is the first element
+```
 
 <a id="sec-lifted-operators"></a>
 ### 7.11 Operators over nullable operands
@@ -1448,6 +1478,33 @@ Admissible component types (one recursive rule, applied per storage component):
 
 Such a record is said to be auto-hashable — a derived type property ([§3.6](#sec-derived-type-properties)). The generated `=` compares each auto-property by its declared type's `=` (an enum component that has none, declaring its own `Equals` without the overloads, by that `Equals`, [§10.5](#sec-restrictions)); the generated `GetHashCode` combines per-property hashes; the generated `ToString` produces `"TypeName(Prop1: value1, Prop2: value2)"` over the auto-properties in declaration order (matching the positional-record form in [§8.5](#sec-tostring)). Computed (expression-bodied) properties are not part of the equality comparison or the ToString output even when they are visible on the public surface — equality and the auto-formatted representation are always over storage, never over derived values. That storage-vs-derived rule is a statement about the declaration surface ([#3131](https://github.com/s8lap/bezel-lang/issues/3131)): for a user-authored record the two coincide — storage is the auto-properties, and the derived tier is exactly the expression-bodied spelling, the only computed form this section admits. For a compiler-intrinsic body record, whose implementation may store fewer slots than its declaration states, the plain-declared properties are the auto-property surface whatever the intrinsic's layout: stdlib [§9.8](Bezel_Standard_Library.md#sec-ranget)'s `Range<T>` declares six, and its generated `ToString` renders all six ([§8.5](#sec-tostring)), the intrinsically-derived pair recomputed by the same [§16.3](#sec-range-operations) rules its member reads use — with equality indifferent to the distinction, the derived pair being a function of the stored components, so the storage reading and the declared-surface reading of the generated `=` coincide.
 
+```bezel
+public record Person
+  public readonly property Name: string;
+  public readonly property Age: int;
+  public property IsAdult: bool => Age >= 18;    // computed: takes no part in equality
+
+  public constructor(name: string, age: int)
+    Name := name;
+    Age := age;
+  end constructor;
+end Person;
+
+var ann := new Person("Ann", 30);
+Console.WriteLine(ann = new Person("Ann", 30));  // True
+Console.WriteLine(ann);                          // Person(Name: Ann, Age: 30)
+
+public record Cached
+  public Size: int;                              // a field, not an auto-property: `Cached` has no generated `=`
+
+  public constructor(size: int)
+    Size := size;
+  end constructor;
+end Cached;
+
+var same := new Cached(1) = new Cached(1);       // ERROR: declare `=` and `<>`, or make `Size` an auto-property
+```
+
 A body record is not auto-hashable — and `=` on it without an explicit overload is a compile error — when it contains:
 
 - An explicit field declaration (storage that is not an auto-property) — unless the field is marked `equality skip` (the clause below), which removes it from the membership computation entirely: a skipped member cannot disqualify the record.
@@ -1704,6 +1761,23 @@ As noted above, a record whose only reference-typed fields are of declared runti
 
 A record or enum that declares conformance to `ISerializable` and/or `IDeserializable` (standard library [§2.14](Bezel_Standard_Library.md#sec-serialization-vocabulary)) and satisfies the synthesis-eligibility rule below has the corresponding member bodies generated by the compiler — the same opt-in-by-conformance, structural compile-time generation as auto-equality ([§9.2](#sec-body-records)). Declaring the conformance is the opt-in; the synthesis is automatic when eligible and a compile error at the conformance declaration when not.
 
+```bezel
+public enum Status
+  Open,
+  Closed;
+end Status;
+
+public record Money(Amount: int, Currency: string): ISerializable, IDeserializable;
+public record Invoice(Id: int, Total: Money, Status: Status): ISerializable, IDeserializable;
+
+using var s := new JsonSerializer();
+new Invoice(7, new Money(20, "EUR"), Status.Closed).Serialize(s);
+var text := s.ToString();                // {"Id":7,"Total":{"Amount":20,"Currency":"EUR"},"Status":"Closed"}
+
+using var d := new JsonDeserializer(text);
+var copy := Invoice.Deserialize(d);      // equal to the invoice that was written
+```
+
 <a id="sec-synthesis-eligibility"></a>
 #### Synthesis-eligibility
 
@@ -1817,6 +1891,26 @@ By default the synthesized form uses each component's declared name as its seria
 - `serialized optional` — read/write tolerance for that component. On write, if the component is a nullable `T?` whose value is null, the field is omitted (rather than written as `WriteNull`); otherwise it is written normally. On read, a missing field yields `default(T)` instead of raising `SerializationException`; a present field is read normally. A `serialized optional` component whose type is not defaultable ([§17.11](#sec-the-default-operator)) is a compile error at the conformance declaration (a missing field would have no value to supply), exactly as for `serialized skip` below; the same holds for a choice payload field marked `serialized optional`. The remedy is the nullable form. This per-field missing-field tolerance is orthogonal to the unknown-field policy, a property of the deserialization operation (stdlib [§2.15](Bezel_Standard_Library.md#sec-concrete-serialization-formats)); the two compose freely. Not admitted on enum constants.
 - `serialized "<name>" optional` — both of the above on the same component: renamed and tolerant. This is the common real-world case (an externally-named field that may be absent), so the grammar admits the combination directly rather than forcing a choice.
 - `serialized skip` — the component is excluded from both directions entirely. The synthesized `Serialize` does not write it; the synthesized `Deserialize` does not read it and supplies the component's `default(T)` ([§17.11](#sec-the-default-operator)) to the constructor. A `serialized skip` component whose type is not defaultable ([§17.11](#sec-the-default-operator)) is a compile error at the conformance declaration (the synthesized `Deserialize` would have no value to construct with). `skip` is mutually exclusive with a name or `optional` (excluding a field and renaming/tolerating it are contradictory; the grammar does not admit the combination). Not admitted on enum constants ([Appendix A](#sec-appendix-a) grammar note): an enum value is a single member, not an omittable field.
+
+```bezel
+public enum State
+  Open,
+  Closed serialized "done";
+end State;
+
+public record Order(
+  Id: int,
+  State: State serialized "state",
+  Note: string? serialized optional,
+  Draft: bool serialized skip): ISerializable, IDeserializable;
+
+using var s := new JsonSerializer();
+new Order(7, State.Closed, null, true).Serialize(s);
+var text := s.ToString();                // {"Id":7,"state":"done"}
+
+using var d := new JsonDeserializer(text);
+var order := Order.Deserialize(d);       // `Note` is null, and `Draft` is its default, false
+```
 
 The clause attaches to the member it affects and is total: a component with no `serialized` clause is coded under its own name, always, so adding a component never silently drops it from serialization (the all-or-nothing key-list failure mode: rationale [§5.19](Bezel_Design_Rationale.md#sec-serialization-without-reflection)). A `serialized` clause on a member of a type that declares no serialization conformance, or on a member of a type whose serialization is hand-written (synthesis suppressed — see below), is a compile error: the clause only has meaning as an input to synthesis, and silently ignoring it would be the kind of inert-looking-but-load-bearing annotation [§18](Bezel_Design_Rationale.md#sec-things-deferred) warns against.
 
@@ -2360,6 +2454,20 @@ Declaring a member in a derived class with the same name as any inherited member
 
 The rule is not limited to instance members. A static member's name is likewise unavailable for redeclaration in a derived class — static members cannot be virtual ([§12.1](#sec-members-are-non-virtual-by-default)), so no `override` escape exists for them. Operator declarations are covered per operator token: a derived class may not declare an `operator <op>` overload when any base class declares an overload of the same token, whatever the parameter types. This is what keeps [§25.2](#sec-operator-overloading-restrictions)'s inherited-operator candidate set duplicate-free within a single inheritance chain — a chain contributes at most one declaring type per operator token, so derived-operand resolution never faces a base-vs-derived intra-chain ambiguity.
 
+```bezel
+public class Shape
+  private _id: int := 1;
+  public virtual method Area(): double => 0.0;
+  public method Move(dx: int) ... end Move;
+end Shape;
+
+public class Circle: Shape
+  private _id: int := 2;                              // a second, separate field: `Shape._id` is not visible here
+  public override method Area(): double => 3.14;
+  public method Move(dx: int, dy: int) ... end Move;  // ERROR: hides the inherited `Move`, whatever its parameters
+end Circle;
+```
+
 <a id="sec-base-member"></a>
 ### 12.3 `base.Member`
 
@@ -2876,6 +2984,14 @@ Five rules govern every such member:
 4. An ordinary call otherwise. Where the member is admitted, the call is an ordinary call: overload resolution ([§22.6](#sec-overloading)), argument evaluation order ([§22.5](#sec-optional-parameters-and-named-arguments)), purity, and ownership all apply unchanged; conditional admissibility grants no exemption from any of them. A method reference over the member is likewise an ordinary reference ([§27.6](#sec-method-references)): its overload is selected against the target first, by §27.6's ranking, and the condition is read on the overload selected. The condition never makes an overload inapplicable or selects another — at a call, at a reference, or at [§22.6](#sec-overloading)'s per-candidate formation of a method-reference argument — and an overloaded reference with no target stays ambiguous as §27.6 says.
 5. Part of the public contract. The condition is a fact of the member's signature ([§2.8.2](#sec-artifact-interface)); a change to it is a breaking change for clients relying on it, as a constraint change is ([§2.8.6](#sec-interface-delta-classification)).
 
+```bezel
+var words: Array<string> := ["b", "a"];
+words.Sort();                          // `Array<T>.Sort()` requires `T: IComparable<T>`, and `string` conforms
+
+var people: Array<Person> := [];       // the type is admitted: only the member has the condition
+people.Sort();                         // ERROR: `Person` does not implement `IComparable<Person>`
+```
+
 **Two-presentation declarations.** A compiler-known standard-library type declared twice by its argument's category, each presentation carrying its own member list (`OwningBuffer<T>`, `Span<T>`, `ReadOnlySpan<T>`; stdlib [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans)), is a whole-declaration split under [§3.6](#sec-derived-type-properties)'s behavior-dispatch reservation, which names it by example, and not a conditionally-admitted member; a member conditioned within one presentation (`DangerousPointer()`, on the value-typed presentation only) is one. In a generic body, a use of a two-presentation type at a type argument that is or contains a type parameter in scope — a constructor call, a member call or property read, `move` on a slot, a conformance the body relies on (`IEnumerable<T?>`) — is read at each instantiation against the presentation the substituted argument selects, as a stdlib member's own presentation condition is read at a concrete argument: a member or conformance absent from that presentation, and the value presentation's one-argument constructor at a non-defaultable argument (stdlib [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans); [§17.11](#sec-the-default-operator)'s any other site that supplies a `default(T)`), reject the instantiation at the instantiations the declaration's own instantiations form ([§3.6](#sec-derived-type-properties) rule 2, [§14.1](#sec-generic-declarations) *Instantiation and its site*), the diagnostic naming the use, the presentation and the substituted argument. The body is checked once against the members both presentations share; nothing is checked at the declaration against either presentation alone.
 
 <a id="sec-interface-conformance"></a>
@@ -3267,6 +3383,21 @@ Every inline array `[N]T` (with any modifier combination) exposes:
 Iteration over an inline array uses the standard `for var x in arr do … end` form. The compiler emits a direct indexed loop without involving the `IEnumerable<T>` protocol: inline arrays are not class types and do not implement interfaces. For value-typed T, each iteration variable `x` is a copy of the slot's value; for class-typed T, each `x` is a borrow of the slot's reference. For `[N owned]…` arrays, iteration produces borrows into the owned slots (the iteration variable is a borrow; the slot retains ownership); to consume slot contents, use the replacing `move` ([§38.4](#sec-the-replacing-move)): the bare `move arr[i]`, which stores `null`, on `[N owned]T?` arrays, or `move arr[i] with fresh` on `[N owned]T` arrays. Passing an inline array to a method expecting `IEnumerable<T>` is rejected: inline arrays declare no interface conformances (unlike records, which may implement interfaces), so the value does not satisfy the interface contract. Callers who need to forward the contents to an IEnumerable-taking method call `arr.ToArray()` (above) and pass the fresh heap array.
 
 Two inline-array values of the same type are equal iff their elements are pairwise equal under the element type's equality. Inline arrays follow record-equality discipline: structural equality grounded in element equality, with no special cases. Owning inline arrays (`[N owned]…`) admit equality only via element borrow; the comparison reads each slot without taking ownership. An inline array whose element type, nullability stripped, is not hashable ([§3.6](#sec-derived-type-properties)) has no equality: `=`, `<>`, `Equals` and `GetHashCode` on it are a compile error at the use site naming the element type, with the remedies [§9.2](#sec-body-records) or [§35.7](#sec-choice-equality) gives for that type, and no element-wise comparison or hash is synthesized in their place. `Contains` (and so `in`) compares elements and never hashes, so it is keyed on the comparison: it is a compile error at the use site, naming the element type and its remedies, exactly where the element type, nullability stripped, has no member for [§9.2](#sec-equality-through-a-type-parameter)'s first kind, as the standard library's equality search is ([§14.2](#sec-conditionally-admitted-members)), and it is admitted at an element type that is not hashable but declares an `Equals` of its own. Where the element type is or contains a type parameter (`[N]T`, `[N]T?`, `[N]Pair<T>`), the check is made at each instantiation, which is rejected where the substituted element type is not hashable (for `Contains`, where it has no first-kind member) ([§3.6](#sec-derived-type-properties) rule 2); `where T: hashable` ([§14.2](#sec-derived-property-constraints)) states the requirement in the signature.
+
+```bezel
+var rgb: [3]int := [255, 128, 0];
+var other := rgb;                      // copies the three slots
+other[0] := 0;
+
+Console.WriteLine(rgb[0]);             // 255
+Console.WriteLine(rgb = other);        // False
+Console.WriteLine(128 in rgb);         // True
+for var c in rgb do
+  Console.WriteLine(c);                // 255, 128 and 0
+end;
+
+rgb[3] := 7;                           // ERROR: a constant index outside 0..<3
+```
 
 **Lifetime of inline arrays carrying borrows.** An inline array without the `owned` marker is borrow-bearing ([§3.6](#sec-derived-type-properties)) exactly when its element type, nullability stripped, is a class or interface type that is not runtime-managed ([§37.8](#sec-runtime-managed-types)), a borrow-bearing record ([§9.7](#sec-records-and-disposal)), or a choice that holds borrows ([§35.4](#sec-choice-classification)). `[N]C` or `[N]C?` over a class or interface `C` carries N (potentially null) borrows in its slots; `[2]Pair`, for `record Pair(A: Item, B: Item)` over a class `Item`, carries the borrows each slot's record carries. When such an array is passed by value, returned from a method, stored as a field, or captured by a closure, the same borrow-lifetime rules apply that govern borrow-bearing records ([§9.7](#sec-records-and-disposal), [§39.1](#sec-borrow-lifetime-rules)): the array value may not outlive the source of any borrow in any of its slots. So that conforming implementations agree on which programs compile, the check reads one source set per array value ([K2](#sec-kernel-k2)), for a class, interface, record or choice element alike: the union of the source sets of the borrows its slots carry, a record or choice element contributing every borrow it carries. A whole-value assignment `xs := e` gives the array `e`'s set, as an assignment to any local does. A slot store `xs[i] := e`, at a constant index or a computed one, adds `e`'s set to the array's and is checked as an assignment to the array's holder: at a local array it is rejected where the local's scope strictly encloses a source's scope ([§39.1](#sec-borrow-lifetime-rules)'s local-scope bullet). Sets join at control-flow merges ([K7](#sec-kernel-k7)). A slot read carries the array's whole set, a class- or interface-typed slot's borrow and a record or choice value copied out of a slot alike: the array is a transit point for the borrows it holds, as a borrowing collection is ([§41.1](#sec-borrowing-collections)). Every escape of the array value is checked against that set, and a live local of the array counts, for the consume-site freeze, as a live local borrow of every source in it ([§39.2](#sec-consume-site-freeze)). A slot store narrows no slot: a source stays in the set after every slot that carried its borrow is overwritten. The over-approximation is deliberate and recorded liftable. Borrows a slot carries through a record or choice element are under [§9.7](#sec-records-and-disposal)'s bullet list exactly as that record or choice is: a `[2]Pair` value is stored in a class instance field, in a static field, or in a longer-lived collection only where a `Pair` value would be, and is under [§30.1](#sec-async-methods)'s `async` ban as `Pair` is. Inline arrays of value-typed elements that carry no borrows (primitives, enums, the unit type, records that are not borrow-bearing, value-like choices), of runtime-managed reference-typed elements (`string`, `Type`, function values), or that carry only owned slots (`[N owned]…`) are not borrow-bearing.
 
@@ -4045,6 +4176,22 @@ In a generic body:
 - Under `where T: class` (or any type-bound constraint that implies non-null T per [§14.2](#sec-constraints)), `default(T)` is a compile error — the constraint guarantees T is non-nullable, and the null value `default(T)` would produce does not fit T's contract. To express the nullable counterpart, write `default(T?)`, which produces `null` of type `T?`.
 
 A substitution that is not defaultable — an enum with no zero-valued constant included — is rejected at the instantiation site ([§3.6](#sec-derived-type-properties) rule 2's per-instantiation evaluation; the diagnostic names the property per rule 4).
+
+```bezel
+public record Size(W: int, H: int);
+
+public enum Mode
+  Read := 1,
+  Write := 2;
+end Mode;
+
+var a := default(Size);                // Size(W: 0, H: 0)
+var b := default([3]int);              // [0, 0, 0]
+var c := default(string?);             // null
+
+var d := default(string);              // ERROR: a non-nullable reference type
+var e := default(Mode);                // ERROR: `Mode` has no constant with the value 0
+```
 
 <a id="sec-the-throw-expression"></a>
 ### 17.12 The `throw` expression
@@ -5506,6 +5653,27 @@ When construction throws, the compiler unwinds the partially-constructed instanc
 
 The throwing class's destructor body does not run on construction unwind ([#3245](https://github.com/s8lap/bezel-lang/issues/3245)). In every case above except the last's fully-initialized `this(...)`-chaining-body throw — where the instance is complete and is disposed through the normal generated-`Dispose()` path, destructor body included — the unwinding runs only the owned-field disposals (already-completed owned fields, captures included, in reverse declaration order) and — where the base construction completed — the base subobject's `Dispose()`; that base-chain `Dispose()` is the full [§37.2](#sec-the-destructor) sequence for the base — the base subobject completed construction, so its own destructor body legitimately runs — but the throwing class's `destructor` body is never executed on these edges. The ground is [§7.9](#sec-definite-assignment-for-non-nullable-fields): the never-observed-unset guarantee for non-nullable fields is issued only at constructor completion, and a destructor body running mid-unwind would be exactly the forbidden observer — it could read fields the failed construction never assigned. (This matches C++, where a throwing constructor's own destructor likewise does not run.) The consequence for raw resources — a native handle acquired in a constructor body and held in no owned field is not covered by this unwinding — is stated with the discipline that answers it where destructors are taught: [§37.2](#sec-the-destructor)'s one-resource-per-owning-wrapper rule.
 
+```bezel
+public class Engine
+  private owned _pump: Part;
+  private owned _fan: Part := new Part("fan");
+
+  public constructor(fuel: int)
+    _pump := new Part("pump");
+    if fuel = 0 then
+      throw new InvalidOperationException("no fuel");
+    end;
+  end constructor;
+
+  destructor
+    Console.WriteLine("engine stops");
+  end destructor;
+end Engine;
+
+using var e := new Engine(0);          // disposes the fan, then the pump, and the exception goes on to the caller;
+                                       // "engine stops" is not printed
+```
+
 Owned primary-constructor capture fields, populated at step 0, participate in every case above as owned fields whose initialization completed first: they are disposed in the same reverse-declaration-order pass (captures before declared fields, [§22.10](#sec-capture-rule-and-layout-stability)), and the capture moves the parameter, so no [§37.5](#sec-owned-local-discharge-requirement) parameter-level discharge ever also claims the value. An `owned` primary parameter that was not captured (referenced only in initializer positions) still holds its value on any construction throw before its consuming initializer ran — a step-1 throw, or a step-2 throw from an earlier initializer — and is discharged as an ordinary `owned` parameter by the exception-path discharge; once its consuming initializer has run, the owning field's disposal covers it. One owner at every instant, on every edge (Appendix [C.3](#sec-appendix-c)).
 
 The unwinding's owned-field disposals are a [§37.2](#sec-the-destructor) multi-value cleanup pass run with the construction exception in flight: a disposer that throws during it supersedes that exception under [§37.2](#sec-the-destructor)'s rule, and the superseded exception is recorded into the superseding one's `SupersededChain` before the drop ([§31.2](#sec-try-catch-finally)'s record-before-drop rule).
@@ -6355,6 +6523,21 @@ When a record overloads `=` and `<>`, the overloaded operators are invoked for `
 
 **No applicable operator.** A use of one of [§25.1](#sec-overloadable-operators)'s operators, binary or unary, to which neither a [§3.5](#sec-operators-on-primitive-types) intrinsic nor an overload from the candidate set above applies is a compile error at the expression: `Color + 1` over an enum that declares no `operator +`, or `-r` over a record that declares no unary `-`. `string` is covered by those two sources, its comparison operators being §3.5 intrinsics and its `+` a declared overload. The one fallback is equality: `=` and `<>` with no applicable overload are [§8.4](#sec-=-and)'s equality, which governs them.
 
+```bezel
+public record Vec(X: int, Y: int)
+  public static pure method operator +(a: Vec, b: Vec): Vec => new Vec(a.X + b.X, a.Y + b.Y);
+  public static pure method operator *(v: Vec, n: int): Vec => new Vec(v.X * n, v.Y * n);
+end Vec;
+
+var a := new Vec(1, 2) + new Vec(3, 4) * 2;   // Vec(X: 7, Y: 10)
+var b := 2 * new Vec(1, 2);                   // ERROR: operands are not swapped, and no `*` takes an `int` first
+var c := a - a;                               // ERROR: `Vec` declares no `-`
+
+public record Level(N: int)
+  public static pure method operator <(a: Level, b: Level): bool => a.N < b.N;   // ERROR: `>`, `<=` and `>=` are missing
+end Level;
+```
+
 <a id="sec-examples"></a>
 ### 25.3 Examples
 
@@ -6649,6 +6832,21 @@ A function-typed value may be used where a different function type is expected u
 - Mint-announcing return slots are announcement-bearing (the slot's declared family is type-announced, [K6.2](#sec-kernel-k6); unified): a function-typed value whose return slot (nullability stripped) is a mint-announcing type — a `Task`-family type, or one of the eight [§29.3](#sec-iterator-methods)/[§30.7](#sec-asynchronous-programming-async-iterators) iterable and enumerator interface heads (`IEnumerable<T>`, `IEnumerator<T>`, `IAsyncEnumerable<T>`, `IAsyncEnumerator<T>`, `IOwningEnumerable<T>`, `IOwningEnumerator<T>`, `IOwningAsyncEnumerable<T>`, `IOwningAsyncEnumerator<T>`; a declared slot type is all this rule can key on, so a lazy query needs no separate mention: a lazy query's declared type is ordinarily a head already, and where it is not ([§36.4](#sec-producers)'s derived-interface case) [§27.6](#sec-method-references) keeps it off every formed slot) — is usable only where the target's return slot (nullability stripped) is also a type of the same family — covariance applies within a family (`() -> Task<int>` is usable as `() -> Task`; `() -> IEnumerable<Dog>` as `() -> IEnumerable<Animal>` under the ordinary reference-conversion rule: `IEnumerable<out T>`, stdlib §4.12) and never across a family boundary (`() -> Task<int>` is not usable as `() -> Object`, nor `() -> IEnumerable<int>` as `() -> Object`, nor either family's slot as the other's). Nor can within-family covariance launder the drain contract: the owning heads extend `IDisposable`/`IAsyncDisposable`, not the non-owning heads (stdlib §4.13), so no reference conversion exists from `() -> IOwningEnumerable<T>` to `() -> IEnumerable<T>` — a consuming face never retypes to a lending one. The rule is a use-site admission, not a conversion: it engages even where no conversion is required. The target's return slot is read from its declared, pre-substitution type: a bare-type-parameter slot is not announcement-bearing, so a mint-announcing value may not inhabit it even at an instantiation whose substitution makes the two types coincide — the inhabitant-side closure of the bare-parameter seam ([§36.6](#sec-bare-type-parameter-returns); for the `Task` family the member's parameter-position instantiation is itself already excluded there). The unmarked mint-announcing return is container-ownership-transferring ([§36.4](#sec-producers)) — the same announcement-by-declared-type logic as an `owned` return — so it takes the modifier slots' exact-match discipline rather than the concrete-class covariance rule: retyping it to a non-family slot would erase the calls-mint announcement, and an invocation through the retyped face would classify the minted frame as a borrow — a leak. Stdlib §5's derived interfaces (`IOrderedEnumerable<T>`, `IGrouping<TKey, T>`) extend `IEnumerable<T>` but are outside the family: a value whose return slot is one of them is not announcement-bearing and lends, as a value whose return slot is any other unmarked class or interface type does: no such slot conceals a minting face ([§36.6](#sec-factory-methods-and-sourceless-returns) rejects a static body that mints into one, [§36.6](#sec-bare-type-parameter-returns)'s Concrete-slot function bodies a lambda that does, and [§27.6](#sec-method-references) a reference to a lazy-query-kinded callee at one). It takes the ordinary covariance rule between lending slots. A lending value is not usable where the target's return slot is mint-announcing, although the types convert: over `g: () -> Array<int>`, `var f: () -> IEnumerable<int> := g;` is a compile error, since a caller of `f` would dispose the array that `g` lends. Declare the target at the lent type. The same boundary governs method-reference formation ([§27.6](#sec-method-references)): formation over a callee whose declared return type is mint-announcing — any callee kind — may bridge only to a target slot in the same family (and a property reference over a mint-announcing-typed property is rejected outright — [§27.6](#sec-method-references)); once formed, a value obeys this bullet whatever its origin.
 
 Assignability under this rule preserves identity: the value is the same function object viewed at a compatible function type (like interface variance, [§12.9](#sec-variance)), so function-value equality ([§27.7.1](#sec-equality-of-function-values)) is unaffected by the retyping. This value-assignability rule is distinct from method-reference formation ([§27.6](#sec-method-references)): forming a reference from a named method against a target type may bridge any [§5.1](#sec-implicit-conversions) implicit conversion at a by-value slot, because the compiler synthesizes the adapter at the formation site; once formed, the value obeys the narrower rule above. This subsection is the single normative statement of these criteria; [§27.6](#sec-method-references) defers to it, and the admission of a lambda literal at a target-typed non-call position ([§27.3](#sec-lambda-expressions)) is the one other site-typed bridge — the literal, like a formed reference, is typed at the site: its body's inferred return type converts to the target's return slot under [§5.1](#sec-implicit-conversions), while a written parameter type or return ascription is judged as a value's slot under this subsection ([§27.3](#sec-lambda-expressions)).
+
+```bezel
+// `Dog` derives from `Animal`.
+var pet: (Animal) -> () := lambda(a) => Console.WriteLine("petted");
+var petDog: (Dog) -> () := pet;               // a function that takes any animal takes a dog
+
+var find: () -> owned Dog := lambda() => new Dog();
+var findAny: () -> owned Animal := find;      // a function that returns a dog returns an animal
+
+var walk: (Dog) -> () := lambda(d) => Console.WriteLine("walked");
+var walkAny: (Animal) -> () := walk;          // ERROR: an animal need not be a dog
+
+var one: () -> int := lambda() => 1;
+var wide: () -> long := one;                  // ERROR: value types must match exactly
+```
 
 <a id="sec-lambda-parameter-modifiers"></a>
 #### Lambda parameter modifiers
@@ -7348,6 +7546,26 @@ When a consumer stops iterating early — `break`, exception, or `using var` end
 
 - Runs the pending cleanup actions active at the point of suspension — `using var` disposals (including, via [§37.9](#sec-asynchronous-disposal)'s synchronous-fallback path, `await using var` disposals), the implicit scope-end drop of an undischarged plain-`var` owned local ([§37.5](#sec-owned-local-discharge-requirement)) and `finally` clauses — in reverse order of establishment, exactly as if the body had exited at the suspension point. This is the single reverse-nesting rule that already governs every other exit edge ([§37.4](#sec-using-var), [§29.6](#sec-restrictions-inside-try-catch-finally)'s `using var` ≡ `try`/`finally` equivalence): an inner `finally` established after an outer `using var` runs before that `using var`'s disposal, and vice versa.
 - Transitions to a completed state: the machine's own bookkeeping records exhaustion, so nothing resumes and no suspended body runs again. A body fault reaches the same state by the same pass: an exception that escapes the body out of `MoveNext()` (or faults the task a `MoveNextAsync()` returned) is the frame's completion — the pending cleanup actions active at the throw run in the unwind in reverse order of establishment ([§37.5](#sec-owned-local-discharge-requirement)'s exception-path discharge, the edge-parity rule; in an async iterator an awaited task whose fault escapes is retained instead, [§30.9](#sec-exception-handling-in-async-methods)), the frame's undischarged `owned` and move-only parameters after them ([§29.8](#sec-iterators-with-owned-parameters)), and the machine is completed before the exception reaches the consumer; a later `MoveNext()` returns `false` (a later `MoveNextAsync()` completes with `false`), the consumer's eventual `Dispose()` finds nothing pending, and a second `Dispose()` is the no-op below. The completed state is not a post-disposal guarantee to the consumer — a `MoveNext()` after disposal is an ordinary instance member access on a disposed instance and is governed by [§37.1](#sec-checked-disposal) (`DisposedAccessException` in checked mode, undefined unchecked), so no conforming program observes what a completed machine would answer. A second `Dispose()` is observable and is a no-op: it is the single member [§37.1](#sec-checked-disposal)'s disposal contract keeps callable.
+
+```bezel
+public static method Lines(): IEnumerable<string>
+  using var file := new LogFile();            // its destructor prints "file closed"
+  try
+    yield return "one";
+    yield return "two";
+  finally
+    Console.WriteLine("finally");
+  end;
+end Lines;
+
+for var line in Lines() do
+  Console.WriteLine(line);
+  break;
+end;
+// one
+// finally
+// file closed
+```
 
 **Disposal while an advance is in flight.** `await for` awaits each `MoveNextAsync()` before its body or the enumerator's disposal runs ([§30.7](#sec-asynchronous-programming-async-iterators)), so it never disposes an async enumerator between an advance's call and its settlement; the manual protocol can — `DisposeAsync()`, an `await using var`'s scope end or the synchronous `Dispose()` fallback reaching an enumerator whose frame is suspended at an `await` inside the body, not at a `yield return`. Such a disposal neither waits nor raises: it begins the enumerator's logical disposal ([§37.9](#sec-asynchronous-disposal)) and returns at once (`DisposeAsync()` with a completed task), and the frame's disposal is deferred to the pending advance's settlement. When the awaited operand settles the body does not resume and the suspended `await` awards nothing: an operand the frame owns — an unbound temporary, a plain owned local, an `owned` parameter — is disposed with whatever it produced ([§30.5](#sec-disposing-an-unsettled-task)), and a borrowed operand is left to its holder, unspent. The cleanup actions active at that suspension point then run as on an exit edge of the body, in reverse order of establishment and under the advance's own continuation — so an `await using var` active there awaits its `DisposeAsync()`, as at every exit edge of an `async` body ([§37.9](#sec-asynchronous-disposal)), and does not take the synchronous fallback the pass above takes at a `yield return`, where no driver remains — the frame's undischarged `owned` and move-only parameters after them ([§29.8](#sec-iterators-with-owned-parameters)); the machine is completed, and the advance's `Task<bool>` settles with `false`, or faults with the exception a cleanup action raised, as a body fault completes the machine (above). The enumerator's token is not consulted, since the body is not resumed ([§30.7](#sec-cancellation-in-await-for)). The enumerator's logical disposal completes and its block is reclaimed at that terminal state, never earlier — the deferral [§30.5](#sec-disposing-an-unsettled-task)'s unsettled-task disposal and [§37.9](#sec-asynchronous-disposal)'s in-flight `DisposeAsync()` already state — and the receiver and borrowed parameters the frame holds stay under [§30.1](#sec-async-methods)'s settlement obligation until then. A consumer that awaits the advance after disposing the enumerator sees `false` (or the cleanup's fault), never a value and never a fault of the body's; one that disposes the advance task unsettled leaves §30.5's continuation to it. An operand that never settles — the task of a `TaskCompletionSource<T>` nobody completes (stdlib [§6.6](Bezel_Standard_Library.md#sec-taskcompletionsourcet-and-ownedtaskcompletionsourcet)) — never reaches that terminal state: the frame, the cleanup actions active at the suspension point and the enumerator's block are held to process exit, as the frame of any `async` body suspended at such an operand is ([§30.1](#sec-async-methods)), and the disposal neither waits for the operand nor cancels anything on its behalf — the enumerator holds a token, not its source ([§30.8](#sec-cancellation)), and a body that must stop on cancellation awaits its operand under a token the caller passed it ([§30.7](#sec-cancellation-in-await-for)'s token routing). The liveness is the program's own.
 
@@ -8204,6 +8422,23 @@ The standard library provides the following, a subset (stdlib §6.7 declares the
 
 These compose with the rest of the async machinery; awaiting them works like awaiting any other task.
 
+```bezel
+public static async method SumOfSquares(): Task<int>
+  var tasks := new OwningArray<Task<int>>();
+  for var n in 1..3 do
+    tasks.Add(SquareAsync(n));                // each call starts at once: `async method SquareAsync(n: int): Task<int>`
+  end;
+
+  using var all := Task.WhenAll(move tasks);  // the aggregate owns the tasks
+  var squares := await all;                   // [1, 4, 9], in the order of the tasks
+  var sum := 0;
+  for var s in squares do
+    sum := sum + s;
+  end;
+  return sum;                                 // 14
+end SumOfSquares;
+```
+
 **Aggregation contracts.** `Task.WhenAll` (all input forms, the owning overloads included) completes only after every input has settled — it never abandons laggards. If every input succeeded it completes successfully (for the generic form, with the results in input order); otherwise awaiting it re-raises the exception of the first non-successful input in input order — a cancelled input counting as `OperationCanceledException` — per the first-fault-no-aggregation posture (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope), rationale §13.5); for the borrowing forms, the other inputs' faults remain observable on those tasks individually. When that first non-successful input is faulted, the re-raise is by borrow of the input task's owned fault instance ([§30.9](#sec-exception-handling-in-async-methods) fault ownership) — an aggregate task owns no fault of its own, so every fault keeps a single owner; when it is cancelled, the runtime raises a fresh `OperationCanceledException`, exactly as awaiting that input directly would ([§30.3](#sec-the-task-taskt-and-ownedtaskt-types)). `WhenAll` of an empty array returns an already-completed task. `Task.WhenAny` completes when the first input settles in any state (success, fault, or cancellation), yielding its index; awaiting `WhenAny` never re-raises an input's fault — the caller inspects the winner. `WhenAny` of an empty array raises `ArgumentException` synchronously at the call site, not as a faulted task (it could never complete, and the misuse is local). The owning overloads (an `OwningArray` input, passed with `move`) own their inputs from the call, and the first sentence holds for them unchanged: the aggregate settles only after every input has settled, and the first non-successful input is chosen in input order at that point, not at the moment it failed — a failure never stops the aggregate early, so no input is disposed unsettled. When every input succeeded, the spent inputs are disposed and the aggregate completes, the Pattern B overload with an owned array of the results and the value-result overload with the results in input order. Otherwise no result reaches the caller: the first non-successful input task is retained by the aggregate and disposed with it, and every other input is disposed, and with it whatever result or fault instance it owns; so the re-raised instance remains owned by the task that owns it, transitively, for the aggregate's lifetime, and its re-raise by the aggregate's first awaiter is the first awaiter's re-raise [§31.2](#sec-try-catch-finally) describes — where the input's own body raised the fault and no raise of it has ended, it continues that raise and a `SupersededChain` the body recorded is delivered whole. The other inputs' faults are not observable: the caller handed those tasks over. A caller that wants each input's outcome uses `Task.WhenEach(move tasks)` (stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers)). An owning overload over an empty array returns an already-completed task — the Pattern B overload's owning an empty array. The borrowing aggregators (`Array<Task>`/`Array<Task<T>>` inputs) hold their inputs as frame borrows across suspension — [§30.1](#sec-async-methods)'s obligation applies, extended through consumption: the input tasks (and the array) must outlive the aggregate task's settlement and every await or `Result` read of the aggregate, and of every task that retains the aggregate ([§30.9](#sec-exception-handling-in-async-methods) *Fault ownership*) — a faulted aggregate's re-raise borrows an instance an input task owns, so disposing an input after the aggregate settles but before it is consumed would dangle the re-raise. At a borrowing `Task.WhenAll`, an input that is disposed before the aggregate has settled counts as a non-successful input, whether or not it had settled by then. Where it is the first in input order, the runtime raises a fresh `InvalidOperationException`, exactly as awaiting that input directly would ([§30.5](#sec-result-lifetime-and-task-disposal) *Disposing an unsettled task*). The aggregate still settles only after every input has settled. `Task.WhenAny` does not follow this rule: it reports the index of the first input to settle, and awaiting a disposed winner raises the `InvalidOperationException` there. The results of a `Task.WhenAll` aggregate that settled successfully are its own, and disposing an input afterwards does not change them.
 
 **Structured fan-out: `TaskScope`.** The default posture for concurrent fan-out is the structured nursery `TaskScope` (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope)): children are spawned into a lexically-scoped owner consumed by `await using`; `await Join()` is mandatory on the normal path and is the single re-raise site (first fault wins and cancels siblings via the scope's token; a cancelled scope whose children all return normally joins normally, stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope)); disposal quiesces — no child outlives the scope — which is what discharges [§30.1](#sec-async-methods)'s source-outlives-settlement obligation structurally. The two discard idioms above are the exceptional escape hatches, not the default: `FireAndForget` severs fault propagation (logged only), and the `using var`-drop severs it silently and leaves the running frame's borrows unsupervised ([§30.1](#sec-async-methods), [§30.5](#sec-result-lifetime-and-task-disposal)); both are appropriate only for genuinely unsupervised work whose inputs the task owns. (Storing a freshly-minted task into a borrowing collection slot is not a third idiom: the slot takes no ownership, so the task would die at the statement's [K8](#sec-kernel-k8) boundary — abandoned unsupervised, the slot dangling besides — and the store is rejected by [§15.4](#sec-collection-literals)'s fresh-store rule; hold each task in a named binding, or, for dynamic fan-in, hold the tasks in an `OwningArray` — `OwningArray<Task>`, `OwningArray<Task<T>>` or `OwningArray<OwningTask<T>>` — and pass it to the owning `Task.WhenAll` overload, stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers).)
@@ -8791,6 +9026,16 @@ A catch arm's pattern is one of:
 A generic type parameter is admissible as an arm's type: in a generic method or type, `var ex: TEx` (or bare `TEx`) matches exactly as the substituted type argument would — binding is fixed per instantiation, the [§11.8](#sec-static-interface-members) resolution vocabulary — so an `Assert.Throws<TEx>`-style helper matches the concrete exception type, subtypes included. The parameter must carry an `Exception`-derived class bound (`where TEx: Exception`, or a class deriving from it) so that every substitution is a throwable class ([§31.1](#sec-the-throw-operand)); a parameter that is unconstrained, value-constrained, bounded only by `where TEx: class` (which admits `string` and function types), or bounded by a class outside the `Exception` family is a compile error at the arm, checked at the generic declaration — whether the parameter carries such a bound is decidable from the enclosing declaration's constraint set alone, including through `where TEx: U` chains ([§14.2](#sec-constraints)), so the arm's well-formedness never depends on an instantiation; only the matching is per instantiation, against the substituted type.
 
 Each pattern may be followed by an optional `when Expression` guard. The guard is evaluated only if the pattern matches; if the guard returns `false`, the arm is skipped and the next arm is considered. Inside the guard, the bound variable (if any) is in scope. The guard runs while the matched exception is in flight, but it evaluates as ordinary code — allocations, calls, and any other operations behave exactly as they would outside dispatch; the in-flight exception does not interfere with them. If the guard itself throws, that new exception supersedes the in-flight one — the superseded exception is recorded into the guard exception's `SupersededChain` and then disposed by the runtime exactly once, as if its handling had completed ([§31.2](#sec-try-catch-finally)'s record-before-drop rule; the two owner-owned instances excepted from the disposal, [§31.2](#sec-try-catch-finally)) — and propagates to the enclosing handler — it is not caught by a later arm of the same `try` and does not resume guard evaluation. This mirrors the rule for a `throw` in a `finally` ([§31.2](#sec-try-catch-finally)): an exception raised in a non-normal position replaces the one already propagating.
+
+```bezel
+try
+  Load(path);
+catch
+  FileNotFoundException => Console.WriteLine("missing"),                              // no binding
+  var e: FormatException | OverflowException => Console.WriteLine(e.Message),         // `e` has their nearest common base type
+  var e: IOException when attempts < 3 => Console.WriteLine($"again: {e.Message}")    // any other exception propagates
+end;
+```
 
 Arms are evaluated in textual order. Within a pattern, type alternatives are tested in declaration order, but this is not observable when types are disjoint; for non-disjoint alternatives (a base type listed alongside a derived type), the first matching type-arm wins, and the binding's static type is determined statically by the rule above, not by which alternative matched at runtime.
 
@@ -10854,6 +11099,21 @@ Use of an instance after its first `Dispose()` is a program error. How the error
   A read or write through a buffer- or array-backed span (stdlib [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans), [§4.15](Bezel_Standard_Library.md#sec-arrayspant-readonlyarrayspant)) is such an access on the span's backing object: the span's indexer reads and writes `Buffer[Start + i]` / `Source[Start + i]` through the backing class's own indexer, every other span member that reads or writes a slot (search, equality, the bulk members, and the byte and bit accessors over a span) reaches the slot the same way, so a read or write through a span whose `OwningBuffer<T>` or `Array<T>` is logically disposed faults the same way — the span's own components (`Start`, `Length`, `IsEmpty`, `Slice`) touch no storage and fault on nothing. This is the default: a build that selects neither mode is a checked build.
 - Unchecked (release) mode — use of a disposed instance is undefined behavior; a build selects it explicitly. A further `Dispose()` call remains a no-op, not an error, in both modes.
 
+```bezel
+public class Engine
+  private owned _fan: Part := new Part("fan");
+
+  public property Fan: Part => _fan;
+  public method Cool()
+    _fan.Dispose();
+  end Cool;
+end Engine;
+
+using var engine := new Engine();
+engine.Cool();
+Console.WriteLine(engine.Fan.Name);    // checked mode: DisposedAccessException; unchecked mode: undefined behavior
+```
+
 The two modes give identical observable behavior for every program that never uses a disposed instance. A program that would raise `DisposedAccessException` in checked mode has undefined behavior in unchecked mode: unchecked mode is the release-build relaxation of the default checked semantics — selected per build, never implied — not a different language.
 
 Checked mode is implementable with state the language already requires: idempotent disposal implies a per-instance disposed flag, and the split between logical disposal and physical reclamation ([§37.9](#sec-asynchronous-disposal)) gives the implementation latitude to defer reclaiming a disposed instance's memory in checked mode (quarantine, delayed free) so that the flag remains readable after disposal. The check itself is a flag test on member entry; implementations are expected to omit it entirely in unchecked builds, so unchecked builds pay no cost for the mode's existence.
@@ -11001,6 +11261,25 @@ No replacement is owed: the call leaves the slot holding its disposed value, not
 A later read of the slot is statically diagnosed only within [§39.3](#sec-using-a-borrow-after-its-value-has-ended)'s window — a read of the field, or a use of a local borrow of its value, that the call dominates with no invalidating operation between them is a compile error (*Use after a dominating field write*) — and otherwise not: [§39.3](#sec-using-a-borrow-after-its-value-has-ended)'s use-after-dispose error is a rule over a local and the borrows traced from it, while a field's value is readable and reassignable from every method of its declaring type and this section's admission is by declaring type, not by receiver instance — so the reader is [K4.1](#sec-kernel-k4)'s backstop: a member access through it raises `DisposedAccessException` in checked disposal mode and is undefined unchecked, the posture [§38.3](#sec-reassigning-owned-fields) states for an overwritten field and [§39.5](#sec-diagnostics) states for disposal of a borrowed-from source.
 
 `Dispose()` or a direct `DisposeAsync()` call through a borrow is a compile error. The borrow receivers: a borrowed local or parameter — including `this`: an object may not dispose itself out from under its owner, so a Close()-style method that wants disposal semantics lets the owner dispose, or puts the work in the class's `destructor` (with one exemption: in the body of a `DisposeAsync` override itself, not in a lambda nested in it, `base.DisposeAsync()` is [§37.9](#sec-asynchronous-disposal) step 2's chain, not a disposal of `this`, and is admitted; no other `this`-rooted disposal call is, in that body or elsewhere) — a non-`owned` field read, an owned-field read outside the declaring class, a `static owned` field read (a borrow of [K2](#sec-kernel-k2)'s always-live source, which only [§22.13](#sec-disposal-of-static-owned-fields)'s exit pass disposes — [K9.4](#sec-kernel-k9)), a getter or other non-`owned` call result (a `Task`-family call result is an owned temporary — [§36.4](#sec-producers) — and is not in this list), a `catch`-arm binding ([§31.1](#sec-exception-ownership)), a pattern binding ([§19.3](#sec-patterns)), a captured owned binding inside a closure ([§38.1](#sec-captured-owned-bindings), [§37.8](#sec-runtime-managed-types)), and an element borrow of an owning collection (`pool[i].Dispose()` — use `Remove`/`RemoveAt`, the indexer-set, or `move coll[i]`, whose forms keep the slot state coherent, [§41.1](#sec-collections-do-not-own-elements)).
+
+```bezel
+public static method Close(part: Part)
+  part.Dispose();                      // ERROR: a plain parameter is a borrow
+end Close;
+
+public static method Scrap(owned part: Part)
+  part.Dispose();                      // admitted: the method owns it
+end Scrap;
+
+var a := new Part("a");
+var b := a;
+b.Dispose();                           // ERROR: `b` borrows, `a` owns
+a.Dispose();                           // admitted
+
+using var parts := new OwningArray<Part>();
+parts.Add(new Part("c"));
+parts[0].Dispose();                    // ERROR: an element is a borrow; `parts.RemoveAt(0)` disposes it
+```
 
 The check is structural and decidable — it reads the receiver expression's ownership classification, which [§36.4](#sec-producers) already computes at every call site. A method reference to `Dispose` or `DisposeAsync` is not an explicit-disposal form and is rejected at its formation over every receiver ([§27.6](#sec-method-references)): invoked, it would dispose through the borrow it captured, at a site this rule cannot read.
 
@@ -11303,6 +11582,29 @@ A class whose disposal provably runs no user code and releases only memory — i
 The check is recursive and, for generics, per-instantiation ([§3.6](#sec-derived-type-properties) rule 2; the next subsection): an `owned` field whose declared type is itself trivial-dispose does not disqualify the holder — the synthesized disposal cascade over such fields frees memory and runs no user code, which is exactly what the property asserts. Mutually-recursive `owned` trivial-dispose references are admitted; the property is evaluated coinductively (assume the types under test trivial-dispose, then check the rules) — the same convention sendability states for its own recursive `owned` references ([§30.14](#sec-sendable-types)).
 
 Provably runs no user code and releases only memory means the generated `Dispose()` performs no user-authored work: it releases the instance's own allocation (including the intrinsic backing storage of the compiler-known borrowing collections, part of the instance's single allocation — [§41.1](#sec-borrowing-collections)) and the trivial-dispose trees under its `owned` trivial-dispose fields; storage released by a declared destructor is not in that category (`OwningBuffer<T>`, below).
+
+```bezel
+public class Label(text: string)       // trivial-dispose: no destructor and no `owned` field
+  public property Text: string => text;
+end Label;
+
+public class Sign                      // trivial-dispose: `Label` is
+  private owned _label: Label := new Label("exit");
+end Sign;
+
+public class LogFile                   // not trivial-dispose: a destructor
+  destructor
+    Console.WriteLine("file closed");
+  end destructor;
+end LogFile;
+
+public class Tool                      // not trivial-dispose: `LogFile` is not
+  private owned _log: LogFile := new LogFile();
+end Tool;
+
+var sign := new Sign();                // freed at the end of the scope, without a diagnostic
+var tool := new Tool();                // WARNING: disposed at the end of the scope; declare it with `using var`
+```
 
 Trivial-dispose classes are tracked like every other class — references to them are classified, source-bounded, and escape-checked by the letter of the rules of the ownership chapters. The exemption's principle: the ceremony announces observable disposal effects, and a trivial-dispose class's disposal has none to announce — which is why the exemption's boundary is exactly this section's runs-no-user-code line, and why it extends no further (Design Rationale [§5.28](Bezel_Design_Rationale.md#sec-silent-tracking)). They are exempt from the ceremony only:
 
@@ -11739,6 +12041,25 @@ A borrowed value's lifetime is the lifetime of its source ([K2.1](#sec-kernel-k2
      A field-stored borrow of an object later moved across a domain boundary — directly, or through a different binding such as `move box.f with e`, or a bare `move box.f` at a nullable `f`, into a spawn argument or channel send — is not rejected by the consume-site freeze below (the freeze sees only local borrows of the consumed binding and what *Pending tasks*, [§39.2](#sec-pending-tasks), counts — [K5.6](#sec-kernel-k5)) and is not caught by checked disposal mode (the object stays alive in the receiving domain, so no disposed flag is ever set); it is a data race.
   5. Reach. The same domain clause attaches to every residual-trust borrow admission: collection-held borrows ([§41.1](#sec-borrowing-collections)'s store rule) and borrows held by a pending async frame ([§30.1](#sec-async-methods) — an unsettled task's receiver and plain reference-typed arguments, and the capture-set contribution of its plain function-typed arguments (*Deferred-activation callees*, [§39.4](#sec-deferred-activation)), live in the state machine, and the freeze counts them only in the body that starts the task, *Pending tasks*, [§39.2](#sec-pending-tasks); §30.1's settlement obligation carries the clause for the rest). These residuals are the honest limit of the static rule ([§30.14](#sec-multiple-domains)). A class- or interface-typed `scoped` parameter ([§40.1](#sec-scoped-callback-parameters)) upgrades the admission to a fully static bound on the source's life at participating call sites; a transfer of the held value by another body stays under this clause (*Pending tasks*, [§39.2](#sec-pending-tasks)).
 
+```bezel
+public class Slot
+  private _part: Part?;                // a plain field: it holds a borrow
+
+  public method Show(part: Part)
+    _part := part;                     // admitted: the caller keeps `part` alive as long as this object uses it
+  end Show;
+
+  public method Take(owned part: Part)
+    _part := part;                     // ERROR: `part` ends with this call; declare the field `owned` to keep it
+  end Take;
+
+  public method Fill()
+    using var part := new Part("a");
+    _part := part;                     // ERROR: `part` ends with this call
+  end Fill;
+end Slot;
+```
+
 #### Assigning a borrow to an outer local
 
 - A borrow may not be assigned to a local whose scope strictly encloses the borrow's source's scope — including flowing into a loop-carried binding along a back edge when the source is declared inside the loop body (`prev := cur;` where `cur` is per-iteration). The scope comparison is structural and decidable; the diagnostic is the standard "Borrow held by `x` would outlive its source `y`."
@@ -11775,6 +12096,25 @@ A borrowed value's lifetime is the lifetime of its source ([K2.1](#sec-kernel-k2
   5. A function value read from a field, a collection, a property or an indexer, or narrowed from `Object`, or from a value whose type is a bare type parameter, by an `as` or a typed-pattern binding ([§17.4](#sec-the-is-is-not-and-as-operators), [§19.3](#sec-patterns)), carries the empty set: those holders, every position declared `Object`, and every position a generic body declares at a type parameter (*Set-erasing positions* below), admit only capture-free function values (*Function-typed holders* below, and *Set-erasing positions* for a holder declared at a type parameter; the capture-set contribution of *Deferred-activation callees*, [§39.4](#sec-deferred-activation), rests on exactly this), and a `scoped` field's value is never read out as a value at all ([§40.1](#sec-scoped-callback-parameters)).
   6. A local or parameter contributes, at each read, the union of the sets of the forms the flow analysis traces it to, over every assignment that reaches the read — a captured local or parameter over every assignment to it in any body (clause 1); and a function value whose provenance this body cannot otherwise trace carries an unannounced source, which satisfies no sink rule and is bounded by the call.
 - A method reference ([§27.6](#sec-method-references)) that binds an instance receiver is the same rule by provenance clause 2: `obj.Method` is a function value whose source set is `obj`'s — or, for a receiver of a value type that holds borrows, the sources of the borrows `obj` carries (`pair.Show` over `record Pair(Item: Item)` is bounded exactly as `lambda() => pair.Show()` is) — and is subject to the closure-escape rules above as if `obj` had been captured by an explicit lambda. The function value's runtime-managed status ([§37.8](#sec-runtime-managed-types)) governs the function value's own lifetime only.
+
+```bezel
+public class Panel
+  private _onClick: (() -> ())?;
+
+  public method Wire()
+    using var part := new Part("a");
+    var show := lambda() => Console.WriteLine(part.Name);   // a local: the closure ends with `part`
+    show();
+    _onClick := lambda() => Console.WriteLine("clicked");   // admitted: it captures nothing
+    _onClick := show;                                       // ERROR: the field outlives `part`
+  end Wire;
+
+  public method Shower(): () -> ()
+    using var part := new Part("a");
+    return lambda() => Console.WriteLine(part.Name);        // ERROR: the caller would hold it after `part` ends
+  end Shower;
+end Panel;
+```
 
 #### Properties and static fields
 
@@ -12647,6 +12987,18 @@ The slot kind alone determines what every element operation does:
 | ownership out | (none — nothing owned) | (none) | (none) | `move coll[i] with e`, the `Pop*` family, `Drain()` |
 
 A borrow slot whose occupant is runtime-managed — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value at an `Object` or interface element type; which kind of value a slot holds is a per-slot run-time fact, as [§15.1.1](#sec-owning-inline-arrays)'s slot pass reads it — holds that occupant as a shared-reference slot does: the store holds it; every member that removes the occupant without returning it — `Remove`/`RemoveAt`, `RemoveFirst`/`RemoveLast`, `Clear()`, an overwriting store and the collection's `Dispose()` among them — releases that hold, and a member that removes the occupant and returns it — `Pop`, `Dequeue` and their `Try*` forms — hands the hold to its result or `out` location; none of this is user-visible work ([§37.8](#sec-runtime-managed-types) Held while referenced). A class instance in the same slot is a borrow, as the table states.
+
+```bezel
+using var p := new Part("p");
+var views: Array<Part> := [p];                // borrow slots
+using var parts := new OwningArray<Part>();   // owned slots
+parts.Add(new Part("q"));
+parts.Add(new Part("r"));
+
+views.RemoveAt(0);                            // removes the borrow: `p` still owns its part
+parts.RemoveAt(0);                            // disposes "q"
+// At the end of the scope, `parts` disposes "r", and then `p` ends.
+```
 
 The per-collection clauses in the remainder of this section and in the standard library document ([§4](Bezel_Standard_Library.md#sec-system-collections-generic)) are presentations of this table for each concrete type; they do not introduce element semantics of their own, and a per-collection statement that diverges from the table is a defect in this specification. The storage embodiment of the owning column is `OwningBuffer<T>` (stdlib [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans)), the primitive over which the resizable owning collections compose; the borrowing family's storage remains a compiler intrinsic — a user-expressible borrow-storing primitive is deferred, recorded in the rationale ([§5.20](Bezel_Design_Rationale.md#sec-one-element-policy)).
 

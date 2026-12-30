@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.383 — December 2026**
+**Companion to the Bezel Language Specification, v0.384 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17434,5 +17434,30 @@ Declarations:
   Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, with one exception, and every line marked `ERROR` or `WARNING` draws a diagnostic. The exception is the last example of §36.3: without its `ERROR` line the compiler still rejects it, because it does not yet dispose a local per path at the end of the scope when only one path has moved it ([#7410](https://github.com/s8lap/bezel-lang/issues/7410)).
 
   Rule corpus: no change to a case, and none to the coverage matrix.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.384 changelog (v0.383 → v0.384)
+
+**Examples for the remaining sections that had little or no code (2026-12-30).** A clarification: no rule changes. Twenty-one examples, each beside the rule it shows:
+
+- **Fields, defaults and nullability.** §7.9 (fields and locals with and without a default), §7.10 (`T?` at a nullable type argument), §17.11 (`default`).
+- **Records, arrays and members.** §9.2 (generated equality), §9.8 (a record and its JSON form, and the `serialized` clauses), §12.2 (hiding), §14.2 (a member with a condition), §15.1.2 (inline arrays), §25.2 (operators).
+- **Functions, iteration, tasks and exceptions.** §22.9 (a constructor that throws), §27.1.1 (function-type assignability), §29.7 (`break` in a loop over an iterator), §30.10 (`Task.WhenAll`), §31.2.1 (arm patterns).
+- **Ownership.** §37.1 (use after disposal), §37.3 (who may call `Dispose()`), §37.8 (trivial-dispose classes), §39.1 (a closure that captures a borrow, and a borrow stored in a field), §41.1 (borrow slots and owned slots).
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §7.9, §7.10, §9.2, §9.8, §12.2, §14.2, §15.1.2, §17.11, §22.9, §25.2, §27.1.1, §29.7, §30.10, §31.2.1, §37.1, §37.3, §37.8, §39.1, §41.1.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws a diagnostic, with one exception: `rgb[3] := 7;` in §15.1.2 compiles and raises `IndexOutOfRangeException` at run time ([#7437](https://github.com/s8lap/bezel-lang/issues/7437)).
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: its count for §27.1.1 rises by one, because a comment in the new example contains a phrase that it counts.
 
   Doc-example corpus: not regenerated (#1380).
