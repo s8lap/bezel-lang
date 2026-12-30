@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.381. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.387. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.381 and `Bezel_Standard_Library.md` v0.381 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.387 and `Bezel_Standard_Library.md` v0.387 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -704,7 +704,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.381 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.387 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -2135,7 +2135,7 @@ var conns: Array<Connection> := [new Connection("a")];   // ERROR: hard rejectio
 _ := DoTelemetryAsync();                                 // ERROR: a Task may not be discarded
 ```
 
-> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, a `Task`-family call — in `Add`/`Insert`/indexer-set position, as `span.Fill`'s value or `new Array<T>(n, fill)`'s fill (and a fresh `OwningDictionary` key), and a fresh owning collection, or a fresh borrowing one that may own its elements, or a query over either, given to `AddRange`/`UnionWith`, is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
+> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, a `Task`-family or iterable-family call — in `Add`/`Insert`/indexer-set position, as `span.Fill`'s value or `new Array<T>(n, fill)`'s fill (and a fresh `OwningDictionary` key), and a fresh owning collection, or a fresh borrowing one that may own its elements, or a query over either, given to `AddRange`/`UnionWith`, is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
 
 ```bezel
 using var t1 := File.WriteAllTextAsync(pathA, report);   // named holders

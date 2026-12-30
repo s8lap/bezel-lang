@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.381 — December 2026**
+**Companion to the Bezel Language Specification, v0.387 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17385,5 +17385,169 @@ Declarations:
   Compiler tests to change with the implementation of §29.1 ([#11628](https://github.com/s8lap/bezel-lang/issues/11628)): `expression_body_slot_enumerable_wrap_6399_test`, `for_in_block_getter_field_lend_6447_test`, `for_in_getter_proven_lend_hops_6447_test`, `for_in_property_read_is_a_lend_6397_test`, `forin_delegating_enumerator_slot_disposal_6372_test`, `forin_fresh_self_source_disposal_6378_test`, `forin_selfenumerator_subclass_double_free_6376_test`, `get_enumerator_property_read_is_a_lend_6387_test`, `iface_ienumerable_poly_for_1779_test`, `imported_enumerator_wrapper_family_6379_test`, `interface_head_unwrapped_user_class_disposal_2975_test`, `iter_concrete_manual_getenumerator_2388_test`, `iter_manual_getenumerator_temp_receiver_2440_test`, `iter_selfreturning_manual_getenumerator_leak_2443_test`, `iter_selfreturning_wrap_2384_test`, `iter_temp_source_reclaim_2424_test`, `iter_wrapdispose_reclaim_2389_test`, `iterable_interface_head_stored_view_exclusion_3295_test`, `user_class_forin_delegating_enumerator_6361_test`, `user_enumerator_ad_family_subclass_6375_test`, `user_enumerator_delegating_wrapper_6343_test`, `user_getenumerator_return_decline_6326_test`, `wrap_clone_disposes_foreign_source_6382_test`, `wrap_property_read_is_a_lend_6387_test`, `wrap_property_read_is_a_lend_siblings_6387_test` and `wrap_user_class_argument_frame_leak_6406_test`. Some of them test the form itself, and the others use it as a convenient sequence. For the second rule a text search found no compiler test that needs a change.
 
   Rule corpus: 37 new cases, `s15_4_7990`–`7999`, `s29_1_7990`–`7998`, `s36_6_7990`, `s39_4_8020`, `s41_1_7990`–`7999` and `s41_1_8000`–`8005`. One case changes its verdict from accepted to rejected, `s29_1_0005`, and its baseline row is `pass`. `s28_9_4702`–`4711` use a cursor class and keep their output. Requoted: `s15_4_0033`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.382 changelog (v0.381 → v0.382)
+
+**Examples for the chapter on choices (2026-12-29).** A clarification: no rule changes.
+
+- **§35: nine more examples.** The chapter had its examples in the introduction, §35.3 and §35.5 only. §35.1, §35.2, §35.4, §35.6, §35.7, §35.9 and §35.11 now have one each, and so does the part of §35.5 on case patterns. §35.3 has one more, for a construction outside a declared-result position. They show a recursive choice, members, what an assignment does to a choice of each kind, nested and named patterns, a match that covers every case and one that does not, equality, a nullable choice, and a generic choice that is value-like at one type and owning at another.
+- **§35, introduction:** a remark on the numbering of the chapter is removed.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §35.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws that diagnostic.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: its counts for §35.4, §35.6 and §35.11 rise, because comments in the new examples contain phrases that it counts.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.383 changelog (v0.382 → v0.383)
+
+**Examples for patterns, static members, ownership basics and the object members (2026-12-30).** A clarification: no rule changes.
+
+- **§19.3: five examples.** Constants, alternatives, ranges and relational patterns; type patterns; positional destructuring; named destructuring; and a binding as a borrow.
+- **§22.12: two examples.** The common forms of a static member, with the forms that draw a warning or an error, and the static state of a generic class. The paragraph on static members of a generic class is split in two at the second one.
+- **§36.2 and §36.3: three examples.** The positions of `owned`, the state that a declaration or an assignment gives a local, and a local that one of two paths has moved.
+- **§8.3, §8.5 and §8.6: three examples.** An own-typed `Equals` with its `GetHashCode`, the default renderings, and a box that holds a copy.
+- **§5.1: two examples.** Numeric and constant conversions, and reference conversions.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §5.1, §8.3, §8.5, §8.6, §19.3, §22.12, §36.2, §36.3.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, with one exception, and every line marked `ERROR` or `WARNING` draws a diagnostic. The exception is the last example of §36.3: without its `ERROR` line the compiler still rejects it, because it does not yet dispose a local per path at the end of the scope when only one path has moved it ([#7410](https://github.com/s8lap/bezel-lang/issues/7410)).
+
+  Rule corpus: no change to a case, and none to the coverage matrix.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.384 changelog (v0.383 → v0.384)
+
+**Examples for the remaining sections that had little or no code (2026-12-30).** A clarification: no rule changes. Twenty-one examples, each beside the rule it shows:
+
+- **Fields, defaults and nullability.** §7.9 (fields and locals with and without a default), §7.10 (`T?` at a nullable type argument), §17.11 (`default`).
+- **Records, arrays and members.** §9.2 (generated equality), §9.8 (a record and its JSON form, and the `serialized` clauses), §12.2 (hiding), §14.2 (a member with a condition), §15.1.2 (inline arrays), §25.2 (operators).
+- **Functions, iteration, tasks and exceptions.** §22.9 (a constructor that throws), §27.1.1 (function-type assignability), §29.7 (`break` in a loop over an iterator), §30.10 (`Task.WhenAll`), §31.2.1 (arm patterns).
+- **Ownership.** §37.1 (use after disposal), §37.3 (who may call `Dispose()`), §37.8 (trivial-dispose classes), §39.1 (a closure that captures a borrow, and a borrow stored in a field), §41.1 (borrow slots and owned slots).
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §7.9, §7.10, §9.2, §9.8, §12.2, §14.2, §15.1.2, §17.11, §22.9, §25.2, §27.1.1, §29.7, §30.10, §31.2.1, §37.1, §37.3, §37.8, §39.1, §41.1.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Implementation, measured on the prerelease `r48-25714df8`: the examples compile and print what their comments say, and every line marked `ERROR` or `WARNING` draws a diagnostic, with one exception: `rgb[3] := 7;` in §15.1.2 compiles and raises `IndexOutOfRangeException` at run time ([#7437](https://github.com/s8lap/bezel-lang/issues/7437)).
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: its count for §27.1.1 rises by one, because a comment in the new example contains a phrase that it counts.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.385 changelog (v0.384 → v0.385)
+
+**Shorter paragraphs in chapters 2 to 21 (2026-12-30).** A clarification: no rule changes. About 370 long paragraphs and list items are rewritten as short paragraphs and lists. A passage opens with its main rule, and its conditions, exceptions, examples and reasons follow. No paragraph of these chapters is longer than 150 words; 203 were.
+
+Rule and clause numbers, anchors, and the names of bullets and paragraphs that other sections cite are unchanged. A few passages change in more than form:
+
+- **§14.4, *Nullable class types*.** The owning types it speaks of are those that *Class-only restriction on owning generics* lists. The text pointed to "the paragraph above", which lists others.
+- **§8.1.** The rule that a method-local type may not take the name `Object` stands beside the ban, and no longer in the list of declarations that are ordinary.
+- **§8.5, `Range<T>`.** A sentence with unbalanced parentheses is made whole.
+- **§9.2, *Dispatch modifiers on value kinds*.** "An interface member at that signature" stands directly after the sentence that names the signature.
+- **Remarks on earlier revisions** are removed from §6.6, §9.2, §9.4, §11.2, §15.3, §17.15 and §19.3.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec chapters 2 to 12 and 14 to 21, and §13.3.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.386 changelog (v0.385 → v0.386)
+
+**Shorter paragraphs in chapters 22 to 41 and the appendices (2026-12-30).** A clarification: no rule changes. About 640 long paragraphs and list items are rewritten as short paragraphs and lists, in the form v0.385 gave chapters 2 to 21. No paragraph or list item of the specification is longer than 150 words; 236 of these chapters were.
+
+Rule and clause numbers, anchors, code examples, tables, and the names of bullets and paragraphs that other sections cite are unchanged. A few passages change in more than form:
+
+- **§22.3.** The remark about the transfer marker stands in the `owned` bullet, which it is about, and no longer in the `scoped` bullet.
+- **§22.8.** A garbled sentence on what a field initializer may reference is made whole: operators, indexing and calls apply to admitted references, and the prohibition on instance state still holds.
+- **§30.14.** The paragraph on mutually recursive `owned` references stands beside the numbered rules for class types; the layout had made it part of rule 3.
+- **§36.3, §39.1, §39.5 and §40.1.** Pointers such as "the next sentence" that named the wrong place are corrected.
+- **Appendix C.1.** The entries on the `Object`-slot `Equals` and on member hiding are split into sub-lists.
+- **Remarks on earlier revisions** are removed from §22.2, §22.5, §27.1, §30.5, §30.7, §30.12, §30.14, §35.7, §37.3 and Appendix B.2.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec chapters 22, 23, 25 to 27, 29 to 33 and 35 to 41, and Appendices A, B, C, E and F.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.387 changelog (v0.386 → v0.387)
+
+**Corrected pointers, completed lists and removed remarks (2026-12-30).** A clarification: no rule changes. About 100 passages are corrected. Most were flaws of the older text that the rewrite of v0.385 and v0.386 brought to light.
+
+Some passages gave an incomplete list or left a case open that another passage decides. They now state the case themselves:
+
+- **§15.4, §41.1 clause 4 and Appendix C.3.** A fresh value that a borrowing collection may not hold is of class or interface type, and the result of a `Task`-family or iterable-family call is one (§36.6, *Calls mint for the mint-announcing families*). This holds in a collection literal as it does at a store: `[Task.Delay(1)]` at an `Array<Task>` is rejected. A `null` and a read of an unclassified local are admitted, and the type read is the element expression's own.
+- **§37.3 and §37.4.** The result of an iterable-family call is owned, as that of a `Task`-family call is. The two passages named the `Task` family alone.
+- **§15.3.** The discharge on an exception path covers both move-only kinds, the owning inline array and the owning choice.
+- **§16.4.** A `with` over a range and deserialization produce a `Range<T>` value, as a range expression does.
+- **§22.12.** The store semantics apply to a mutable static of form (i) or (ii), and to none of form (iii). The diagnostic of an `error` cell names rule 4 where the cell cites 4(g) or 4(j).
+- **§35.4.** A payload declared `Object` or an interface type makes a choice borrow-bearing only where the payload is not `owned` and no other payload makes the choice owning.
+- **§37.8.** The two summaries of the trivial-dispose definition name its condition on the base class.
+- **§39.1 clause 5.** The captures of an `async` lambda are in the state machine, as §30.1 lists them.
+- **§40.2.** A store that fails an order test is a compile error.
+
+Other corrections:
+
+- **Pointers** that named the wrong place, or no place, are corrected in §11.2, §14.2, §15.4, §27.1.1, §27.5, §27.6, §30.5 and §30.15.
+- **Unclear sentences** are reworded in §8.7, §9.2, §9.4, §9.8, §16.1, §22.15, §25.2, §29.2, §30.13, §30.15, §33.3, §37.6 and §40.1.
+- **§22.13.** A paragraph on the state of the compiler is removed. The specification states the rules only.
+- **Remarks on earlier revisions** are removed throughout, the comments of Appendix A included.
+
+**Classification.** Clarification. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** The spec, one pointer of the rationale (§2.4), and one quotation in the code-generation reference.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
 
   Doc-example corpus: not regenerated (#1380).
