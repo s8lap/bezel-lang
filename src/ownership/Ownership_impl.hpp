@@ -2190,6 +2190,15 @@ private:
     // SourceLocation::offset (0-based buffer index) is a total source order.
     std::unordered_map<const sema::Symbol*, std::vector<std::uint32_t>>
         borrowUseOffsets_;
+    // The body that they were read from.
+    const std::vector<std::unique_ptr<ast::Stmt>>* borrowUsesOf_ = nullptr;
+    // §40.1: the arguments of the body that a call runs only while it runs: "a plain
+    // parameter is call-bounded: the callback is scoped to the call". Each stands at a
+    // plain function-typed parameter of a method of the program, or is given to a
+    // built-in operator over a sequence; and the call gives back a primitive or
+    // nothing, so no frame and no task keeps it.
+    std::unordered_set<const ast::Expr*> callBoundedArgs_;
+    void noteCallBoundedArguments(const std::vector<std::unique_ptr<ast::Stmt>>& body);
     // The text of an assignment that ends the borrow its target held.
     struct BorrowRebind {
         std::uint32_t begin;
@@ -2272,6 +2281,7 @@ private:
     };
     using TryRebinds = std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>>;
     std::vector<TryBody> tryBodies_;
+    std::vector<TryBody> handlerBodies_;  // the same for each `catch` arm and `finally`
     std::vector<TryBody> borrowTries_;  // the ones being scanned, innermost last
     // Whether an exception that leaves the loop skips the code at `site`: no `try` around
     // the loop catches it and goes on there, and no loop comes back to it.
@@ -6150,8 +6160,11 @@ private:
     // recordBorrowLocalSource_ following record-local roots to a binding root.
     // Used by checkConsumeFreeze to reject a consume of `consumed` while a live
     // span over it survives. // per §28.3
+    // `untilRaised`: whether a local that has the source only if an assignment raised
+    // (K5.5) counts.
     bool recordBorrowAliasesConsumed(const sema::Symbol* recLocal,
-                                     const sema::Symbol* consumed) const;
+                                     const sema::Symbol* consumed,
+                                     bool untilRaised = true) const;
     // §28.3 (#1741): the source-offset window [from, until) during which
     // `recLocal` (directly or transitively) views `consumed`, or nullopt if it
     // never does. A DIRECT source match yields that entry's precise view-window;
@@ -6172,11 +6185,15 @@ private:
     // back edge reaches a FRESH binding when the holder AND the consumed
     // binding are both declared inside the loop body, so it reaches a
     // different borrow and must not keep this one live. // per §28.3.9
+    //
+    // `untilRaised`: the holder has the source only if an assignment raised (K5.5). Then
+    // a path must be seen to come to the use, wherever the consume stands.
     bool borrowHolderUsedAfterInWindow(const sema::Symbol* holder,
                                        std::uint32_t consumeOffset,
                                        std::uint32_t winFrom,
                                        std::uint32_t winUntil,
-                                       const sema::Symbol* consumed) const;
+                                       const sema::Symbol* consumed,
+                                       bool untilRaised = false) const;
     // Record each identifier read inside `e` into borrowUseOffsets_ (and into any
     // enclosing loop's identifier extent). `attributeOffset` != 0 forces every
     // recorded use to that source offset instead of the identifier's own — used

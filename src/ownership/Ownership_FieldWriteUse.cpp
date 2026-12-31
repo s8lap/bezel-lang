@@ -722,11 +722,21 @@ private:
         return found;
     }
 
+    // K5.5: any statement of a `try` body "may raise, whatever it contains", in the state
+    // before it and in each one that it reaches.
+    void mayThrowIn(const State& st) {
+        for (std::vector<Fact>* const thrown : thrownFrom_)
+            std::erase_if(*thrown,
+                          [&](const Fact& f) { return !st.isDisposed(f.path); });
+    }
+
     void execBlock(const StmtList& body, State& st) {
         bool dropsLocal = false;
         for (const auto& s : body) {
             if (!s) continue;
+            mayThrowIn(st);
             execStmt(*s, st);
+            mayThrowIn(st);
             const auto* local = dynamic_cast<const ast::LocalDecl*>(s.get());
             const auto* constant = dynamic_cast<const ast::LocalConstDecl*>(s.get());
             dropsLocal = dropsLocal || declaresByOut(*s) ||
@@ -1068,6 +1078,7 @@ private:
             for (const auto& arm : cs->arms) {
                 State t = st;
                 evalAndInvalidate(arm.guard.get(), t);
+                mayThrowIn(t);
                 if (arm.bodyKind == ast::CaseArmBodyKind::Block)
                     execBlock(arm.stmts, t);
                 else if (!evalDisposal(arm.exprBody.get(), t))
@@ -1085,10 +1096,11 @@ private:
     }
 
     void execTry(const ast::TryStmt& tr, State& st) {
-        // What holds wherever an exception may leave the body: only the
-        // facts KILLED before the `try`, less every local the body assigns
+        // What holds wherever an exception may leave the body: the facts
+        // KILLED before the `try`, less every local the body assigns
         // (an exception can be raised between any two operations of the
-        // body, so nothing established inside it is known at a handler).
+        // body, so nothing established inside it is known at a handler), and
+        // the fields that every statement of the body leaves disposed.
         State atThrow = st;
         clearWindows(atThrow);
         std::unordered_set<std::string_view> assigned;
@@ -1097,7 +1109,11 @@ private:
         dropByName(atThrow, assigned);
 
         State normal = st;
+        std::vector<Fact> thrown = st.disposed;
+        thrownFrom_.push_back(&thrown);
         execBlock(tr.body, normal);
+        thrownFrom_.pop_back();
+        atThrow.disposed = std::move(thrown);
         for (const auto& arm : tr.catches) {
             State t = atThrow;
             evalAndInvalidate(arm.guard.get(), t);
@@ -1129,6 +1145,8 @@ private:
     bool allowParamRoots_;
     std::unordered_set<std::string_view> captured_;
     std::vector<LoopFrame> loops_;
+    // For each `try` whose body is being walked, what its handlers find disposed.
+    std::vector<std::vector<Fact>*> thrownFrom_;
     std::vector<PendingDiag> pending_;
 };
 

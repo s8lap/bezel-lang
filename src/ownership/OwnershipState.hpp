@@ -82,6 +82,18 @@ struct LocalOwnership {
     }
     void addSource(sema::Symbol* sym) {
         if (sym && !borrowsFrom(sym)) otherSources.push_back(sym);
+        std::erase(untilRaised, sym);
+    }
+    // Those of `otherSources` that the value has only if an assignment between names
+    // raised, which K5.5 lets any statement of a `try` do.
+    std::vector<sema::Symbol*> untilRaised;
+    void addSourceUntilRaised(sema::Symbol* sym) {
+        if (!sym || borrowsFrom(sym)) return;
+        otherSources.push_back(sym);
+        untilRaised.push_back(sym);
+    }
+    bool borrowsUntilRaised(const sema::Symbol* sym) const {
+        return std::find(untilRaised.begin(), untilRaised.end(), sym) != untilRaised.end();
     }
     // The bindings that the elements stored in a collection borrow from (§41.1,
     // *Storing a borrow*). The collection is a transit point and no source, so
@@ -95,6 +107,7 @@ struct LocalOwnership {
     void clearSources() {
         source.reset();
         otherSources.clear();
+        untilRaised.clear();
     }
     // fix #4236 / §28.3 "Ownership state of locals", §28.6 "Who may call
     // Dispose()" (v0.298): a DEDICATED, narrower sibling of `source` above,

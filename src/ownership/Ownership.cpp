@@ -659,6 +659,8 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // at each consume site (`move` / `owned`-arg / drop-on-overwrite). Runs once,
     // before the dataflow, so the query is stable across the fixpoint passes.
     collectBorrowUses(body);
+    borrowUsesOf_ = &body;
+    noteCallBoundedArguments(body);
     // §35.5 / §9.7 (v0.220, #2180): record each case-arm payload BINDING's
     // borrow source (the scrutinee's source, §35.5) into the same provenance
     // map, so an escaping closure capturing an arm binding of borrow-bearing
@@ -2378,6 +2380,7 @@ bool sameState(const BlockState& a, const BlockState& b) {
             if (!it->second.borrowsFrom(s)) return false;
         for (sema::Symbol* s : it->second.otherSources)
             if (!la.borrowsFrom(s)) return false;
+        if (la.untilRaised.size() != it->second.untilRaised.size()) return false;
     }
     return true;
 }

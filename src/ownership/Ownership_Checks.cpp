@@ -1,4 +1,5 @@
 #include "ownership/ExprWalker.hpp"
+#include "ownership/LaterUse.hpp"
 #include "ownership/Ownership_impl.hpp"
 #include "ownership/StmtWalker.hpp"  // fix #3656: forEachNestedStmt — single
                                     // source of truth for the statement
@@ -24751,14 +24752,16 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             // K7.2: what the value borrows from on either path.
             std::vector<sema::Symbol*> sources;
             std::vector<sema::Symbol*> stored;
+            std::vector<sema::Symbol*> untilRaised;
             ~HeldBorrowJoin() {
                 for (sema::Symbol* s : stored) st.addStoredSource(s);
                 for (sema::Symbol* s : sources) st.addSource(s);
+                st.untilRaised = std::move(untilRaised);
                 st.heldBorrowsInRecord = !merged.empty() && inRecord;
                 st.heldBorrows = std::move(merged);
                 st.heldBorrowsNamed = named;
             }
-        } heldBorrowJoin{st, {}, false, false, {}, o.storedSources};
+        } heldBorrowJoin{st, {}, false, false, {}, o.storedSources, {}};
         heldBorrowJoin.stored.insert(heldBorrowJoin.stored.end(),
                                      st.storedSources.begin(),
                                      st.storedSources.end());
@@ -24768,6 +24771,11 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             heldBorrowJoin.sources.insert(heldBorrowJoin.sources.end(),
                                           side->otherSources.begin(),
                                           side->otherSources.end());
+            const LocalOwnership& theirs = side == &o ? st : o;
+            for (sema::Symbol* source : side->untilRaised)
+                if (!theirs.borrowsFrom(source) ||
+                    (side == &o && theirs.borrowsUntilRaised(source)))
+                    heldBorrowJoin.untilRaised.push_back(source);
         }
         // The union of what the two paths hold (K7.2). A source is disposed
         // after the join only if it is on both.
@@ -26642,6 +26650,8 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
             collectBorrowUsesStmt(*arm.body);
             const TryRebinds ofArm = std::move(borrowTries_.back().rebinds);
             borrowTries_.pop_back();
+            handlerBodies_.push_back({arm.body->span.begin.offset, arm.body->span.end.offset,
+                                      borrowUseCondDepth_, ofArm});
             // Only what every way past the statement assigns is assigned by it.
             const bool jumps = holdsLoopJump(*arm.body);
             if (jumps || !stmtNeverFallsThrough(*arm.body))
@@ -26654,6 +26664,10 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         collectBorrowUses(ts->finallyBody);
         const TryRebinds onEveryEnd = std::move(borrowTries_.back().rebinds);
         borrowTries_.pop_back();
+        if (!ts->finallyBody.empty())
+            handlerBodies_.push_back({ts->finallyBody.front()->span.begin.offset,
+                                      ts->finallyBody.back()->span.end.offset,
+                                      borrowUseCondDepth_, onEveryEnd});
         --borrowUseCondDepth_;
         // An exception that no `catch` here takes leaves the code that this nesting holds.
         for (const auto& [holder, rebinds] : onEveryEnd)
@@ -27524,37 +27538,41 @@ void MethodOwnership::noteOverwrittenSources(sema::Symbol& local,
 
 void MethodOwnership::addOverwrittenSources(BlockState& state,
                                             const ast::TryStmt& stmt) const {
-    // Nothing before `at` in the body can throw when it only copies names.
+    // "Any statement of the protected block may raise, whatever it contains" (K5.5).
+    if (stmt.body.empty()) return;
+    const std::uint32_t from = stmt.body.front()->span.begin.offset;
+    // What the first statements replace is kept apart while they only copy names.
     const auto plain = [](const ast::Stmt& s) {
         const ast::Expr* value = nullptr;
         if (const auto* decl = dynamic_cast<const ast::LocalDecl*>(&s))
             value = decl->initializer.get();
-        else if (const auto* constant =
-                     dynamic_cast<const ast::LocalConstDecl*>(&s))
+        else if (const auto* constant = dynamic_cast<const ast::LocalConstDecl*>(&s))
             value = constant->value.get();
         else if (const auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s);
                  as && as->op == ":=" &&
                  dynamic_cast<const ast::IdentifierExpr*>(as->target.get()))
             value = as->value.get();
-        return value &&
-               (dynamic_cast<const ast::IdentifierExpr*>(value) ||
-                dynamic_cast<const ast::NullLiteralExpr*>(value) ||
-                dynamic_cast<const ast::IntLiteralExpr*>(value));
+        return value && (dynamic_cast<const ast::IdentifierExpr*>(value) ||
+                         dynamic_cast<const ast::NullLiteralExpr*>(value) ||
+                         dynamic_cast<const ast::IntLiteralExpr*>(value));
     };
-    std::size_t quiet = 0;
-    while (quiet < stmt.body.size() && stmt.body[quiet] && plain(*stmt.body[quiet]))
-        ++quiet;
-    if (quiet == stmt.body.size()) return;
-    const std::uint32_t from = stmt.body[quiet]->span.begin.offset;
+    const auto other = std::find_if(stmt.body.begin(), stmt.body.end(),
+                                    [&](const auto& s) { return !s || !plain(*s); });
+    const std::uint32_t copiesEnd =
+        other == stmt.body.end() || !*other ? UINT32_MAX : (*other)->span.begin.offset;
     std::uint32_t to = stmt.span.end.offset;
     if (!stmt.catches.empty() && stmt.catches.front().body)
         to = stmt.catches.front().body->span.begin.offset;
     for (const auto& [local, sources] : overwrittenSources_) {
         const auto held = state.find(local);
         if (held == state.end() || held->second.isOwnedState()) continue;
-        for (const auto& [source, at] : sources)
-            if (at >= from && at < to && source != local)
+        for (const auto& [source, at] : sources) {
+            if (at < from || at >= to || source == local) continue;
+            if (at < copiesEnd)
+                held->second.addSourceUntilRaised(source);
+            else
                 held->second.addSource(source);
+        }
     }
 }
 
@@ -27815,7 +27833,7 @@ void MethodOwnership::noteRebindsOfEveryArm(
 }
 
 bool MethodOwnership::recordBorrowAliasesConsumed(
-    const sema::Symbol* recLocal, const sema::Symbol* consumed) const {
+    const sema::Symbol* recLocal, const sema::Symbol* consumed, bool untilRaised) const {
     // DFS over recordBorrowLocalSource_ following each record local's carried
     // roots; a root that is itself a record local (a span derived from another
     // span, `var t := s.Slice(r)`) is resolved transitively. `seen` guards the
@@ -27828,7 +27846,8 @@ bool MethodOwnership::recordBorrowAliasesConsumed(
         if (!seen.insert(cur).second) continue;
         const auto st = states_.find(const_cast<sema::Symbol*>(cur));
         if (st != states_.end() && st->second.state == OwnershipState::Borrowed &&
-            st->second.borrowsFrom(consumed))
+            st->second.borrowsFrom(consumed) &&
+            (untilRaised || !st->second.borrowsUntilRaised(consumed)))
             return true;
         auto it = recordBorrowLocalSource_.find(cur);
         if (it == recordBorrowLocalSource_.end()) continue;
@@ -27881,10 +27900,71 @@ bool MethodOwnership::leavesLoopAfter(std::uint32_t offset, std::uint32_t loop) 
     });
 }
 
+void MethodOwnership::noteCallBoundedArguments(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    callBoundedArgs_.clear();
+    const auto note = [&](const ast::CallExpr& call, bool every) {
+        for (std::size_t i = 0; i < call.args.size(); ++i) {
+            const ast::CallArgument& arg = call.args[i];
+            if (!arg.value || !arg.modifier.empty() || arg.isDiscard) continue;
+            if (every ||
+                verifiedCallBoundedFormalAt(call.callee.get(), nullptr, &call.args, i))
+                callBoundedArgs_.insert(arg.value.get());
+        }
+    };
+    const auto isPrimitive = [](const sema::TypeRef* type) {
+        return type && type->kind == sema::TypeRef::Kind::Primitive;
+    };
+    // The sequence that a built-in operator goes over. `fs.Add(f)` on a sequence of
+    // functions keeps `f`.
+    const auto operatorSource = [&](const ast::CallExpr& call) -> const ast::Expr* {
+        const auto* const access =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+        if (!access || !access->target || ctx_.exprSymbol(*call.callee)) return nullptr;
+        const sema::TypeRef* const type = ctx_.exprType(*access->target);
+        if (!type || type->kind != sema::TypeRef::Kind::Named) return nullptr;
+        const std::string_view head = type->headName();
+        const bool sequence = head == "Array" || head == "List" ||
+                              common::isIterableInterfaceHead(head) ||
+                              isFrameValue(*access->target);
+        const bool ofFunctions = !type->genericArgs.empty() && type->genericArgs[0] &&
+                                 type->genericArgs[0]->kind == sema::TypeRef::Kind::Function;
+        return sequence && !ofFunctions ? access->target.get() : nullptr;
+    };
+    // The frames of `Ints(f).Where(g)`, where what enumerates them keeps none.
+    const auto noteFrames = [&](const ast::Expr* source) {
+        while (const auto* call = dynamic_cast<const ast::CallExpr*>(source)) {
+            if (!call->callee || !isFrameValue(*call)) return;
+            source = operatorSource(*call);
+            note(*call, source != nullptr);
+        }
+    };
+    const auto onExpr = [&](const ast::Expr& e) {
+        const auto* const call = dynamic_cast<const ast::CallExpr*>(&e);
+        if (!call || !call->callee) return;
+        const sema::TypeRef* const result = ctx_.exprType(e);
+        if (!result || (!isPrimitive(result) && result->kind != sema::TypeRef::Kind::Unit))
+            return;
+        const ast::Expr* const source = operatorSource(*call);
+        note(*call, source != nullptr);
+        noteFrames(source);
+    };
+    const auto onStmt = [&](const ast::Stmt& s) {
+        const auto* const each = dynamic_cast<const ast::ForStmt*>(&s);
+        if (!each || !each->iterable) return;
+        const sema::TypeRef* const type = ctx_.exprType(*each->iterable);
+        // An element of another type may have the closure in it.
+        if (type && !type->genericArgs.empty() && isPrimitive(type->genericArgs[0]))
+            noteFrames(each->iterable.get());
+    };
+    for (const auto& s : body)
+        if (s) walkStmtDeep(*s, onExpr, onStmt);
+}
+
 bool MethodOwnership::borrowHolderUsedAfterInWindow(
     const sema::Symbol* holder, std::uint32_t consumeOffset,
     std::uint32_t winFrom, std::uint32_t winUntil,
-    const sema::Symbol* consumed) const {
+    const sema::Symbol* consumed, bool untilRaised) const {
     auto it = borrowUseOffsets_.find(holder);
     if (it == borrowUseOffsets_.end()) return false;
     auto inWindow = [&](std::uint32_t off) {
@@ -27972,6 +28052,17 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         return stored != assignedValueEnds_.end() && off <= stored->second &&
                (wide == borrowWideUses_.end() || !wide->second.count(off));
     };
+    // The tests below read the text, which says little about a `try` statement:
+    // there, a path must come to the use as well (§39.2, K5.5).
+    std::optional<LaterUses> later;
+    const auto onSomePath = [&](std::uint32_t off) {
+        if (!borrowUsesOf_) return true;
+        if (!later)
+            later = laterUsesAfter(*borrowUsesOf_, consumeOffset, *holder, it->second,
+                                   callBoundedArgs_, ctx_);
+        if (untilRaised) return later->closureRuns || later->reached.count(off) != 0;
+        return !later->inTry || later->reached.count(off) != 0;
+    };
     for (std::uint32_t off : it->second) {
         if (boundLater || off <= consumeOffset || !inWindow(off) ||
             unreached(off) || readBefore(off))
@@ -27992,7 +28083,7 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
                                              reboundAfter(lr.rebinds, off);
                         }))
             continue;
-        return true;
+        if (onSomePath(off)) return true;
     }
     // Loop back edge: a use textually BEFORE the consume but inside the same
     // enclosing loop body re-executes AFTER the consume on the next iteration,
@@ -28036,7 +28127,9 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         for (std::uint32_t off : it->second)
             if (within(lr, off) && inWindow(off) &&
                 !ended(lr.rebinds, lr.first, off) && !endedInArm(lr.begin, off) &&
-                !endedInLoop(lr.begin, off) && !endedInTry(lr.begin, off))
+                !endedInLoop(lr.begin, off) && !endedInTry(lr.begin, off) &&
+                // What an iteration stored elsewhere has no use here to come to.
+                (declaredInLoopBody(holder, lr) || onSomePath(off)))
                 return true;
     }
     return false;
@@ -28066,9 +28159,70 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
     const auto declaredAt = [](const sema::Symbol& local) {
         return local.decl ? local.decl->span.begin.offset : 0;
     };
+    // Any statement of a `try` may raise and lead to its `finally` (K5.5), where a local
+    // that the `try` assigns may still hold what it held before.
+    // Whether the `finally` has given the holder another value before the consume: an
+    // assignment that stands directly in the `finally`, or in a block in it that holds the
+    // consume too.
+    const auto reboundSinceStart = [&](const sema::Symbol* holder,
+                                       const HeldBorrowFinallySpan& f) {
+        const auto in = [&](const auto& block) {
+            // The end of a loop is the start of the statement after it.
+            if (consumeLoc.offset < block.begin || consumeLoc.offset >= block.end) return false;
+            const auto of = block.rebinds.find(holder);
+            return of != block.rebinds.end() &&
+                   std::any_of(of->second.begin(), of->second.end(),
+                               [&](const BorrowRebind& r) {
+                                   return r.begin >= f.finallyBegin &&
+                                          r.end < consumeLoc.offset;
+                               });
+        };
+        return std::any_of(armsLeft_.begin(), armsLeft_.end(), in) ||
+               std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(), in) ||
+               std::any_of(tryBodies_.begin(), tryBodies_.end(), in) ||
+               std::any_of(handlerBodies_.begin(), handlerBodies_.end(), in);
+    };
+    // The end of the first statement around the consume, in the `finally`, that gives the
+    // holder another value on every way past it. What comes after reads that value.
+    const auto reboundAt = [&](const sema::Symbol* holder, const HeldBorrowFinallySpan& f) {
+        std::uint32_t end = f.finallyEnd;
+        for (const TryBody& block : handlerBodies_) {
+            const auto of = block.rebinds.find(holder);
+            if (of == block.rebinds.end() || consumeLoc.offset < block.begin) continue;
+            for (const BorrowRebind& r : of->second)
+                if (r.joined && r.begin >= f.finallyBegin && r.begin < consumeLoc.offset &&
+                    r.end > consumeLoc.offset)
+                    end = std::min(end, r.end);
+        }
+        return end;
+    };
+    const auto stillHeldInFinally = [&](const sema::Symbol* holder) {
+        const auto of = overwrittenSources_.find(const_cast<sema::Symbol*>(holder));
+        return of != overwrittenSources_.end() &&
+               std::any_of(heldBorrowFinallySpans_.begin(), heldBorrowFinallySpans_.end(),
+                           [&](const HeldBorrowFinallySpan& f) {
+                               return consumeLoc.offset >= f.finallyBegin &&
+                                      consumeLoc.offset < f.finallyEnd &&
+                                      std::any_of(of->second.begin(), of->second.end(),
+                                                  [&](const auto& old) {
+                                                      return old.first == consumed &&
+                                                             old.second >= f.tryBegin &&
+                                                             old.second < f.finallyBegin;
+                                                  }) &&
+                                      !reboundSinceStart(holder, f) &&
+                                      borrowHolderUsedAfterInWindow(
+                                          holder, consumeLoc.offset, 0,
+                                          reboundAt(holder, f), consumed,
+                                          /*untilRaised=*/true);
+                           });
+    };
     for (auto& [holder, st] : states_) {
         if (holder == consumed) continue;
         if (named && declaredAt(*holder) <= declaredAt(*named)) continue;
+        if (!st.isOwnedState() && stillHeldInFinally(holder)) {
+            named = holder;
+            continue;
+        }
         if (!st.borrowsFrom(consumed)) continue;
         // The check below reads a pin, over the pin's own range.
         if (st.implicitDischarge && !st.source) continue;
@@ -28082,7 +28236,8 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         // assignment gives the holder another value (§39.2).
         const bool live =
             (st.implicitDischarge && !isFunctionTyped(*holder)) ||
-            borrowHolderUsedAfter(holder, consumeLoc.offset, consumed);
+            borrowHolderUsedAfterInWindow(holder, consumeLoc.offset, 0, UINT32_MAX,
+                                          consumed, st.borrowsUntilRaised(consumed));
         if (live) named = holder;
     }
     if (named) {
@@ -28306,9 +28461,10 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                             /*byLocalsOnly=*/true)) {
             report(Severity::Error, consumeLoc,
                    "cannot consume `" + std::string(consumedName) +
-                       "` here: a local took an element of it from the `for` variable `" +
+                       "` here: a local still borrows an element of it, taken from the `for` "
+                       "variable `" +
                        std::string(loop.variable->name) +
-                       "` and is read later, when the element is gone (consume-site "
+                       "`, and is read later, when the element is gone (consume-site "
                        "freeze, §39.2, §36.4, v0.377)");
             return;
         }
@@ -28345,15 +28501,18 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         if (recLocal == consumed) continue;
         auto win = recordBorrowConsumedWindow(recLocal, consumed);
         if (!win) continue;
-        // A frame's own disposal is a use, its automatic one included (§39.2).
+        // A frame's own disposal is a use, its automatic one included (§39.2). A frame
+        // declared further on is not there yet, or no more.
         const auto frame = states_.find(const_cast<sema::Symbol*>(recLocal));
         const auto scope = usingPinScopeEnd_.find(recLocal->decl);
         const bool disposedLater =
             heldFrameLocals_.count(recLocal) && frame != states_.end() &&
             frame->second.state == OwnershipState::Owned &&
             scope != usingPinScopeEnd_.end() &&
+            consumeLoc.offset > recLocal->decl->span.begin.offset &&
             consumeLoc.offset < scope->second.offset &&
-            consumeLoc.offset >= win->first && consumeLoc.offset < win->second;
+            consumeLoc.offset >= win->first && consumeLoc.offset < win->second &&
+            recordBorrowAliasesConsumed(recLocal, consumed, /*untilRaised=*/false);
         const bool usedLater = borrowHolderUsedAfterInWindow(
             recLocal, consumeLoc.offset, win->first, win->second, consumed);
         if (!usedLater && !disposedLater) continue;
