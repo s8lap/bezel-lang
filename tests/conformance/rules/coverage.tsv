@@ -57,7 +57,7 @@ spec	7.3	Assigning null	1	0	11	0	0	8	0	3	covered
 spec	7.4	Member access on nullable values	9	4	199	0	0	98	0	101	covered
 spec	7.5	Null-conditional access (?.)	0	0	208	0	1	13	1	193	covered
 spec	7.6	Null-conditional call (?(args))	0	0	10	0	1	0	0	9	covered
-spec	7.7	Null-coalescing (?? and ??=)	3	0	75	0	2	12	3	58	covered
+spec	7.7	Null-coalescing (?? and ??=)	3	0	82	0	2	15	3	62	covered
 spec	7.8	Null-forgiving (!)	0	0	11	0	0	0	0	11	covered
 spec	7.9	Definite assignment for non-nullable fields	4	4	29	1	0	12	0	16	covered
 spec	7.10	Generics and nullability	3	2	34	2	0	9	0	23	covered
@@ -338,9 +338,9 @@ spec	38.2	Ownership transfer	1	1	26	1	1	12	0	12	covered
 spec	38.3	Reassigning owned fields and locals — drop-on-overwrite	2	3	82	0	5	26	0	51	covered
 spec	38.4	The move expression	10	2	68	7	0	31	0	30	covered
 spec	39	Borrowing	0	0	0	0	0	0	0	0	n/a
-spec	39.1	Borrow lifetime rules	29	9	199	13	0	90	0	96	covered
-spec	39.2	The consume-site freeze	19	3	146	23	2	77	6	38	covered
-spec	39.3	Using a borrow after its value has ended	11	3	14	0	0	9	0	5	covered
+spec	39.1	Borrow lifetime rules	29	9	205	13	0	94	0	98	covered
+spec	39.2	The consume-site freeze	22	3	157	23	2	83	6	43	covered
+spec	39.3	Using a borrow after its value has ended	12	3	21	0	0	12	0	9	covered
 spec	39.4	Deferred activation	7	3	42	0	0	21	0	21	covered
 spec	39.5	Diagnostics	3	0	3	0	0	0	3	0	covered
 spec	40	Storing borrows	0	0	0	0	0	0	0	0	n/a

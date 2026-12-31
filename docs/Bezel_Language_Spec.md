@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.388 — December 2026**
+**Version 0.389 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -747,7 +747,7 @@ Common rules, normative for every derived type property:
 1. Computed, never declared. A derived type property cannot be asserted, opted into, or waived by annotation. It follows from structure; the only way to change it is to change the structure.
 2. Per-instantiation evaluation for generics. For a generic type or member, the property is evaluated at each instantiation, after substituting the type arguments. A generic body type-checks under the weakest assumption its constraints establish. An instantiation that violates a property-dependent requirement is rejected at the instantiation site, with a diagnostic naming the property, the offending type argument, and the structural reason. [§36.7](#sec-owned-fields)'s generic-owned-field check and the owning-collection element restriction of [§14.4](#sec-owned-as-a-generic-argument) follow this pattern.
 
-   A body's use of a type parameter can carry a requirement: an interior use whose admissibility is read at the substitution. Examples are [§7.10](#sec-generics-and-nullability)'s copy demand, [§9.2](#sec-equality-through-a-type-parameter)'s equality use, and [§9.7](#sec-records-and-disposal)'s borrow-lifetime bullets over a value whose type, after substitution, holds borrows. Such a requirement belongs to the declaration that declares the parameter and is checked at that declaration's instantiations ([§14.1](#sec-generic-declarations) *Instantiation and its site*):
+   A body's use of a type parameter can carry a requirement: an interior use whose admissibility is read at the substitution. Examples are [§7.10](#sec-generics-and-nullability)'s copy demand, [§9.2](#sec-equality-through-a-type-parameter)'s equality use, [§9.7](#sec-records-and-disposal)'s borrow-lifetime bullets over a value whose type, after substitution, holds borrows, and the use of a borrow of type `T` ([§39.2](#sec-freeze-in-a-generic-body) *In a generic body*). Such a requirement belongs to the declaration that declares the parameter and is checked at that declaration's instantiations ([§14.1](#sec-generic-declarations) *Instantiation and its site*):
 
    - A use of a generic type's parameter, in any member body, accessor, constructor, initializer or destructor the program declares for the type, is a requirement of the constructed type. It is checked at every site that names the constructed type, whether or not the program reaches that member.
    - A use of a generic method's own parameter is checked at each instantiation of the method. A call at explicit or inferred type arguments and a method-reference formation at its type arguments ([§27.6](#sec-method-references)) are among them. For this rule, a generic extension block's parameters count as parameters of each of its members ([§26.4](#sec-generic-extensions)).
@@ -1525,6 +1525,12 @@ An expression with a non-nullable left operand draws a warning that the right op
 
 When the operands are owned (or owned-nullable), `??` is a two-branch expression and its result ownership follows the same meet rule as an `if`/`else` join; see the producer table in [§36.4](#sec-producers). `owned ?? owned` is owned (the chosen value is discharged once), and an owned arm mixed with a borrowed arm is rejected.
 
+**Ownership of `??=`.** The right side of `x ??= e` stands where the right side of `x := e` stands, and is no operand of `??`. The store is made only where `x` is `null`, so it displaces nothing. The ownership rules for `:=` apply on that path:
+
+- At an `owned` field, an owning slot or a `set(owned)` accessor, the store transfers without a marker ([K3.1](#sec-kernel-k3)). After `k.F ??= y;` the owned local `y` is consumed on one path and kept on the other, so it is maybe-consumed ([K7.4](#sec-kernel-k7)): a later read is an error, and at the end of its scope it is disposed only where it was not stored. `k.F ??= move y;` has a redundant marker and is an error, as `k.F := move y;` is.
+- At a local, the kept value and the stored one meet as the operands of `??` do ([K7](#sec-kernel-k7)). Where `z` holds an owned value, `z ??= move y;` transfers and `z ??= y;` is an error, since `y` without the marker is a borrow.
+- Over a target of non-nullable type nothing is ever stored, and `y` keeps its state.
+
 **Evaluation.** `??` is conditional. The left operand is evaluated exactly once, and the right operand is evaluated only when the left operand's value is `null`. When the left is non-null the right operand expression does not run at all, and none of its calls, allocations, side effects, or faults occur. This is what makes `LoadConfig() ?? throw new InvalidOperationException("no config")` ([§17.12](#sec-the-throw-expression)) a fallback rather than an unconditional raise. The rule governs the operand expression as a whole and so composes through the right-associative chain ([§17.2](#sec-notes-on-operators)): in `a ?? b ?? c` a non-null `a` skips both `b` and `c`.
 
 `??` is therefore a control-flow join ([K7](#sec-kernel-k7)) rather than a two-operand operation, and no operand's value is ever produced and then discarded. The left is discarded only in the case where it is `null`, which owns nothing, and the right is evaluated only where it is selected. For that reason the ownership meet above needs no rule about unselected producers: an owned right operand that is not selected was never produced.
@@ -1535,6 +1541,10 @@ Where `??` appears as an argument, [§22.5](#sec-optional-parameters-and-named-a
 var displayName: string := user?.Name ?? "Anonymous";
 // with `private owned _cache: Cache?;` — a fresh `new` requires an `owned` field (§37.3)
 _cache ??= new Cache();             // assign only if currently null
+
+var other := new Cache();
+_cache ??= other;                   // stores `other` only if `_cache` is null
+other.Clear();                      // error (K7.4): `other` may have been consumed
 ```
 
 <a id="sec-null-forgiving"></a>
@@ -4511,7 +4521,7 @@ A call of one instantiates the declaration the call names, and dispatch then rea
 
 **Requirements are decided at the body.** Every body of a dispatched generic method — the declaring method's own, where it has one, and each override's and implementation's — is checked under its constraint set (above) as any generic body is. A requirement of its own type parameter that the set does not establish is a compile error at that body. It is never a requirement carried to the method's instantiations, nor one in a requirement summary ([§2.8.6](#sec-interface-delta-classification)). The requirements are:
 
-- an interior use read at the substitution: [§9.2](#sec-equality-through-a-type-parameter)'s equality use, [§17.4](#sec-the-is-is-not-and-as-operators)'s `as` target at a unit substitution;
+- an interior use read at the substitution: [§9.2](#sec-equality-through-a-type-parameter)'s equality use, [§17.4](#sec-the-is-is-not-and-as-operators)'s `as` target at a unit substitution, the use of a borrow of the parameter's type that [§39.2](#sec-freeze-in-a-generic-body) *In a generic body* judges;
 - an instantiation the body forms at that parameter which carries one: a `Dictionary<T, int>`, a `Bag<T>` of [§3.6](#sec-derived-type-properties) rule 2, an `OwningArray<T>` under [§14.4](#sec-owned-as-a-generic-argument).
 
 The diagnostic names the requirement and the remedies:
@@ -14810,7 +14820,7 @@ public method Keep(owned name: string) ... end Keep;             // ERROR: a `st
 2. Any other type — a primitive, `string`, `Type`, a function type, an ordinary record, a value-like or borrow-bearing choice ([§35.4](#sec-choice-classification)), an enum, a non-owning inline array, or the unit type: `owned` is a compile error. Such values carry no disposal obligation to transfer ([§37.8](#sec-runtime-managed-types)) — the same reasoning as [§36.7](#sec-owned-fields)'s field restriction and [§30.5](#sec-result-lifetime-and-task-disposal)'s rejection of `OwningTask<T>` at non-class T.
 3. Bare type parameters: the marker's meaning is fixed per instantiation. This is the [§3.6](#sec-derived-type-properties) rule 2 pattern, the same pre-substitution-keying / per-instantiation-enforcement split as [§36.6](#sec-bare-type-parameter-returns)'s bare-type-parameter rule.
 
-   The generic body type-checks under the class-or-interface assumption. A function value reaches a bare-type-parameter position only capture-free ([§39.1](#sec-borrow-lifetime-rules)'s set-erasing positions), so what the assumption admits stays sound at a function-type substitution. At a substitution that is a value type that holds borrows, the body's returns are also held to [§9.7](#sec-records-and-disposal)'s return bullet at that instantiation.
+   The generic body type-checks under the class-or-interface assumption, with one exception: a use of a borrow whose type turns on the parameter is judged at each instantiation ([§39.2](#sec-freeze-in-a-generic-body) *In a generic body*). A function value reaches a bare-type-parameter position only capture-free ([§39.1](#sec-borrow-lifetime-rules)'s set-erasing positions), so what the assumption admits stays sound at a function-type substitution. At a substitution that is a value type that holds borrows, the body's returns are also held to [§9.7](#sec-records-and-disposal)'s return bullet at that instantiation.
 
    At a class or interface substitution the marker has its ordinary transfer meaning. At a move-only value substitution it is admitted-but-redundant, as for the concrete type (clause 1). At every other value or runtime-managed substitution it is erased by the substitution: the substituted signature is the unmarked one.
 
@@ -14987,7 +14997,7 @@ The ownership state of an expression is determined by the expression form — th
 | `this` | Borrowed (source: caller) — for a copyable value-kind receiver, the call's fixed receiver value, a full-expression temporary bounded by the call ([§9.4](#sec-value-receivers-are-borrows); [K8.4](#sec-kernel-k8)), a closure formed in the body capturing that value by copy ([§9.4](#sec-value-receivers-are-borrows)); for a move-only receiver, the receiver's storage, borrowed in place and bounded by the call ([§9.4](#sec-value-receivers-are-borrows) *Move-only receivers*) |
 | `x as T` | Borrowed (source: same as `x`'s source if `x` is borrowed; `x` itself if `x` is owned). The cast does not move from `x`; `x` retains its ownership state. The result is nullable. See [§17.4](#sec-the-is-is-not-and-as-operators) for the rationale. |
 | `x!` ([§17.8](#sec-the-null-forgiving-operator)) | `x`'s own classification. Over a named owned binding it is the read of `x`, classified by its position as the owned-local-read row above classifies `x`; a borrow keeps `x`'s source; a fresh producer's `!` is owned. |
-| `a ?? b` (null-coalescing, [§7.7](#sec-null-coalescing-and-=)) | The meet of the ownership states of `a` and `b` per [K7](#sec-kernel-k7) — the same two-branch merge as the control-flow join above (K7.1–K7.3: owned ⊓ owned = owned, exactly one arm's value produced and discharged; borrowed ⊓ borrowed = borrowed with the union of sources; mixed = rejected — equalize the arms first). A named owned binding of class or interface type written as an arm is an unmarked read and therefore a borrow arm (K3.13; the transfer marker is rejected in `??`-operand position — axiom [A7](#sec-axiom-register)): `a ?? b` over two named owned locals consumes neither binding; an owning `C?` binding ([§35.9](#sec-choice-nullable)) written as an operand classifies by the position the `??` occupies ([§20](#sec-the-if-expression) *Ownership*). To coalesce two named owned bindings into one owned result, use the marked arm transfer — `var r := (if a <> null then move a else move b);` ([K3.4](#sec-kernel-k3)) — or equalize by statement. A `null`-literal or bottom-typed (`throw`) arm absorbs to the other arm's state (K7.5), legitimizing the `x ?? throw …` shape ([§17.12](#sec-the-throw-expression)). The compound form `a ??= b` assigns into `a` and follows the same meet rule for the assigned-into location. |
+| `a ?? b` (null-coalescing, [§7.7](#sec-null-coalescing-and-=)) | The meet of the ownership states of `a` and `b` per [K7](#sec-kernel-k7) — the same two-branch merge as the control-flow join above (K7.1–K7.3: owned ⊓ owned = owned, exactly one arm's value produced and discharged; borrowed ⊓ borrowed = borrowed with the union of sources; mixed = rejected — equalize the arms first). A named owned binding of class or interface type written as an arm is an unmarked read and therefore a borrow arm (K3.13; the transfer marker is rejected in `??`-operand position — axiom [A7](#sec-axiom-register)): `a ?? b` over two named owned locals consumes neither binding; an owning `C?` binding ([§35.9](#sec-choice-nullable)) written as an operand classifies by the position the `??` occupies ([§20](#sec-the-if-expression) *Ownership*). To coalesce two named owned bindings into one owned result, use the marked arm transfer — `var r := (if a <> null then move a else move b);` ([K3.4](#sec-kernel-k3)) — or equalize by statement. A `null`-literal or bottom-typed (`throw`) arm absorbs to the other arm's state (K7.5), legitimizing the `x ?? throw …` shape ([§17.12](#sec-the-throw-expression)). In the compound form `a ??= b`, `b` is no such operand: it stands where the right side of `a := b` stands ([§7.7](#sec-null-coalescing-and-=) *Ownership of `??=`*). |
 | `(if c then v1 else v2)` ([§20](#sec-the-if-expression)); the result of an expression-position `case` ([§19.1](#sec-forms), [§19.2](#sec-arms)) | The meet of the arms' ownership states, identically to the `a ?? b` row above ([K7](#sec-kernel-k7) at expression joins; for `case` the meet ranges over every arm's result expression) — with one difference: the marked arm `move x` is admitted here (axiom A7 rejects it only in `??`-operand position), an owned producer and [K3.4](#sec-kernel-k3) transfer consuming on the path where its arm is selected, the binding joining per [K7.4](#sec-kernel-k7) after the construct. An unmarked read of a named owned binding remains a borrow arm (K3.13 — no silent consume) — a class- or interface-typed one; a move-only binding's arm classifies by the position the construct occupies, moving in an owned-consuming position and borrowing in a borrowing one, unmarked either way ([§20](#sec-the-if-expression) *Ownership*; [K3.12](#sec-kernel-k3)); `throw` and `null`-literal arms absorb (K7.5; [§17.12](#sec-the-throw-expression)). |
 | The binding atom `(var x := E; body)` ([§17.15](#sec-the-binding-atom)) | The body's classification, transparently — the atom is not a join (clauses and body evaluate unconditionally; no meet arises). Each clause is a binding form: its binding classifies per this table applied to its initializer — a borrow initializer yields a borrow binding carrying the initializer's sources; `var y := move x;` is [K3.4](#sec-kernel-k3)'s marked binding transfer; an owned production yields a named unbound owned temporary bounded by the atom ([K8.5](#sec-kernel-k8)), disposed at the atom's completion if undischarged. A borrow sourced by an atom binding may not escape the atom ([K8.4](#sec-kernel-k8) at the atom boundary) — in particular, a body whose value borrows an owned binding of the atom is rejected. The body is not a [K3.4](#sec-kernel-k3) marked-transfer position (no `move x` body in this revision). A named owned binding written as the body is classified as an arm of the row above is: one of class or interface type is a borrow, and a move-only one is classified by the position the atom occupies ([§17.15](#sec-the-binding-atom)). |
 | Captured borrow inside a closure | Borrowed (source: same as the captured local's source). The closure value itself is runtime-managed; the captured borrow's lifetime is tracked separately. |
@@ -16831,7 +16841,7 @@ A borrowed value may be passed as a non-`owned` argument to another call: the ca
 
 Where the location's declared type is a function type it is also a function-typed holder (*Function-typed holders* above), so a function value stored there is admitted only capture-free. A borrow sourced at a `scoped` parameter is not a plain-parameter source and is rejected there: its own value, which [§40.1](#sec-scoped-callback-parameters) admits only into the bounding object's fields, a borrow reached through it, and the result of invoking it.
 
-The caller therefore treats each such location as receiving any borrow the call carries: the sources the receiver and every plain (non-`owned`, non-`scoped`) argument contribute, each counted by kind as [*The sources an argument contributes*](#sec-argument-contributions) states, and the current value of every such `ref` argument. The receiver is counted as an argument of its type. At a constructor call it is the object or value constructed, read as the binding or field its result initializes or, for an unbound result, as an unbound owned temporary bounded to the full expression ([*Unbound owned temporaries*](#sec-unbound-owned-temporaries)). In a `this(...)` or `base(...)` constructor chain it is `this`.
+The caller therefore treats each such location as receiving any borrow the call carries: the sources the receiver and every plain (non-`owned`, non-`scoped`) argument contribute, each counted by kind as [*The sources an argument contributes*](#sec-argument-contributions) states, and the current value of every such `ref` argument. The receiver is counted as an argument of its type. At a constructor call it is the object or value constructed, read as the binding or field its result initializes or, for an unbound result, as an unbound owned temporary bounded to the full expression ([*Unbound owned temporaries*](#sec-unbound-owned-temporaries)). In a `this(...)` or `base(...)` constructor chain it is `this`. Where a function value is invoked, it is the function value, which contributes its source set, as it does to the result (provenance clause 4 above); in the body of a lambda, a borrow of a captured binding accordingly counts as sourced at the receiver.
 
 At the call, each of those borrows must be admissible into each such location exactly as the direct assignment of it would be: by the local bullet's scope comparison at a local or parameter, by the field rule above at a field, by the assignment through the accessor at an accessor target (the property stores of a borrow-carrying value and property and indexer stores bullets above). A violation is rejected at the call site. After the call the location's source set is their union.
 
@@ -16851,6 +16861,16 @@ A `ref` argument's current value at a location declared at a bare type parameter
 Consuming an owned binding — a local or an `owned` parameter — while a live local borrow of its current value exists is a compile error, unless the kill is unfrozen: [K5](#sec-kernel-k5)'s criterion, stated once there and read off the [consume table](#sec-consume-table)'s Frozen column. The callee's slot of an `out owned` parameter is frozen against reassignment as a local is. The consume sites are the table's eleven rows — including an `owned` argument's `Domain.Spawn` and channel `Send` instances ([§30.14](#sec-multiple-domains)/[§30.15](#sec-channels)) and reassignment of the binding itself (the displacement row: drop-on-overwrite is a consume of the displaced value, [§38.3](#sec-reassigning-owned-fields)).
 
 A borrow is live at a consume site when some path from the site reaches a later use of it — [K5.5](#sec-kernel-k5)'s body-local backward dataflow, traced directly, through a `using var` pin ([§37.4](#sec-using-var)), or through a closure value that is itself still live.
+
+A whole assignment to a local replaces the borrow that the local held, so a read after the assignment is no use of the old borrow. A captured local is different. It holds every value that it is ever assigned, in whatever order ([§39.1](#sec-borrow-lifetime-rules) provenance clause 1). A read of it in the declaring body, and a use of a closure that captures it, is therefore a later use of each of those borrows, even where an assignment stands between the consume and the read. The remedy is a second local for the new value.
+
+```bezel
+var v := new View(x, 0);               // record View(It: Item, K: int)
+var show := lambda(): int => v.It.N;   // captures `v`
+var n := show() + Eat(move x);         // error (K5.1): `v` is read below and may hold the borrow of `x`
+v := new View(y, 2);
+Console.WriteLine(n + v.It.N);
+```
 
 A borrow of the consumed binding passed as an argument or operand evaluated before a consuming argument of the same call ([§22.5](#sec-optional-parameters-and-named-arguments)'s textual order) is such a borrow, its use being the call itself. (A value-typed argument read from the binding, `Add(x.Id, move x)`, is no borrow and is unaffected.) So `Sink(x, move x)` and `Sink(x.Child(), move x)` are rejected at the `move`, since the callee would hold a plain parameter aliasing its own `owned` parameter — a relation no body-local freeze on the callee's side can see. Transfer first and borrow from the new owner, or borrow after the call.
 
@@ -16907,6 +16927,36 @@ Take(move xs);                                 // error: `q` still has a later u
 for var i in q do
   Console.WriteLine(i.Name);
 end;
+```
+
+<a id="sec-freeze-in-a-generic-body"></a>
+**In a generic body** (derives: [K5.1](#sec-kernel-k5)). Whether a value is a borrow can depend on a type parameter. That is so for a value of type `T` or `T?`, wherever the body read it from, and for a value type formed over one (`Box<T>` over `record Box<T>(V: T)`). At `T = Item` such a value is a borrow, and at `T = int` it is a copy.
+
+The freeze of this section and the rules of [§39.3](#sec-using-a-borrow-after-its-value-has-ended) on the use of a borrow, applied to such a value or to a closure that captures it, are therefore a requirement of the body ([§3.6](#sec-derived-type-properties) rule 2). At each instantiation the body must satisfy what these rules ask of it with the type argument written in place of `T`:
+
+- At a class or interface type that is not runtime-managed ([§37.8](#sec-runtime-managed-types)), `Object` included, and at a value type that holds borrows, the value is a borrow and the rules apply.
+- At a move-only type they apply where the value is lent in place ([§15.3](#sec-move-only-value-types)).
+- At any other type there is no borrow, and they ask nothing.
+
+Where the constraints of `T` admit only types at which the body fails, the body is rejected at its declaration. The body of a dispatched generic method is rejected unless its constraints exclude every type at which it fails ([§14.2](#sec-constraints)).
+
+The requirement concerns a use of a borrow and nothing else. These are decided at the declaration, for every `T`: whether a value is owned or borrowed ([§36.2](#sec-where-the-owned-modifier-can-appear) clause 3), a use of an owned `x: T` after `x` itself was consumed or disposed, and every rule on a value of a class type that only mentions `T`, such as `Array<T>`.
+
+```bezel
+class Holder<T>
+  public owned F: Cell<T>;
+  public constructor(owned f: Cell<T>) F := f; end constructor;
+end Holder;
+class Cell<T>
+  public V: T;
+  public constructor(v: T) V := v; end constructor;
+end Cell;
+
+static method TakeOut<T>(owned h: Holder<T>, pool: OwningArray<Holder<T>>): T
+  var v := h.F.V;
+  pool.Add(move h);          // `TakeOut<Item>` is rejected here (K5.1); in `TakeOut<int>`, `v` is a copy
+  return v;
+end TakeOut;
 ```
 
 <a id="sec-field-paths"></a>
@@ -17079,6 +17129,8 @@ One use is exempt: a second `Dispose()` or `DisposeAsync()`, or a second discard
 
 A conditional kill of the variable: at a join of an explicitly-disposed path with a still-owned path the variable is maybe-consumed and a later use is a compile error ([§36.3](#sec-ownership-state-of-locals)). A holder whose source was disposed on only some paths to the use — a kill at the end of a loop body reaching the next iteration's use among them — is not rejected: a use through it raises `DisposedAccessException` in checked disposal mode and is undefined behavior unchecked, the runtime backstop of [§37.1](#sec-checked-disposal).
 
+Nor is a holder rejected where it has several sources and only some of them were disposed, since the value it holds may be one of the others. The same backstop stands behind the use. So it is for a captured local, which has the sources of every value that it is ever assigned ([§39.1](#sec-borrow-lifetime-rules) provenance clause 1). Where a closure may have stored a borrow of `x` in a captured `v` that also borrows `y`, a read of `v` after `x.Dispose();` is admitted, and it raises the exception if `v` then holds `x`.
+
 The split is between the kills, never between the use forms. Under a dominating kill every use listed above is this error — a consume exactly as a read is, `move x` and an `owned` argument position included, the repeated explicit disposal alone excepted. Under a conditional kill of the variable every one of them is [§36.3](#sec-ownership-state-of-locals)'s error. A diagnostic that varies with the syntactic position of the use rather than with the kill is not this rule: the two spellings describe one program state, and the checked-disposal backstop ([§37.1](#sec-checked-disposal)'s `DisposedAccessException`) is what stands behind the uses the analysis cannot see.
 
 **Use after a dominating field write.** A local initialized from a direct read of an owned field — `var b := r.f;` or `const b := r.f;`, `r` being `this` (written or implicit) or a local variable or non-`ref` parameter, `f` an owned instance field reachable there — borrows the field's current value ([§36.4](#sec-producers)).
@@ -17146,6 +17198,20 @@ public method Drop()
   old.Dispose();
   Console.WriteLine(b.Title);                    // error: the value `b` borrows has ended
 end Drop;
+```
+
+<a id="sec-a-borrow-found-null"></a>
+**A borrow found `null`** (derives: [K2.2](#sec-kernel-k2)). A null test has two outcomes. [§7.4](#sec-member-access-on-nullable-values) narrows a local on the outcome where it is not `null`. On the other one, a borrow held by a local that is stable from the test to the use ([§7.4](#sec-stable-locals) *Stable locals*) refers to no value and has no source. That fact is carried through `and`, `or`, `not` and early exits as a narrowing is, and it lasts until the local is assigned again.
+
+There a use of the borrow is not a use of an ended value, whatever happened to the field or the variable that it was read from. No rule of this section rejects it, and the borrow freezes nothing ([§39.2](#sec-consume-site-freeze)). Where paths join, the borrow has the sources that it has on any of them.
+
+```bezel
+public method Fill(): bool                       // `private owned _item: Item?;`
+  var old := _item;
+  if old <> null then return false; end;
+  _item := new Item(2);
+  return old = null;                             // OK: `old` is `null` on every path to here
+end Fill;
 ```
 
 <a id="sec-deferred-activation"></a>
@@ -19718,7 +19784,7 @@ This appendix consolidates the invariants the compiler enforces. It is a checkli
 - A use of a local after an explicit `Dispose()`, direct `DisposeAsync()` or discard of it that dominates the use on every path is a compile error. So is a use of a local holder of a borrow of that local's value whose every source was so disposed: an alias, a `using var` pin, a value that holds the borrow (a span over it, a borrow-bearing record or choice), a closure capturing such a holder, a frame carrying it, a local bound from a member read or call through the variable (`var v := a.F;`, through a non-`owned` field too). A repeated explicit disposal of the same binding is a warning. A kill on only some paths to a holder's use is the checked-mode fault ([§39.3](#sec-using-a-borrow-after-its-value-has-ended), [§37.1](#sec-checked-disposal); K4.2 + [K7.4](#sec-kernel-k7) + [K2.2](#sec-kernel-k2); the kill itself stays unfrozen, [K5.3](#sec-kernel-k5)).
 - A transfer or reassignment of an owned binding while a live local borrow has it as a source, or has a source that begins with it — one read through a field the value was moved out of included — is a compile error, the `move` into a local and the store into an owned field excepted for the second kind ([§39.2](#sec-consume-site-freeze) *Field paths*; [K2.1](#sec-kernel-k2) + [K5.1](#sec-kernel-k5)).
 - A transfer of a value that a task started in the same body certainly holds is a compile error until the task has certainly settled, the same two positions excepted ([§39.2](#sec-pending-tasks) *Pending tasks*; [K2.2](#sec-kernel-k2) + [K5.1](#sec-kernel-k5)). So is a transfer of a value held by a callback or a borrow that the same body gave to a `scoped` parameter, until the scope of its `using var` bounding object ends (in a `TaskScope`, or a `Join()` completes), and otherwise to the end of the body (clause 8 there).
-- A use of a local borrow of an owned field's current value — `var b := r.f;`, `r` being `this` or a local or non-`ref` parameter — after a disposing write of the same field (a reassignment, an explicit `Dispose()` or `DisposeAsync()`) that follows the borrow with no invalidating operation between them and dominates the use, and a read of the field itself after such an explicit disposal in that window, is a compile error; the write stays unfrozen ([§39.3](#sec-using-a-borrow-after-its-value-has-ended); [K3.11](#sec-kernel-k3)/[K3.9](#sec-kernel-k3) at a slot + [K7.4](#sec-kernel-k7); [K5.6](#sec-kernel-k5) untouched).
+- A use of a local borrow of an owned field's current value — `var b := r.f;`, `r` being `this` or a local or non-`ref` parameter — after a disposing write of the same field (a reassignment, an explicit `Dispose()` or `DisposeAsync()`) that follows the borrow with no invalidating operation between them and dominates the use, and a read of the field itself after such an explicit disposal in that window, is a compile error, a borrow that a test found `null` excepted; the write stays unfrozen ([§39.3](#sec-using-a-borrow-after-its-value-has-ended); [K3.11](#sec-kernel-k3)/[K3.9](#sec-kernel-k3) at a slot + [K7.4](#sec-kernel-k7); [K5.6](#sec-kernel-k5) untouched).
 - A use of a local borrow read through an owned field, in whatever holder and wherever the value was moved since, is a compile error where the value was certainly disposed on every path to the use: by an explicit disposal, a discard, an overwrite of the field, or the end of the taker's scope ([§39.3](#sec-use-after-a-certain-end) *Use after a certain end*; [K2.1](#sec-kernel-k2) + [K2.2](#sec-kernel-k2) + [K7.4](#sec-kernel-k7)).
 - A local holding an iterator or enumerator frame or a lazy query — a `for` desugaring's hidden `__source` included — is a live local borrow of every source the frame carries, its own disposal counting as a use, so a `move`, transfer or reassignment of a carried source while it is live is a compile error ([§39.2](#sec-consume-site-freeze) *Frame locals*; K5.5).
 - A closure may read a captured owned binding (as a borrow) but may not assign to it, transfer from it, or dispose it, and may not store an owned value in any captured local ([§38.1](#sec-captured-owned-bindings); K2 + [K5.5](#sec-kernel-k5)).
@@ -20171,7 +20237,7 @@ The three rows tagged K4.2 are exactly the site-announced kills; this table is t
 | K | Position | Spelling | Post-state of the binding | Frozen? | Disposal moment |
 |---|---|---|---|---|---|
 | — | Family 1 — transfers into owned destinations (K3.1–K3.4, K3.12) | | | | |
-| K3.1 | store into an `owned` field or owning-collection slot, including through a `set(owned)` accessor ([§23.3](#sec-block-form-properties)) | none — the declared slot announces (marker-free) | moved-from — a later read is an error until reassigned | frozen (K5.1) | none here — the new holder's |
+| K3.1 | store into an `owned` field or owning-collection slot, including through a `set(owned)` accessor ([§23.3](#sec-block-form-properties)) and by `??=`, which consumes only on the path where it stores ([§7.7](#sec-null-coalescing-and-=)) | none — the declared slot announces (marker-free) | moved-from — a later read is an error until reassigned | frozen (K5.1) | none here — the new holder's |
 | K3.2 | `return` under an `owned` return type, or under an unmarked mint-announcing return type — `Task`-family in a non-`async` body, iterable-family in a non-iterator body ([§29.5](#sec-return-not-allowed-in-iterator-methods) bars plain `return` in iterator bodies) — and, in an `async` body, the result operand of `return` under an `OwningTask<T>` return type or a `Task<T>` at a class or interface `T`: the task's result, [§30.5](#sec-result-lifetime-and-task-disposal)'s Pattern B transfer and Pattern A kind 1 (disposed by the awaiter or by the task's teardown, as §30.5 states) | none — the declared return type announces (marker-free) | moved-from | frozen (K5.1) | none here — the caller's, on the call's normal completion; the callee's return slot on a raise from a cleanup on the return edge ([§37.6](#sec-unbound-owned-temporaries) The return slot) |
 | K3.3 | an `owned` argument, or an unbound owned temporary that a query or an enumerator takes over ([§39.4](#sec-deferred-activation) *Queries over a fresh value*) ([§22.3](#sec-parameter-modifiers)) | `move x` at the call site | moved-from | frozen (K5.1) | none here — the callee's |
 | K3.4 | a marked binding or assignment transfer — `var y := move x;`, `y := move x;`, `using var y := move x;` (the anonymous adoption `using var _ := move x;` included, [§17.13](#sec-the-discard-_)) — the marked owning-match scrutinee `case move x of …` ([§35.5](#sec-owning-match)) — and the marked arm transfer: `move x` as an if-expression branch or an expression-`case` arm result ([§20](#sec-the-if-expression), [§19.2](#sec-arms)), consuming on the path where its arm is selected | `move x` | moved-from (an arm: on the selected path; joins per K7.4) | frozen (K5.1) | none here — the new holder's |
