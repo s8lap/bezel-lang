@@ -241,7 +241,7 @@ def selftest():
         io.open(os.path.join(d, SPEC), 'w', encoding='utf-8').write(
             "# S\n\n"
             "#### 28.3.1 The ownership kernel (K1-K9)\n\n"
-            "Now [Appendix F.1](#sec-ownership-kernel).\n\n"
+            "Stated in [Appendix F.1](#sec-ownership-kernel).\n\n"
             "## Appendix F: The ownership kernel\n\n"
             "### F.1 The ownership kernel (K1-K9)\n\n"
             "**K1 -- Value classification.** Every expression has one kind:\n\n"

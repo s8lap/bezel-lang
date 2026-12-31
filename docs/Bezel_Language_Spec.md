@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.389 — December 2026**
+**Version 0.390 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -35,7 +35,7 @@ This document is the normative reference for the language. It defines syntax, ty
 21. [Statements](#21-statements)
 22. [Methods and Constructors](#22-methods-and-constructors)
 23. [Properties and Indexers](#23-properties-and-indexers)
-24. [Events (retired member kind)](#24-events-retired-member-kind)
+24. [Events](#24-events)
 25. [Operator Overloading](#25-operator-overloading)
 26. [Extension Blocks](#26-extension-blocks)
 27. [Lambdas and Function Types](#27-lambdas-and-function-types)
@@ -4610,10 +4610,6 @@ end OwningCache;
 This composition pattern works under the existing field-ownership and generic-type rules; no special mechanism is required. User-defined generic types with class-typed parameters that do not store anything owned (read-only views, transformations) just declare their members in the normal way.
 
 <a id="sec-historical-references"></a>
-#### Historical references
-
-This section's anchors are kept so that the changelog's links to earlier forms of the rule resolve; the changelog carries that history.
-
 <a id="sec-type-argument-inference"></a>
 ### 14.5 Type-argument inference for generic methods
 
@@ -8234,9 +8230,9 @@ This replaces an explicit `base(...)` call.
 A class with a primary constructor may declare additional convenience constructors. Each must chain to another constructor via `this(...)`; only the primary may chain to `base(...)`. This is a class rule; a record's body constructor is not bound by it ([§9.3](#sec-combined-form)). The single-base-call rule keeps the base initialization logic and any captured-parameter side effects in one place: every instance of the class passes through the primary, regardless of which convenience entry point was used. Convenience constructors that need a different base call must be expressed as a different design — typically a derived class with its own primary, or a static factory method that constructs and post-configures.
 
 <a id="sec-object-initializer-blocks"></a>
-### 22.11 Object initializer blocks (retired)
+### 22.11 Object initializer blocks
 
-Retired. The object-initializer block (`new T(args) with(...)` on a class type) does not exist: a `with` expression requires a record-typed source, and a class-typed source is a compile error ([§9.5](#sec-non-destructive-update-with)). In its place, use named/optional constructor arguments ([§22.5](#sec-optional-parameters-and-named-arguments)) — which run the constructor and respect its invariants — or bind the instance to a local and assign its members as ordinary statements, whose exception-path disposal is [§37.5](#sec-owned-local-discharge-requirement)'s general discharge of an owned local (no construct-specific rule remains). Record `with` on a freshly-constructed record (`new Point(1, 2) with(Y := 9)`) is unaffected ([§9.5](#sec-non-destructive-update-with)). The section number is retained so §22.12+ citations stay stable; the prior definition and the decision record are in the [changelog](Bezel_Changelog.md).
+There is no object-initializer block (`new T(args) with(...)` on a class type): a `with` expression requires a record-typed source, and a class-typed source is a compile error ([§9.5](#sec-non-destructive-update-with)). Use named/optional constructor arguments ([§22.5](#sec-optional-parameters-and-named-arguments)) — which run the constructor and respect its invariants — or bind the instance to a local and assign its members as ordinary statements, whose exception-path disposal is [§37.5](#sec-owned-local-discharge-requirement)'s general discharge of an owned local. Record `with` on a freshly-constructed record (`new Point(1, 2) with(Y := 9)`) is legal ([§9.5](#sec-non-destructive-update-with)).
 
 <a id="sec-static-members"></a>
 ### 22.12 Static members
@@ -9260,9 +9256,9 @@ Records may declare read-only indexers. A record may declare a read-write indexe
 <a id="sec-handler-exceptions"></a>
 <a id="sec-thread-safety"></a>
 <a id="sec-events-on-interfaces"></a>
-## 24. Events (retired member kind)
+## 24. Events
 
-Retired. The `event` member kind does not exist: an event is the two-declaration library pattern documented normatively in stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource) — a `private owned readonly` source field and a public borrowing property of the interface face — with identical subscriber-side call sites and semantics (rationale §13.6). The `+=`/`-=` subscription desugaring remains language-defined at [§17.2](#sec-notes-on-operators); shared (cross-domain) publication points use the `ISharedEvent<T>`/`SharedEventSource<T>` pair under [§22.12](#sec-static-members) rule 5. The word `event` remains reserved (Appendix B.3): an `event` declaration is a reserved-word error, and the migration spelling is stdlib §6.5's pattern. The section anchors are retained for citation stability; the prior definition and the decision record are in the [changelog](Bezel_Changelog.md).
+There is no `event` member kind. An event is the two-declaration library pattern documented normatively in stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource) — a `private owned readonly` source field and a public borrowing property of the interface face — with identical subscriber-side call sites and semantics (rationale §13.6). The `+=`/`-=` subscription desugaring is language-defined at [§17.2](#sec-notes-on-operators); shared (cross-domain) publication points use the `ISharedEvent<T>`/`SharedEventSource<T>` pair under [§22.12](#sec-static-members) rule 5. The word `event` is reserved (Appendix B.3): an `event` declaration is a reserved-word error, and the remedy is stdlib §6.5's pattern.
 
 ---
 
@@ -10179,7 +10175,7 @@ Type aliases — generic or not — see through to the aliased type for identity
 
 Bezel has no garbage collector. Class instances are heap-allocated by `new` and must be disposed exactly once; the compiler tracks every instance's ownership ([§36.1](#sec-local-variables-ownership-and-borrows)) and the disposal happens at a statically-known point. Records, enums, and primitives need no disposal — their memory is reclaimed when their containing scope exits.
 
-The rules are in six chapters and an appendix, called the ownership chapters: [§36](#sec-owned-and-borrowed-values) Owned and borrowed values, [§37](#sec-disposal) Disposal, [§38](#sec-moving-and-replacing) Moving and replacing, [§39](#sec-borrowing) Borrowing, [§40](#sec-storing-borrows) Storing borrows, [§41](#sec-owning-collections-and-shared-ownership) Owning collections and shared ownership, and [Appendix F](#sec-appendix-f) The ownership kernel. Until v0.373 they were the subsections of this chapter. Each old number is listed at the end with its new place.
+The rules are in six chapters and an appendix, called the ownership chapters: [§36](#sec-owned-and-borrowed-values) Owned and borrowed values, [§37](#sec-disposal) Disposal, [§38](#sec-moving-and-replacing) Moving and replacing, [§39](#sec-borrowing) Borrowing, [§40](#sec-storing-borrows) Storing borrows, [§41](#sec-owning-collections-and-shared-ownership) Owning collections and shared ownership, and [Appendix F](#sec-appendix-f) The ownership kernel. The compiler, its tests and other documents may cite the same rules by the numbers 28.1 to 28.15. Those headings, at the end of this chapter, lead to the section that states each rule.
 
 **Reading the ownership chapters.** Most readers are API consumers — code that uses classes and calls methods — and need only a small subset: the two local declaration forms and the disposal spellings ([§36.3](#sec-ownership-state-of-locals); [§37.4](#sec-using-var); Choosing a disposal form, [§37.7](#sec-choosing-a-disposal-form)); borrow-source liveness ([§39.1](#sec-borrow-lifetime-rules)); owned fields ([§36.7](#sec-owned-fields)); the `owned` return and the transfer marker ([§38.2](#sec-ownership-transfer), [§38.4](#sec-the-move-expression)); the join rule ([K7](#sec-kernel-k7)); drain-and-adopt over owning collections ([§41.1](#sec-collection-element-ownership)); and the no-capture-consume rule for closures (*Captured owned bindings*, [§38.1](#sec-captured-owned-bindings)) — the subset Guide 01 teaches by example. The remainder is API-author surface, needed when declaring signatures and callback-taking abstractions: the call-classification machinery — the kernel with its consume table ([Appendix F.1](#sec-ownership-kernel)) and the announcement table ([§36.5](#sec-announcement-table)) — and the storage-bounded callback admission of [§40.1](#sec-scoped-callback-parameters). This paragraph locates rules; it states none.
 
@@ -10206,125 +10202,125 @@ The rules are in six chapters and an appendix, called the ownership chapters: [�
 | What bounds a borrow an object stores in a field or a collection? | [§40.2](#sec-borrow-bearing-classes) |
 | The principles every rule derives from | [Appendix F.1](#sec-ownership-kernel), [Appendix F.2](#sec-axiom-register) |
 
-#### Where the old sections are now
+#### The section numbers 28.1 to 28.15
 
-The compiler, its tests and earlier documents cite the numbers below.
+Each number below names a rule that another section states.
 
 ### 28.1 Where the `owned` modifier can appear
 
-Now [§36.2](#sec-where-the-owned-modifier-can-appear).
+Stated in [§36.2](#sec-where-the-owned-modifier-can-appear).
 
 ### 28.2 The `IDisposable` contract
 
-Now [§37.1](#sec-the-idisposable-contract); *Use after a dominating explicit disposal* is in [§39.3](#sec-using-a-borrow-after-its-value-has-ended).
+Stated in [§37.1](#sec-the-idisposable-contract); *Use after a dominating explicit disposal* is in [§39.3](#sec-using-a-borrow-after-its-value-has-ended).
 
 ### 28.3 Local variables, ownership, and borrows
 
-Now [§36.1](#sec-local-variables-ownership-and-borrows); the parts of §28.3 follow.
+Stated in [§36.1](#sec-local-variables-ownership-and-borrows); the parts of §28.3 follow.
 
 #### 28.3.1 The ownership kernel (K1–K9)
 
-Now [Appendix F.1](#sec-ownership-kernel).
+Stated in [Appendix F.1](#sec-ownership-kernel).
 
 #### 28.3.2 The axiom register (A1–A15)
 
-Now [Appendix F.2](#sec-axiom-register).
+Stated in [Appendix F.2](#sec-axiom-register).
 
 #### 28.3.3 Ownership state of locals
 
-Now [§36.3](#sec-ownership-state-of-locals).
+Stated in [§36.3](#sec-ownership-state-of-locals).
 
 #### 28.3.4 Producers
 
-Now [§36.4](#sec-producers).
+Stated in [§36.4](#sec-producers).
 
 #### 28.3.5 The announcement table
 
-Now [§36.5](#sec-announcement-table).
+Stated in [§36.5](#sec-announcement-table).
 
 #### 28.3.6 Factory methods and sourceless returns
 
-Now [§36.6](#sec-factory-methods-and-sourceless-returns).
+Stated in [§36.6](#sec-factory-methods-and-sourceless-returns).
 
 #### 28.3.7 Move semantics for owned locals
 
-Now [§38.1](#sec-move-semantics-for-owned-locals).
+Stated in [§38.1](#sec-move-semantics-for-owned-locals).
 
 #### 28.3.8 Borrow lifetime rules
 
-Now [§39.1](#sec-borrow-lifetime-rules).
+Stated in [§39.1](#sec-borrow-lifetime-rules).
 
 #### 28.3.9 The consume-site freeze
 
-Now [§39.2](#sec-consume-site-freeze).
+Stated in [§39.2](#sec-consume-site-freeze).
 
 #### 28.3.10 Owned-local discharge requirement
 
-Now [§37.5](#sec-owned-local-discharge-requirement).
+Stated in [§37.5](#sec-owned-local-discharge-requirement).
 
 #### 28.3.11 Unbound owned temporaries
 
-Now [§37.6](#sec-unbound-owned-temporaries); deferred activation is in [§39.4](#sec-deferred-activation).
+Stated in [§37.6](#sec-unbound-owned-temporaries); deferred activation is in [§39.4](#sec-deferred-activation).
 
 #### 28.3.12 Diagnostics
 
-Now [§39.5](#sec-diagnostics).
+Stated in [§39.5](#sec-diagnostics).
 
 #### 28.3.13 Choosing a disposal form (recap)
 
-Now [§37.7](#sec-choosing-a-disposal-form).
+Stated in [§37.7](#sec-choosing-a-disposal-form).
 
 ### 28.4 The `destructor`
 
-Now [§37.2](#sec-the-destructor).
+Stated in [§37.2](#sec-the-destructor).
 
 ### 28.5 Owned fields
 
-Now [§36.7](#sec-owned-fields).
+Stated in [§36.7](#sec-owned-fields).
 
 ### 28.6 Leak prevention
 
-Now [§37.3](#sec-leak-prevention).
+Stated in [§37.3](#sec-leak-prevention).
 
 ### 28.7 Reassigning owned fields and locals — drop-on-overwrite
 
-Now [§38.3](#sec-reassigning-owned-fields); *Use after a dominating field write* and *Use after a certain end* are in [§39.3](#sec-using-a-borrow-after-its-value-has-ended).
+Stated in [§38.3](#sec-reassigning-owned-fields); *Use after a dominating field write* and *Use after a certain end* are in [§39.3](#sec-using-a-borrow-after-its-value-has-ended).
 
 ### 28.8 Ownership transfer
 
-Now [§38.2](#sec-ownership-transfer).
+Stated in [§38.2](#sec-ownership-transfer).
 
 ### 28.8.1 The `move` expression
 
-Now [§38.4](#sec-the-move-expression).
+Stated in [§38.4](#sec-the-move-expression).
 
 ### 28.9 Runtime-managed types
 
-Now [§37.8](#sec-runtime-managed-types).
+Stated in [§37.8](#sec-runtime-managed-types).
 
 ### 28.10 `using var`
 
-Now [§37.4](#sec-using-var).
+Stated in [§37.4](#sec-using-var).
 
 ### 28.11 Collection element ownership
 
-Now [§41.1](#sec-collection-element-ownership).
+Stated in [§41.1](#sec-collection-element-ownership).
 
 ### 28.12 Asynchronous disposal
 
-Now [§37.9](#sec-asynchronous-disposal).
+Stated in [§37.9](#sec-asynchronous-disposal).
 
 ### 28.13 Shared ownership: `Shared<T>` and `Weak<T>`
 
-Now [§41.2](#sec-shared-ownership).
+Stated in [§41.2](#sec-shared-ownership).
 
 ### 28.14 Scoped callback parameters: storage-bounded capture
 
-Now [§40.1](#sec-scoped-callback-parameters).
+Stated in [§40.1](#sec-scoped-callback-parameters).
 
 ### 28.15 Borrow-bearing classes
 
-Now [§40.2](#sec-borrow-bearing-classes).
+Stated in [§40.2](#sec-borrow-bearing-classes).
 
 <a id="sec-iteration-2"></a>
 ## 29. Iteration
@@ -20516,22 +20512,22 @@ end Keeper;
 <a id="sec-axiom-register"></a>
 ### F.2 The axiom register (A1–A15)
 
-Ten axioms (and five tombstones). Each is a rule the kernel cannot derive — a recorded design decision — and each is the extension point a future ruling in its area must name; a tombstone row records a retired axiom and points at the retiring revision's changelog entry. Ordering is by home section; one-line reasons here, full recorded reasons in rationale [§5.26](Bezel_Design_Rationale.md#sec-the-ownership-kernel). Axiom ids are stable: new axioms append; a deleted axiom leaves a tombstone row pointing at the deleting revision's changelog entry.
+Ten axioms. Each is a rule the kernel cannot derive — a recorded design decision — and each is the extension point a future ruling in its area must name. Ordering is by home section; one-line reasons here, full recorded reasons in rationale [§5.26](Bezel_Design_Rationale.md#sec-the-ownership-kernel). Axiom ids are stable: a new axiom takes the next number, and a number that the table marks as not in use names no axiom.
 
 | # | Axiom | Home | Recorded reason (one line) |
 |---|---|---|---|
-| A1 | Retired. The prior axiom and its decision record are in the [changelog](Bezel_Changelog.md). | — | — |
-| A2 | Retired. The prior axiom and its decision record are in the [changelog](Bezel_Changelog.md). | — | — |
+| A1 | Not in use. | — | — |
+| A2 | Not in use. | — | — |
 | A3 | The two-container async design: `Task<T>` (class T) = shared borrows, `OwningTask<T>` = single owned transfer | [§30.5](#sec-result-lifetime-and-task-disposal); rationale §12.1–§12.2 | A surface design choice (fan-out vs. acquisition); the kernel checks both, forces neither. |
 | A4 | Accessor read faces are lend-only: property and indexer types carry no `owned`, and a getter may not return a fresh owned value; `set(owned)` is the marker-free write face (K3.1) | [§37.3](#sec-leak-prevention), [§23](#sec-properties-and-indexers) | Signature predictability: every accessor read classifies as a borrow with no marker position available; factories are methods. |
 | A5 | `using var` is a scope pin: non-reassignable, never movable out | [§37.4](#sec-using-var); rationale §5.23 | Declared-intent form; scope-pinning is its entire meaning (kept strict deliberately at the affine transition). |
 | A6 | A `Task`-family value — `Task`, `Task<T>`, `OwningTask<T>`, nullability stripped and read at the operand's declared, pre-substitution type ([§17.13](#sec-the-discard-_)) — may not be discarded, by `_ := …` or by the anonymous `using var _ := …` binding; `Task.FireAndForget` is the routed spelling | [§17.13](#sec-the-discard-_); rationale §5.23 | Semantic, not memory: abandoning a running operation is a decision, not a disposal. |
 | A7 | The transfer marker is not admitted in `??`-operand or operator-operand position: identifier-operand `move` there is rejected, and a named owned binding written bare is a borrow arm ([K3.13](#sec-kernel-k3)). (The arm half — if-expression branches, expression-`case` arm results — is a K3.4 derivation.) | [§36.4](#sec-producers), [§22.3](#sec-parameter-modifiers) | Recorded liftable bound, purely semantic — the marker parses in these positions. The `??` half awaits the null-evaluated-transfer ruling; the operator half is settled (#3560): move-only operands bind borrows (§25.2). Recorded: `docs/proposals/DECLINED.md`, Marked transfer in `??`-operand and operator-operand position. |
-| A8 | Retired. The prior axiom and its decision record are in the [changelog](Bezel_Changelog.md). | — | — |
+| A8 | Not in use. | — | — |
 | A9 | The two collection families: borrowing by default, owning as separately named types | [§41.1](#sec-collection-element-ownership); rationale §5.3 | The recorded resolution; the declined merged-generic form is rationale §5.3/§5.11's record. |
 | A10 | Stdlib certification grants: `CancellationToken`'s source-outlives-settlement certification; the §30.11 completion-source callback admission — a named carve beside §40.1, not a derivation of it | [§30.1](#sec-async-methods), [§30.8](#sec-cancellation), [§30.11](#sec-taskcompletionsourcet-and-ownedtaskcompletionsourcet) | A named allowlist of trust granted to specific stdlib types — by construction not derivable; each entry normatively stated at its type. |
 | A11 | The [§40.1](#sec-scoped-callback-parameters) bounding-object resolution forms (1–5), the callee's bound, and the ratified v1 admission bounds | [§40.1](#sec-scoped-callback-parameters) | Decidability engineering: the chosen static story for "capture source outlives bounding object"; several bounds marked liftable. |
 | A12 | Pattern A chaining's disposal-timing dispensation for a `using var` source (deferral to the outer task's teardown) | [§30.5](#sec-result-lifetime-and-task-disposal) kind 2 | A recorded timing carve against A5's pin — not a move (the slot lives in the frame); exactly-once is preserved transitively. |
-| A13 | Retired. The prior axiom and its decision record are in the [changelog](Bezel_Changelog.md). | — | — |
+| A13 | Not in use. | — | — |
 | A14 | No `owned` generic type arguments; owning semantics live in named types | [§36.2](#sec-where-the-owned-modifier-can-appear), [§14.4](#sec-owned-and-generic-type-arguments); rationale §5.3/§5.11 | Named types capture owning semantics without generic substitution machinery; the declined design is rationale §5.3/§5.11's record. |
-| A15 | Retired. The prior axiom and its decision record are in the [changelog](Bezel_Changelog.md). | — | — |
+| A15 | Not in use. | — | — |

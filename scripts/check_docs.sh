@@ -11,6 +11,11 @@
 #                            fails past three revisions stale (v0.269). The
 #                            guides are reported, not failed. A missing pin on
 #                            the code-generation reference is itself a failure.
+#   0c. No history        — the spec and the stdlib state the rules in force. A
+#                            revision number below the version line, a heading
+#                            marked "(retired)" and phrases that tell of an
+#                            earlier text fail. History has its place in the
+#                            changelog and the rationale.
 #   1. Anchor resolution   — every intra/cross-doc [...](file#anchor) link whose
 #                            target is an explicit <a id="..."> resolves.
 #   2. Version consistency — the spec/stdlib/rationale/changelog headers agree
@@ -198,6 +203,28 @@ else:
         print(f"PIN: {len(pin_fail)} violation(s):"); print("\n".join(pin_fail))
     else:
         print("PIN: clean (" + "; ".join(rows) + ")")
+
+# ---- 0c. HISTORY: the spec and the stdlib state the rules in force ------------
+# A reader of a rule needs the rule, not the text it replaced: that is in the
+# changelog. The words below are the ones that have come back after each sweep.
+# Ordinary uses of "previously" or "no longer" (a program's behavior over time)
+# are common and stay a matter for the reviewer.
+HISTORY_RE = re.compile(r'\bv0\.\d+|\(retired\b|^Retired\.|\bformerly\b|\bused to be\b'
+                        r'|\bprior definition\b|\b(?:earlier|prior|previous) (?:revision|version)s? of (?:this|the) '
+                        r'(?:spec|section|rule|document|chapter|text)', re.I)
+hbad = []
+for key in ('spec', 'stdlib'):
+    for n, line in enumerate(text[key].split('\n'), 1):
+        if n <= 5 or re.match(r'\*\*(?:Version|Companion) ', line):
+            continue
+        for m in HISTORY_RE.finditer(line):
+            hbad.append(f"  {os.path.basename(DOCS[key])}:{n}: \"{line[max(0, m.start()-40):m.end()+30].strip()}\"")
+if hbad:
+    fail = 1
+    print(f"HISTORY: {len(hbad)} passage(s) tell of an earlier text; state the rule in force and "
+          f"leave the history to the changelog:"); print("\n".join(hbad))
+else:
+    print("HISTORY: clean (the spec and the stdlib name no revision below their version line)")
 
 # ---- 0b. FENCE: every opening code fence carries a language tag ---------------
 # Added v0.269. A bare ``` opening fence is ambiguous in a way that hides defects:

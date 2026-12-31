@@ -27,9 +27,9 @@ HEADING_RE = re.compile(r'^(#{2,4})\s+(?:((?:F\.)?\d+(?:\.\d+)*)\.?\s+)?(.*)$')
 SECTION_REF_RE = re.compile(r'(?:§|Appendix (?=F\.))((?:F\.)?\d+(?:\.\d+)*)')
 
 # A section that has moved keeps its old heading, followed by one line that says
-# where it is now (`Now [§37.4](#...)`). Case ids and older citations keep the old
+# where it is now (`Stated in [§37.4](#...)`). Case ids and older citations keep the old
 # number; the matrix counts them at the first place the line names.
-MOVED_RE = re.compile(r'^Now \[(?:§|Appendix )([\dF.]+)\]\(#')
+MOVED_RE = re.compile(r'^Stated in \[(?:§|Appendix )([\dF.]+)\]\(#')
 MOVED_ALL_RE = re.compile(r'\[(?:§|Appendix )([\dF.]+)\]\(#')
 
 # The phrases the documents use to state a compiler-enforced consequence.

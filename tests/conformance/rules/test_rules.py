@@ -2009,7 +2009,7 @@ class TestSectionExtent(unittest.TestCase):
            "#### No number\n\nA second use of this is a compile error.\n\n"
            "### 5.2 Second\n\nA third use of this is a compile error.\n\n"
            "## Appendix\n\nA fourth use of this is a compile error.\n\n"
-           "### 28.7 Old\n\nNow [§5.1](#a); the rest is in [§5.2](#b).\n")
+           "### 28.7 Old\n\nStated in [§5.1](#a); the rest is in [§5.2](#b).\n")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

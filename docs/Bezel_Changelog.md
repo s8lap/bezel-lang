@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.389 — December 2026**
+**Companion to the Bezel Language Specification, v0.390 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17631,5 +17631,33 @@ Lambdas and enumerators:
   Implementation: measured on the prerelease `r48-25714df8`, which is older than `main`: 15 of the 18 new cases that must be rejected still compile. Among them are a read of `y` after `k.F ??= y;`, `k.F ??= move y;`, and a borrow stored through a function value by `ref` or by `out`. It also refuses three programs that are admitted: a new assignment to a local that no lambda captures (`s39_2_7994`), a lambda that stores a borrow of a captured `using var` through its `ref` parameter (`s39_1_7982`), and a transfer beside a borrow that was found `null` (`s39_3_7993`).
 
   Rule corpus: 34 new cases, numbered from 7980 in the sections 7.7 and 39.1, from 7984 in 39.2 and from 7990 in 39.3. No older case changes its verdict. Requoted: `s15_4_9753` and `s15_4_9754`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.390 changelog (v0.389 → v0.390)
+
+**Remarks on earlier revisions removed (2026-12-31).** An editorial revision: no rule changes. The specification and the standard library state the rules in force. What an earlier text said is recorded here and in the rationale.
+
+- **§28.** The opening no longer tells when the ownership rules left the chapter. It says that other documents cite them by the numbers 28.1 to 28.15. The list of those numbers has a new title, *The section numbers 28.1 to 28.15*, and each entry reads "Stated in §36.2" in place of "Now §36.2".
+- **§22.11 and §24.** Both say that the construct does not exist and what to write in its place. Their titles lose the word "retired", and the remarks on why the section numbers are kept are gone. The `event` member kind was removed at v0.187 and the object-initializer block at v0.188.
+- **§14.4.** The subsection *Historical references* is removed. Its anchor stays.
+- **Appendix F.2.** The rows of A1, A2, A8, A13 and A15 read "Not in use". Rationale §5.26 records each of those axioms.
+- **Standard library §3.4 and §4.16.** Both say that the type does not exist and what to use. Their titles lose the word "retired". `ReadOnlyAsciiByteSpan` was removed at v0.188, and `IReadOnlySpan<TElement>` at v0.336.
+- **Standard library §1.** The failure-signal rule spoke of conditions "declared or re-ruled from this revision forward". It says instead what holds: where a member has a spelling that the rule would place in another band, the entry of the member says so, and the declared spelling holds.
+- **Standard library, elsewhere.** Fifteen remarks that name a revision or a removed form are gone or reworded.
+
+`scripts/check_docs.sh` has a new check, HISTORY. It fails when the specification or the standard library names a revision below its version line, or uses one of a few phrases that tell of an earlier text.
+
+**Classification.** Editorial. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** The spec, the standard library, and three scripts that read the entries of §28.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case.
 
   Doc-example corpus: not regenerated (#1380).
