@@ -14274,12 +14274,10 @@ private:
     // callback for bz_array_free / bz_array_clear_disposing /
     // bz_array_remove_at_disposing. Built once per module and cached.
     llvm::Function* elementDisposerThunk();
-    // fix #5949 (§30.5 / §28.9, v0.338): per-T result disposer for a
-    // `Task<Object>` / `Task<Object?>` / `OwningTask<Object>` result slot.
-    // Reclaims the slot iff it holds an `Object` INSTANCE (word 0 == the
-    // module's `Object` vtable); a §8.6 box, a string, or any other value an
-    // `Object` slot can hold is left alone. Null when the module built no
-    // `Object` vtable. See the definition for the safety argument.
+    // Per-T result disposer for a `Task<Object>` / `Task<Object?>` /
+    // `OwningTask<Object>` result slot (§30.5): disposes the slot iff it holds
+    // a class instance; a §8.6 box, a string or a function value is left alone.
+    // Null when the module built no `Object` vtable.
     llvm::Function* objectReclaimThunk();
     // True for the builtin `Object` type (nullable or not).
     static bool isPlainObjectRef(const sema::TypeRef* t);
@@ -14287,7 +14285,7 @@ private:
     // body's result disposer is the `Object` reclaim thunk and this non-`await`
     // return's operand is NOT provably owned by the task — neither proven
     // Owned by the ownership pass (`ownershipProvedOwned`, from
-    // `ReturnStmt::asyncResultIsOwnedObject`) nor a literal `new Object()`.
+    // `ReturnStmt::asyncResultIsOwnedObject`) nor a fresh producer.
     // The disposer must not be attached for such a return.
     bool asyncObjectResultNotProvablyOwned(const ast::Expr* valueExpr,
                                            bool ownershipProvedOwned);

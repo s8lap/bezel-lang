@@ -22587,30 +22587,55 @@ bool isAsyncPatternAClassResultType(const sema::TypeRef* rt,
 }
 }  // namespace
 
-// fix #5949 follow-up (§30.5 kind 1, v0.338): "a fresh owned value (a `return`
-// of an owned expression — a fresh producer, or a named owned binding of the
-// body, a plain owned local or an `owned` parameter, consumed marker-free at
-// the return ...): the task owns the result and its destructor disposes it
-// directly". True only for a LOCAL of static type `Object` that is Owned in
-// the CURRENT dataflow state (`owned` is not admissible on an `Object`
-// parameter or return type, so a local is the only named owned `Object`
-// binding there is). The literal `new Object()` is recognized by codegen
-// itself (it needs no flow state and also occurs in lambda and expression
-// bodies, which this pass does not dataflow). Everything else answers false
-// and gets no disposer. // per §30.5, §28.3
+// fix #6123 (§30.5 kind 1, v0.387): "a fresh owned value (a `return` of an
+// owned expression — a fresh producer, or a named owned binding of the body, a
+// plain owned local or an `owned` parameter ...): the task owns the result and
+// its destructor disposes it directly". Every arm of the operand is asked, and
+// the static type of an arm may be any class: `Object` is where it goes. An arm
+// that yields `null` or a runtime-managed value (§36.4) leaves the teardown
+// nothing to dispose, so it does not decide. One arm that is a borrow, or whose
+// state is not known, and the task gets no disposer. A lambda body does not
+// reach this pass; codegen recognizes a fresh producer there itself.
 bool MethodOwnership::asyncObjectResultOperandIsOwned(const ast::Expr& e) {
     if (!isAsync_ || !returnType_) return false;
     if (!isAsyncObjectResultTaskType(ctx_.resolvedType(*returnType_)))
         return false;
-    const ast::Expr* x = &e;
-    while (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(x))
-        x = p->operand.get();
-    if (!x || !isPlainObjectType(ctx_.exprType(*x))) return false;
-    auto* id = dynamic_cast<const ast::IdentifierExpr*>(x);
-    if (!id) return false;
-    if (!dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id))) return false;
-    LocalOwnership* st = lookupStateFor(*id);
-    return st && st->state == OwnershipState::Owned && !st->implicitDischarge;
+    bool owned = false;
+    bool other = false;
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        // A cast names the object of its operand (§17.4).
+        if (const auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&arm);
+            cast && cast->op == "as" && cast->operand) {
+            const sema::TypeRef* from = ctx_.exprType(*cast->operand);
+            if (isPlainObjectType(from) || isBorrowableOwnedSinkType(from))
+                (common::producesFreshOwnedValue(*cast->operand, ctx_)
+                     ? owned
+                     : other) = true;
+            return;
+        }
+        const sema::TypeRef* ty = ctx_.exprType(arm);
+        const bool object = isPlainObjectType(ty);
+        if (startsNull(arm) || !(object || isBorrowableOwnedSinkType(ty)))
+            return;
+        bool armOwned = false;
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&arm)) {
+            const LocalOwnership* st = lookupStateFor(*id);
+            const auto* ps =
+                dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
+            if (!object)
+                armOwned = bindingOwnership(*id) == ValueOwnership::Owned;
+            else if (st)
+                armOwned = st->state == OwnershipState::Owned;
+            else
+                armOwned = ps && (ps->modifier == "owned" ||
+                                  ps->modifier == "out owned");
+            if (st && st->implicitDischarge) armOwned = false;
+        } else {
+            armOwned = producerState(arm) == OwnershipState::Owned;
+        }
+        (armOwned ? owned : other) = true;
+    });
+    return owned && !other;
 }
 
 void MethodOwnership::checkAsyncPatternABorrowedIdentifierReturn(

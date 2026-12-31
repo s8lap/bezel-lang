@@ -7363,18 +7363,16 @@ bool Emitter::isPlainObjectRef(const sema::TypeRef* t) {
 // `new Object()` result leaked on every consumption form.
 //
 // The slot may hold more than an `Object` instance (§5.1: `Object` is the
-// universal reference type): a §8.6 box, a string, or a user-class instance
-// upcast to `Object`. §30.5 kind 1 ("a box under `Task<Object>` ... with
-// nothing for the teardown to dispose") and §28.9 put boxes on their own
-// release rules, so — exactly as the `using var` local arm of fix #5437 does
-// (emitDisposals' `objectReclaim`) — the thunk reclaims iff word 0 is the
-// module's `Object` vtable BY ADDRESS and otherwise leaves the value alone.
-// That fails safe: an unrecognized value is a bounded leak, never a free of
-// memory another owner still holds (no double free of an upcast class
-// instance, no free of a box). Reclaim is the free alone: §8.1 gives `Object`
-// no destructor and no fields, so there is no logical-disposal step. Mirrors
-// emitReclaimBlock: the identity-hash side-table entry is reaped first and the
-// block is quarantined (not freed) in §28.2 checked-disposal mode.
+// universal reference type). fix #6123 (§30.5, v0.387): an instance of any
+// other class that the task owns is disposed too, by the class's own `Dispose`
+// and reclaim (`elementDisposerThunk`). A string, a function value and a §8.6
+// box are runtime-managed (§37.8): "nothing for the teardown to dispose"
+// (§30.5 kind 1). They are told apart at run time, in the order and with the
+// tests of `emitObjectSlotDisposal`; a mutex or cancellation source is left
+// alone there too. The reclaim of an `Object` instance is the free alone: §8.1
+// gives `Object` no destructor and no fields, so there is no logical-disposal
+// step. Mirrors emitReclaimBlock: the identity-hash side-table entry is reaped
+// first and the block is quarantined (not freed) in checked-disposal mode.
 llvm::Function* Emitter::objectReclaimThunk() {
     if (objectReclaimThunk_) return objectReclaimThunk_;
     auto objVtable = builtinVtable_.find("Object");
@@ -7383,20 +7381,62 @@ llvm::Function* Emitter::objectReclaimThunk() {
                                          {ptrTy()}, /*isVarArg=*/false);
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       "bz$objReclaim", module_.get());
+    llvm::Function* disposeInstance = elementDisposerThunk();
     llvm::Argument* obj = &*fn->args().begin();
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     auto* tstBB = llvm::BasicBlock::Create(llvm_, "obj.test", fn);
+    auto* vtBB = llvm::BasicBlock::Create(llvm_, "obj.vtable", fn);
     auto* relBB = llvm::BasicBlock::Create(llvm_, "obj.reclaim", fn);
+    auto* builtinBB = llvm::BasicBlock::Create(llvm_, "obj.builtin", fn);
+    auto* tagBB = llvm::BasicBlock::Create(llvm_, "obj.tagged", fn);
+    auto* slotBB = llvm::BasicBlock::Create(llvm_, "obj.slot", fn);
+    auto* instBB = llvm::BasicBlock::Create(llvm_, "obj.instance", fn);
     auto* retBB = llvm::BasicBlock::Create(llvm_, "obj.ret", fn);
     llvm::IRBuilder<> b(entry);
     b.CreateCondBr(
         b.CreateICmpEQ(obj, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, tstBB);
+    auto answersYes = [&](const char* name) {
+        return b.CreateICmpNE(
+            b.CreateCall(runtime_.declare(name, i32(), {ptrTy()}), {obj}),
+            b.getInt32(0));
+    };
     b.SetInsertPoint(tstBB);
+    llvm::Value* isStr = b.CreateCall(
+        runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()}),
+        {obj, vtableTablePtr()});
+    b.CreateCondBr(b.CreateOr(b.CreateICmpNE(isStr, b.getInt32(0)),
+                              answersYes("bz_obj_is_fnval")),
+                   retBB, vtBB);
+    b.SetInsertPoint(vtBB);
     llvm::Value* word0 = b.CreateLoad(ptrTy(), obj);
     b.CreateCondBr(
         b.CreateICmpEQ(word0, llvm::cast<llvm::Constant>(objVtable->second)),
-        relBB, retBB);
+        relBB, builtinBB);
+    b.SetInsertPoint(builtinBB);
+    b.CreateCondBr(answersYes("bz_obj_is_tagged_builtin"), tagBB, slotBB);
+    b.SetInsertPoint(tagBB);
+    b.CreateCondBr(
+        b.CreateICmpNE(
+            b.CreateCall(runtime_.declare("bz_runtime_kind", i64(), {ptrTy()}),
+                         {obj}),
+            b.getInt64(0)),
+        instBB, retBB);
+    b.SetInsertPoint(slotBB);
+    // The `Dispose` slot of a box is the shared no-op.
+    if (builtinDisposeFn_) {
+        llvm::Value* disposeFn = b.CreateLoad(
+            ptrTy(), b.CreateGEP(ptrTy(), word0, {b.getInt32(2)}));
+        b.CreateCondBr(
+            b.CreateICmpEQ(disposeFn, llvm::ConstantExpr::getPointerCast(
+                                          builtinDisposeFn_, ptrTy())),
+            retBB, instBB);
+    } else {
+        b.CreateBr(instBB);
+    }
+    b.SetInsertPoint(instBB);
+    b.CreateCall(disposeInstance, {obj});
+    b.CreateBr(retBB);
     b.SetInsertPoint(relBB);
     b.CreateCall(runtime_.declare("bz_obj_identity_hash_forget",
                                   llvm::Type::getVoidTy(llvm_), {ptrTy()}),

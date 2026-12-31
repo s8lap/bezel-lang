@@ -816,8 +816,8 @@ llvm::Function* Emitter::patternAResultDisposerFor(
     // disposer", and the producer arms the string-element release thunk on
     // its OWN task, at the return edge (the slot's reference of its own,
     // §28.9 *Held while referenced*, given back at the task's teardown).
-    // fix #5949 (§30.5, v0.338): `Task<Object>` is Pattern A and the task owns
-    // an `Object` instance result; elementPolicyFor has no `Object` row.
+    // fix #5949, #6123 (§30.5, v0.387): `Task<Object>` is Pattern A and the
+    // task owns a class instance result; elementPolicyFor has no `Object` row.
     if (isPlainObjectRef(tElem)) return objectReclaimThunk();
     ElementPolicy pol = elementPolicyFor(tElem, /*owningFamily=*/true);
     return pol.cat == ElementPolicy::Category::ClassOwned ? pol.disposerThunk
@@ -840,10 +840,9 @@ llvm::Function* Emitter::patternAResultDisposerFor(
 //
 // The proof comes from the ownership pass, which alone knows the operand's
 // flow state: `ownershipProvedOwned` is `ReturnStmt::asyncResultIsOwnedObject`.
-// The one shape decided here is the literal `new Object()`, which needs no flow
-// state and also occurs where that pass does not dataflow (a lambda body, an
-// expression body). A `return await ...` is not this function's business: its
-// kind (2 chained / 3 borrowed) is detectAsyncPatternAKind's.
+// A fresh producer needs no flow state and is decided here as well, because a
+// lambda body is not dataflowed. A `return await ...` is not this function's
+// business: its kind (2 chained / 3 borrowed) is detectAsyncPatternAKind's.
 //
 // Returns true when the current body's disposer is the `Object` thunk and this
 // non-`await` return must NOT attach it — the "teardown disposes nothing"
@@ -859,10 +858,11 @@ bool Emitter::asyncObjectResultNotProvablyOwned(const ast::Expr* valueExpr,
     const ast::Expr* x = valueExpr;
     while (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(x))
         x = p->operand.get();
-    if (x && dynamic_cast<const ast::NewExpr*>(x) &&
+    if (!x) return true;
+    if (dynamic_cast<const ast::NewExpr*>(x) &&
         isPlainObjectRef(resolveTypeParamRef(ctx_.exprType(*x))))
         return false;
-    return true;
+    return !isFreshOwnedClassProducer(x);
 }
 
 

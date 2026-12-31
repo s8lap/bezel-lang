@@ -3924,10 +3924,9 @@ private:
     // handleReturn. // per §30.5, §28.3, §28.6
     void checkAsyncPatternABorrowedIdentifierReturn(const ast::Expr& e);
 
-    // fix #5949 follow-up (§30.5 kind 1, v0.338): true when the current body
-    // is an async `Task<Object>` producer and `e` is a local of static type
-    // `Object` in the Owned state right now. Published to codegen as
-    // `ast::ReturnStmt::asyncResultIsOwnedObject`. // per §30.5
+    // True when the current body is an async `Task<Object>` producer and the
+    // value of `e` is owned at this point: the task takes it over (§30.5 kind
+    // 1). Published to codegen as `ast::ReturnStmt::asyncResultIsOwnedObject`.
     bool asyncObjectResultOperandIsOwned(const ast::Expr& e);
 
     // fix #4311: shared diagnostic for

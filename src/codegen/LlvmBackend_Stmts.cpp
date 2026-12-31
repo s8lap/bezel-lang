@@ -5121,6 +5121,34 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                               rs->asyncResultIsOwnedObject))
             borrowedReturn = true;
         if (diverged_) return true;  // CG40: the value expression threw
+        // fix #6123 (§8.6, §30.5, v0.387): "a value type is used where
+        // `Object` (or an interface implemented by the value type) is
+        // expected", so the result slot of the task takes a box.
+        bool asyncResultIsNewBox = false;
+        if (asyncResumeFn_ && currentFn_ == asyncResumeFn_ && rs->value &&
+            !(v && v->getType()->isPointerTy())) {
+            v = boxForTarget(v, asyncResultSemaType_, rs->value.get());
+            asyncResultIsNewBox = v && v->getType()->isPointerTy();
+        }
+        // A `Task<Object>` body may have returns whose values need different
+        // releases, and a `finally` that raises may be followed by another
+        // return. So each return writes the disposer of its own value, and a
+        // borrow clears it. A box has one holder, the task.
+        const bool writesObjectDisposer =
+            objectReclaimThunk_ &&
+            asyncPatternAResultDisposer_ == objectReclaimThunk_;
+        auto writeObjectDisposer = [&](llvm::Value* disposer) {
+            llvm::Type* none = llvm::Type::getVoidTy(llvm_);
+            if (!disposer) disposer = llvm::ConstantPointerNull::get(ptrTy());
+            if (asyncResultIsNewBox) disposer = boxElementDisposerThunk();
+            llvm::Value* outerTask = builder_.CreateLoad(
+                ptrTy(), builder_.CreateStructGEP(smStateStruct_, smSelf_,
+                                                  asyncOuterTaskField_));
+            builder_.CreateCall(
+                runtime_.declare("bz_task_set_result_disposer", none,
+                                 {ptrTy(), ptrTy()}),
+                {outerTask, disposer});
+        };
         // #2491 (return-path twin of #2434): a return statement's value
         // expression was present but failed to lower — either lowerExpr
         // returned null for the whole expression, or a collection-literal
@@ -5437,11 +5465,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     auto lit = loc ? locals_.find(loc->decl) : locals_.end();
                     // Not a `string` or a function value (their returns
                     // mint or keep a +1 of their own, further down), not a
-                    // task (#776 above), and an `Object` local only when the
-                    // ownership pass proved it holds an owned instance at
-                    // this return (narrow #5949): otherwise the slot may
-                    // hold a §8.6 box, which is released rather than
-                    // consumed, and the task gets no disposer for it.
+                    // task (#776 above). At a `Task<Object>` result only when
+                    // the ownership pass proved that the local owns its value
+                    // at this return (#5949, #6123): the task takes it over.
                     const bool consumedHere =
                         lt &&
                         !(lt->kind == sema::TypeRef::Kind::Primitive &&
@@ -5461,33 +5487,13 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         const bool storageOk =
                             cv == cellVars_.end() ||
                             (cv->second && cv->second->isPointerTy());
-                        // An `Object` local qualifies only through the entry
-                        // that reclaims an `Object` INSTANCE (`objectReclaim`),
-                        // the one value the task's own disposer
-                        // (objectReclaimThunk) takes over. An `Object` local
-                        // registered for a user-class instance (`var o: Object
-                        // := new C();`) stays the frame's, as it was before
-                        // #5949: that thunk leaves such an instance alone, so
-                        // moving it to the task would only leak it. The task
-                        // then gets no disposer for this return either - the
-                        // frame has disposed what its slot points at.
-                        const bool objLocal = isPlainObjectRef(lt);
-                        bool objOtherEntry = false;
                         if (storageOk)
                             for (const auto& scope : disposeStack_)
                                 for (const auto& e : scope)
                                     if (e.slot == slot && !e.boxedCellFree &&
                                         !e.boxedCellFreeDeferred &&
-                                        !e.cellRelease) {
-                                        if (objLocal && !e.objectReclaim)
-                                            objOtherEntry = true;
-                                        else
-                                            asyncKind1LocalSlot = slot;
-                                    }
-                        if (objOtherEntry) {
-                            asyncKind1LocalSlot = nullptr;
-                            borrowedReturn = true;
-                        }
+                                        !e.cellRelease)
+                                        asyncKind1LocalSlot = slot;
                     }
                 }
             }
@@ -5704,11 +5710,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // leak, never a release under a holder.) No NEW reference is
                 // taken on this edge (no `takenSlot`): the `finally` may throw
                 // and the result never be delivered.
+                if (writesObjectDisposer) writeObjectDisposer(nullptr);
                 if (!chainedReturn)
                     emitAsyncObjectResultGiveBack(
                         v, /*knownFnval=*/false,
                         emitAsyncObjectResultTake(v, rs->value.get(),
                                                   /*takenSlot=*/nullptr));
+                if (writesObjectDisposer && !chainedReturn && !borrowedReturn)
+                    writeObjectDisposer(objectReclaimThunk_);
                 // fix #6052 (§28.3 *The return slot*, v0.338): the returned
                 // local moves into the return slot before any cleanup of the
                 // edge runs. Nothing the frame registered disposes it from
@@ -5949,6 +5958,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // touch freed memory. // per §30.5 kind 1 + kind 2, v0.252
             // fix #3125: pass borrowedReturn too — see emitAsyncPatternAResultDecision.
             emitAsyncPatternAResultDecision(chainedReturn, borrowedReturn);
+            if (writesObjectDisposer && (borrowedReturn || asyncResultIsNewBox))
+                writeObjectDisposer(nullptr);
             // fix #8743 (§28.9 / §30.5, v0.359): `var f := lambda() => 1; var
             // b: Object := f as Object; return b;` under `Task<Object>`. The
             // result is a function value, runtime-managed (§28.9), so the
@@ -10295,7 +10306,10 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 // fix #3125: pass the borrowed-return flag too — see
                 // emitAsyncPatternAResultDecision. The kind-3 BORROWED case
                 // is a NO-OP (no chained-slot, no disposer).
-                emitAsyncPatternAResultDecision(myChainedAsyncRet, myBorrowedAsyncRet);
+                // At a `Task<Object>` the return statement has written it.
+                if (myChainedAsyncRet || !objectReclaimThunk_ ||
+                    asyncPatternAResultDisposer_ != objectReclaimThunk_)
+                    emitAsyncPatternAResultDecision(myChainedAsyncRet, myBorrowedAsyncRet);
                 emitAsyncComplete(rv);
                 builder_.CreateRetVoid();
             }
