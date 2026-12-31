@@ -5817,7 +5817,57 @@ static bool isArrayOrClassOrInterfaceForMeet(const sema::TypeRef* rt) {
         if (common::isTaskFamilyHead(rt->headName()))
             return true;
     }
-    return false;
+    // An iterable, which a call mints (§36.4), of this module or an imported one.
+    return common::isIterableInterfaceHead(rt->headName());
+}
+
+// Where an arm is written. The parser gives some operators no position.
+static SourceLocation armLocation(const ast::Expr* arm) {
+    while (arm->span.begin.line == 0) {
+        const auto* binary = dynamic_cast<const ast::BinaryExpr*>(arm);
+        const auto* unary = dynamic_cast<const ast::UnaryExpr*>(arm);
+        const ast::Expr* part = binary  ? binary->left.get()
+                                : unary ? unary->operand.get()
+                                        : nullptr;
+        if (!part) break;
+        arm = part;
+    }
+    return arm->span.begin;
+}
+
+// Per §30.5, the await of an `OwningTask<T>` gives an owned value.
+static bool awaitsOwningTask(const ast::Expr& expr, const sema::SemaContext& ctx) {
+    const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&expr);
+    if (!unary || unary->op != "await" || !unary->operand) return false;
+    const sema::TypeRef* const task = ctx.exprType(*unary->operand);
+    return task && task->headName() == "OwningTask";
+}
+
+bool MethodOwnership::armCanBorrow(const ast::Expr& arm) const {
+    if (isArrayOrClassOrInterfaceForMeet(ctx_.exprType(arm))) return true;
+    // `this` has no recorded type. In a class it is a borrow of the caller's (§36.4).
+    bool lendsThis = false;
+    forEachValueArm(arm, [&](const ast::Expr& value) {
+        const auto* name = dynamic_cast<const ast::IdentifierExpr*>(&value);
+        lendsThis = lendsThis || (name && name->name == "this");
+    });
+    return lendsThis && enclosingType_ &&
+           enclosingType_->kind == ast::TypeDeclKind::Class;
+}
+
+OwnershipState MethodOwnership::armState(const ast::Expr& arm) {
+    const sema::TypeRef* const type = ctx_.exprType(arm);
+    const bool iterable = type && common::isIterableInterfaceHead(type->headName());
+    if (!iterable && yieldsDefault(arm)) return OwnershipState::Borrowed;
+    const OwnershipState state = producerState(arm);
+    // An arm that is a join itself is owned where each of its values is (§36.4).
+    if (state == OwnershipState::Borrowed && iterable &&
+        common::everyValueLeaf(&arm, ctx_, [&](const ast::Expr& leaf) {
+            return producerState(leaf) == OwnershipState::Owned ||
+                   awaitsOwningTask(leaf, ctx_);
+        }))
+        return OwnershipState::Owned;
+    return state;
 }
 
 // §28.1 (v0.196, #1817): owned-marker erasure at a VALUE substitution. For a
@@ -8103,9 +8153,11 @@ void MethodOwnership::forEachValueArm(
 }
 
 bool MethodOwnership::startsNull(const ast::Expr& e) const {
-    return dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
-           (dynamic_cast<const ast::DefaultExpr*>(&e) &&
-            isBorrowableOwnedSinkType(ctx_.exprType(e)));
+    if (!dynamic_cast<const ast::DefaultExpr*>(&e))
+        return dynamic_cast<const ast::NullLiteralExpr*>(&e);
+    const sema::TypeRef* const type = ctx_.exprType(e);
+    return (type && common::isIterableInterfaceHead(type->headName())) ||
+           isBorrowableOwnedSinkType(type);
 }
 
 bool MethodOwnership::yieldsNullOnly(const ast::Expr& e) const {
@@ -8391,16 +8443,14 @@ void MethodOwnership::checkArmMeetMixed(const ast::Expr& e) {
         if (dynamic_cast<const ast::ThrowExpr*>(arm)) continue;      // absorbing
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm)) continue;  // absorbing
         // `default(R?)` absorbs too (§36.4), but the code that releases the value of
-        // a join knows only `null`. It is refused beside an owned arm. #9707
-        const OwnershipState s = yieldsDefault(*arm)
-                                     ? OwnershipState::Borrowed
-                                     : producerState(*arm);
+        // a join of a class type knows only `null`. It is refused there beside an
+        // owned arm. #9707
+        const OwnershipState s = armState(*arm);
         if (s == OwnershipState::Owned) {
             ownedArm = true;
-        } else if (s == OwnershipState::Borrowed &&
-                   isArrayOrClassOrInterfaceForMeet(ctx_.exprType(*arm))) {
+        } else if (s == OwnershipState::Borrowed && armCanBorrow(*arm)) {
             borrowArm = true;
-            borrowLoc = arm->span.begin;
+            borrowLoc = armLocation(arm);
         }
         // PolyNull and value-typed borrows impose no ownership state (absorb).
     }
@@ -8574,15 +8624,12 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
         if (dynamic_cast<const ast::ThrowExpr*>(arm)) continue;      // K7.5
         if (dynamic_cast<const ast::NullLiteralExpr*>(arm)) continue;  // K7.5
         // As in `checkArmMeetMixedSource`. #9707
-        const OwnershipState s = yieldsDefault(*arm)
-                                     ? OwnershipState::Borrowed
-                                     : producerState(*arm);
+        const OwnershipState s = armState(*arm);
         if (dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*arm)))
             continue;  // a payload-free case: the choice check below judges it
         if (s == OwnershipState::Owned) {
             ownedArm = true;
-        } else if (s == OwnershipState::Borrowed &&
-                   isArrayOrClassOrInterfaceForMeet(ctx_.exprType(*arm))) {
+        } else if (s == OwnershipState::Borrowed && armCanBorrow(*arm)) {
             borrowArm = true;
             if (!borrowAt) borrowAt = arm;
         }
@@ -8620,7 +8667,7 @@ void MethodOwnership::checkCoalesceMeetMixed(const ast::BinaryExpr& be) {
         return;
     }
     coalesceMeetReported_.insert(&be);
-    report(Severity::Error, borrowAt->span.begin,
+    report(Severity::Error, armLocation(borrowAt),
            "the operands of this `??` mix an owned value with a borrowed arm "
            "— the ownership meet is rejected (§28.3 producer table, `a ?? b` "
            "row; K7.3, v0.307): owned⊓owned is owned and borrowed⊓borrowed "

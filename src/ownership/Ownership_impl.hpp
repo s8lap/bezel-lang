@@ -2935,6 +2935,10 @@ private:
     // (checkRead's BinaryExpr arm) as well as from the binding / return
     // drivers, so one node can be reached more than once on the emit pass.
     void checkCoalesceMeetMixed(const ast::BinaryExpr& be);
+    // The state of an arm in the meet of a conditional, a `case` or a `??`.
+    OwnershipState armState(const ast::Expr& arm);
+    // Whether a borrow in that arm is one of an object that somebody disposes.
+    bool armCanBorrow(const ast::Expr& arm) const;
 
     // fix #7727 (§28.3 K7.3, §28.3.4 field-access rows, §20 *Ownership*,
     // v0.357): the K7 meet over an OWNING-CHOICE-typed `if` / expression-`case`

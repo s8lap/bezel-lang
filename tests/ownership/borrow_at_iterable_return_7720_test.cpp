@@ -61,9 +61,6 @@ BEZEL_TEST(borrow_at_iterable_return_7720, method_returns_a_borrow_spec_36_6) {
     Programs programs;
     for (const std::string body :
          {"=> e;", "=> (if c then e else e);", "=> (case c of true => e, _ => e);",
-          "=> (if c then e else Program.M(e, true));",
-          "=> (case c of false => Program.M(e, true), _ => e);",
-          "var o: IEnumerable<int>? := Program.M(e, true); return o ?? Program.M(e, true); end M;",
           "var o := Program.M(e, true); return (if c then o else o); end M;",
           "if c then return e; end; return Program.M(e, true); end M;", "var b := e; return b; end M;",
           "var o: IEnumerable<int>? := null; return o ?? e; end M;", "=> (var q := e; q);",
@@ -78,6 +75,14 @@ BEZEL_TEST(borrow_at_iterable_return_7720, method_returns_a_borrow_spec_36_6) {
                            "for var x in Program.M(kept) do sum := sum + x; end;")});
     BEZEL_EXPECT_EQ(notRefused(programs, "a borrow may not be returned through"),
                     std::string());
+    // An arm that calls beside an arm that lends is refused before that (§36.4).
+    Programs mixed;
+    for (const std::string body :
+         {"=> (if c then e else Program.M(e, true));",
+          "=> (case c of false => Program.M(e, true), _ => e);",
+          "var o: IEnumerable<int>? := Program.M(e, true); return o ?? Program.M(e, true); end M;"})
+        mixed.push_back({body, method("IEnumerable<int>", body)});
+    BEZEL_EXPECT_EQ(notRefused(mixed, "mix an owned value with a borrow"), std::string());
 }
 
 BEZEL_TEST(borrow_at_iterable_return_7720, method_marked_owned_returns_a_borrow_spec_36_6) {
