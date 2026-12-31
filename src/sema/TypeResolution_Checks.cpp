@@ -24900,6 +24900,12 @@ enum class VariancePos {
     Unknown,       // a wrapper's own variance could not be established
 };
 
+// The position a member's own slot gives the type written there (§12.9). A slot
+// that is input and output at once honours neither marker.
+constexpr VariancePos kOutputPosition = VariancePos::CoVariant;
+constexpr VariancePos kInputPosition = VariancePos::ContraVariant;
+constexpr VariancePos kInputAndOutputPosition = VariancePos::Invariant;
+
 // fix #11383 (§12.9, v0.377, ruling at #11383). An INVARIANT wrapper means the
 // same thing at EVERY site now.
 //
@@ -24939,7 +24945,7 @@ enum class VariancePos {
 // on an `out T`.
 //
 // The table is not a new rule but the EXISTING composition, read at the base
-// list: the base-list slot is an output position (`isOutputPos=true` below), so
+// list: the base-list slot is an output position (`kOutputPosition` below), so
 // `slotPolarity` gives CoVariant for a covariant base parameter, ContraVariant
 // for a contravariant one (the flip of the output slot) and Invariant for an
 // invariant one — which is precisely "out → out, in → in, unmarked → anything"
@@ -25968,9 +25974,14 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
         for (const auto& fp : t.funcParams) {
             if (!fp.type) continue;
             const bool isOut = fp.modifier == "out" || fp.modifier == "out owned";
+            // §12.9, v0.387: a `ref` slot is an input and an output position
+            // at once, so neither marker admits T there (ruling at #11612).
+            const VariancePos slot =
+                fp.modifier == "ref"
+                    ? slotPolarity(outer, VariancePos::Invariant)
+                    : (isOut ? outer : flipVariancePos(outer));
             acc = mergeVariancePos(
-                acc, composedParamPosition(*fp.type, paramName,
-                                           isOut ? outer : flipVariancePos(outer),
+                acc, composedParamPosition(*fp.type, paramName, slot,
                                            localTypes, localAliases, heads,
                                            aliasChain));
         }
@@ -25993,8 +26004,9 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
 // cannot honour.
 //
 // `paramVariance`  — "out" (covariant) or "in" (contravariant).
-// `isOutputPos`    — true when `t` itself sits in an output position (method
-//                    return, readonly property, `out` parameter).
+// `position`       — where `t` itself sits: `kOutputPosition` (method return,
+//                    readonly property, `out` parameter), `kInputPosition`, or
+//                    `kInputAndOutputPosition` (a `ref` parameter).
 //
 // Returns true iff a violation was detected, setting `*composed` when the
 // offending occurrence was reached THROUGH a nested type constructor rather
@@ -26003,7 +26015,7 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
 // reports no violation (no false positives).
 bool composedVarianceViolation(const ast::Type& t,
                                std::string_view paramVariance,
-                               bool isOutputPos,
+                               VariancePos position,
                                std::string_view paramName,
                                const std::vector<TypeSymbol*>& localTypes,
                                const std::vector<TypeAliasSymbol*>& localAliases,
@@ -26016,9 +26028,7 @@ bool composedVarianceViolation(const ast::Type& t,
     // another's. Empty at every entry point, so it can never be inherited.
     std::unordered_set<const TypeAliasSymbol*> aliasChain;
     const VariancePos pos = composedParamPosition(
-        t, paramName,
-        isOutputPos ? VariancePos::CoVariant : VariancePos::ContraVariant,
-        localTypes, localAliases, heads, aliasChain);
+        t, paramName, position, localTypes, localAliases, heads, aliasChain);
     if (pos == VariancePos::Unknown || pos == VariancePos::Absent) return false;
     const bool bad = paramVariance == "out" ? pos != VariancePos::CoVariant
                                             : pos != VariancePos::ContraVariant;
@@ -26254,7 +26264,7 @@ void Resolver::checkVariancePositions() {
                 if (!bt) continue;
                 bool baseComposed = false;
                 if (!composedVarianceViolation(*bt, variance,
-                                               /*isOutputPos=*/true, paramName,
+                                               kOutputPosition, paramName,
                                                localTypes, localAliases, heads,
                                                  &baseComposed))
                     continue;
@@ -26286,7 +26296,7 @@ void Resolver::checkVariancePositions() {
                     // Return type is an output position.
                     if (md->returnType &&
                         composedVarianceViolation(*md->returnType, variance,
-                                                /*isOutputPos=*/true, paramName,
+                                                kOutputPosition, paramName,
                                                 localTypes, localAliases, heads,
                                                         &composed)) {
                         ctx_.diagnostics().report(
@@ -26304,11 +26314,17 @@ void Resolver::checkVariancePositions() {
                     for (const auto& p : md->params) {
                         if (!p.type) continue;
                         // `out` and `out owned` parameters are output positions.
-                        bool paramIsOutput = (p.modifier == "out" ||
-                                              p.modifier == "out owned");
+                        // A `ref` parameter is both (§12.9, v0.387; #11612):
+                        // the method reads and writes the caller's variable.
+                        const bool paramIsRef = p.modifier == "ref";
+                        const bool paramIsOutput = p.modifier == "out" ||
+                                                   p.modifier == "out owned";
                         composed = false;
                         if (composedVarianceViolation(*p.type, variance,
-                                                    paramIsOutput, paramName,
+                                                    paramIsRef ? kInputAndOutputPosition
+                                                    : paramIsOutput ? kOutputPosition
+                                                                    : kInputPosition,
+                                                    paramName,
                                                     localTypes, localAliases, heads,
                                                             &composed)) {
                             ctx_.diagnostics().report(
@@ -26317,7 +26333,9 @@ void Resolver::checkVariancePositions() {
                                 std::string(paramName) + "` is " +
                                 (variance == "out" ? "covariant (`out`)" : "contravariant (`in`)") +
                                 " but appears in an " +
-                                (paramIsOutput ? "output (out-param)" : "input (parameter)") +
+                                (paramIsRef ? "input and output (`ref` parameter)"
+                                 : paramIsOutput ? "output (out-param)"
+                                                 : "input (parameter)") +
                                 " position" + varianceComposedClause(composed) +
                                 " in parameter `" + std::string(p.name) +
                                 "` of method `" + std::string(md->name) +
@@ -26356,7 +26374,7 @@ void Resolver::checkVariancePositions() {
                             composed = false;
                             if (composedVarianceViolation(
                                     *item.typeArg, variance,
-                                    /*isOutputPos=*/false, paramName,
+                                    kInputPosition, paramName,
                                     localTypes, localAliases, heads, &composed)) {
                                 ctx_.diagnostics().report(
                                     Severity::Error, item.typeArg->span.begin,
@@ -26395,7 +26413,7 @@ void Resolver::checkVariancePositions() {
                         // Read-write: setter is an input position — `out T` is unsafe.
                         if (variance == "out" &&
                             composedVarianceViolation(*pd->type, variance,
-                                                    /*isOutputPos=*/false, paramName,
+                                                    kInputPosition, paramName,
                                                     localTypes, localAliases, heads,
                                                             &composed)) {
                             ctx_.diagnostics().report(
@@ -26411,7 +26429,7 @@ void Resolver::checkVariancePositions() {
                         // output position — flag as violation.
                         if (variance == "in" &&
                             composedVarianceViolation(*pd->type, variance,
-                                                    /*isOutputPos=*/true, paramName,
+                                                    kOutputPosition, paramName,
                                                     localTypes, localAliases, heads,
                                                             &composed)) {
                             ctx_.diagnostics().report(
@@ -26427,7 +26445,7 @@ void Resolver::checkVariancePositions() {
                         // Readonly property: pure output.
                         composed = false;
                         if (composedVarianceViolation(*pd->type, variance,
-                                                    /*isOutputPos=*/true, paramName,
+                                                    kOutputPosition, paramName,
                                                     localTypes, localAliases, heads,
                                                             &composed)) {
                             ctx_.diagnostics().report(
@@ -26455,7 +26473,7 @@ void Resolver::checkVariancePositions() {
                     // `out T` in an input context is a violation.
                     if (variance == "out" &&
                         composedVarianceViolation(*fd->type, variance,
-                                                /*isOutputPos=*/false, paramName,
+                                                kInputPosition, paramName,
                                                 localTypes, localAliases, heads,
                                                         &composed)) {
                         ctx_.diagnostics().report(
@@ -26471,7 +26489,7 @@ void Resolver::checkVariancePositions() {
                     composed = false;
                     if (variance == "in" &&
                         composedVarianceViolation(*fd->type, variance,
-                                                /*isOutputPos=*/true, paramName,
+                                                kOutputPosition, paramName,
                                                 localTypes, localAliases, heads,
                                                         &composed)) {
                         ctx_.diagnostics().report(
