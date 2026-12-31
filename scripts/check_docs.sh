@@ -16,6 +16,8 @@
 #                            marked "(retired)" and phrases that tell of an
 #                            earlier text fail. History has its place in the
 #                            changelog and the rationale.
+#   0d. Paragraph length    — no paragraph or list item of the spec is over 150
+#                            words.
 #   1. Anchor resolution   — every intra/cross-doc [...](file#anchor) link whose
 #                            target is an explicit <a id="..."> resolves.
 #   2. Version consistency — the spec/stdlib/rationale/changelog headers agree
@@ -225,6 +227,24 @@ if hbad:
           f"leave the history to the changelog:"); print("\n".join(hbad))
 else:
     print("HISTORY: clean (the spec and the stdlib name no revision below their version line)")
+
+# ---- 0d. LENGTH: no paragraph or list item of the spec is over 150 words ------
+# The rewrite of v0.385 and v0.386 left none. Links count by their text only.
+LEN_MAX = 150
+lbad, in_code = [], False
+for n, line in enumerate(text['spec'].split('\n'), 1):
+    if line.lstrip().startswith('```'):
+        in_code = not in_code; continue
+    if in_code or line.startswith('|'):
+        continue
+    w = len(re.sub(r'\]\([^)]*\)', ']', line).split())
+    if w > LEN_MAX:
+        lbad.append(f"  {os.path.basename(DOCS['spec'])}:{n}: {w} words")
+if lbad:
+    fail = 1
+    print(f"LENGTH: {len(lbad)} paragraph(s) of the spec are over {LEN_MAX} words; split them:"); print("\n".join(lbad))
+else:
+    print(f"LENGTH: clean (no paragraph of the spec is over {LEN_MAX} words)")
 
 # ---- 0b. FENCE: every opening code fence carries a language tag ---------------
 # Added v0.269. A bare ``` opening fence is ambiguous in a way that hides defects:

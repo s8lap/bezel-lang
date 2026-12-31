@@ -31,6 +31,10 @@ you mid-run and was not reachable from here, add a line.
   never rules.
 - **A producer handed back** → its slot goes to **its reviewer first**.
 
+## Before any work on the spec, a proposal or a ruling
+- `docs/proposals/spec-change-process.md` §0: find the row for the work. The gate is
+  `scripts/spec_check.sh`, and a merge to `main` needs permission for that piece of work.
+
 ## Before you write a test row
 - Lane contract §7: every gtest row is red on the base; a spec-decided control goes to
   `corpus-candidates/` for the corpus, at most two named gtest controls per suite.
