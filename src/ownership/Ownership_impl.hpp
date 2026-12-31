@@ -4064,6 +4064,8 @@ private:
     // is no object, and no `owned` parameter lies on the way.
     std::unordered_set<const ast::Expr*> endsInPlace_;
     bool readEndsInPlace_ = false;
+    // Whether the value that is marked is given to an object that may outlive the read.
+    bool givenToObject_ = false;
     void noteReadInPlace(const ast::Expr& e);
     void noteStmtReadInPlace(const ast::Stmt& s);
     void noteCaseScrutineeReadInPlace(const ast::CaseStmt& s);
@@ -4073,6 +4075,8 @@ private:
     // A clause that later clauses and the body only read in place is read in place too.
     void noteAtomClausesReadInPlace(const ast::BindExpr& atom);
     bool isReadInPlaceAfter(const ast::Expr& e, std::uint32_t begin) const;
+    void noteGivenToObject(const ast::Expr& e);
+    bool makesOwnObject(const ast::Expr& e) const;
     // Whether the value of `e` may hold a borrow, a method group or closure included.
     bool mayCarryBorrowOn(const ast::Expr& e) const;
     // Whether a call may give such a value to a `ref` or `out` location.

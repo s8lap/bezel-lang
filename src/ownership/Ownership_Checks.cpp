@@ -17825,15 +17825,23 @@ void MethodOwnership::scanFieldReadArgsInArgs(
         if (a.value) scanFieldReadArgsInExpr(*a.value);
 }
 
+// A class's constructor, or a call that returns an `owned` object or collection: it lends
+// nothing (§36.5). A frame or a task still reads what the call was given.
+bool MethodOwnership::makesOwnObject(const ast::Expr& e) const {
+    const sema::TypeRef* const type = ctx_.exprType(e);
+    const bool makes = dynamic_cast<const ast::NewExpr*>(&e) ||
+                       ((dynamic_cast<const ast::CallExpr*>(&e) ||
+                         dynamic_cast<const ast::NullCondCallExpr*>(&e)) &&
+                        common::producesFreshOwnedValue(e, ctx_));
+    return makes && type && type->kind == sema::TypeRef::Kind::Named &&
+           (type->declaration ? type->declaration->kind == ast::TypeDeclKind::Class
+                              : common::isPlainBuiltinCollectionHead(type->headName()) ||
+                                    isOwningTypeNameHead(type->headName()));
+}
+
 bool MethodOwnership::mayCarryBorrowOn(const ast::Expr& e) const {
     const sema::TypeRef* const type = ctx_.exprType(e);
-    // A call that returns an `owned` object or collection lends nothing (§36.5), its elements
-    // apart. A frame or a task still reads what the call was given.
-    if (dynamic_cast<const ast::CallExpr*>(&e) && common::producesFreshOwnedValue(e, ctx_) &&
-        type && type->kind == sema::TypeRef::Kind::Named &&
-        (type->declaration ? type->declaration->kind == ast::TypeDeclKind::Class
-                           : common::isPlainBuiltinCollectionHead(type->headName()) ||
-                                 isOwningTypeNameHead(type->headName())))
+    if (!dynamic_cast<const ast::NewExpr*>(&e) && makesOwnObject(e))  // its elements apart
         return std::any_of(type->genericArgs.begin(), type->genericArgs.end(),
                            [&](const sema::TypeRef* argument) {
                                return usingPinTypeHoldsBorrow(argument);
@@ -17848,7 +17856,10 @@ bool MethodOwnership::lendsByLocation(const std::vector<ast::CallArgument>& args
 }
 
 void MethodOwnership::noteReadInPlace(const ast::Expr& e) {
-    if (mayCarryBorrowOn(e)) return;
+    if (mayCarryBorrowOn(e)) {
+        if (makesOwnObject(e)) noteGivenToObject(e);
+        return;
+    }
     const char* kind = nullptr;
     const sema::TypeRef* const type = ctx_.exprType(e);
     const bool ends = !usingPinTypeHoldsBorrow(type) &&
@@ -17856,6 +17867,23 @@ void MethodOwnership::noteReadInPlace(const ast::Expr& e) {
     const bool outer = std::exchange(readEndsInPlace_, ends);
     markOperandsReadIn(e, e.span.begin.offset);
     readEndsInPlace_ = outer;
+}
+
+// What an object is made from is read in its full expression, as every argument is (§15.4).
+// A record keeps what it holds (§9.7), and a local may be used further on.
+void MethodOwnership::noteGivenToObject(const ast::Expr& e) {
+    const auto* const made = dynamic_cast<const ast::NewExpr*>(&e);
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(&e);
+    const auto* const chained = dynamic_cast<const ast::NullCondCallExpr*>(&e);
+    const auto& args = made ? made->args : call ? call->args : chained->args;
+    if (lendsByLocation(args)) return;
+    const bool outerEnds = std::exchange(readEndsInPlace_, false);
+    const bool outerGiven = std::exchange(givenToObject_, true);
+    for (std::size_t i = 0; i < args.size(); ++i)
+        if (args[i].value && isPlainArgument(e, i))
+            markReadIn(args[i].value.get(), e.span.begin.offset);
+    givenToObject_ = outerGiven;
+    readEndsInPlace_ = outerEnds;
 }
 
 void MethodOwnership::noteStmtReadInPlace(const ast::Stmt& s) {
@@ -17923,6 +17951,11 @@ void MethodOwnership::noteCaseScrutineeReadInPlace(const ast::CaseStmt& s) {
 void MethodOwnership::markReadIn(const ast::Expr* e, std::uint32_t root) {
     if (!e) return;
     forEachValueArm(*e, [&](const ast::Expr& arm) {
+        const sema::TypeRef* const type = ctx_.exprType(arm);
+        if (givenToObject_ &&
+            (dynamic_cast<const ast::IdentifierExpr*>(&arm) ||
+             isBorrowBearingRecordOrSpan(type) || isBorrowBearingChoiceHere(type)))
+            return;
         // An expression in an interpolation hole has no position of its own.
         if (root != 0 || !readInPlace_.count(&arm)) readInPlace_[&arm] = root;
         if (readEndsInPlace_) endsInPlace_.insert(&arm);
@@ -18069,18 +18102,22 @@ bool MethodOwnership::isPlainArgument(const ast::Expr& e, std::size_t i) const {
 void MethodOwnership::noteCallBoundedLiterals(
         const ast::Expr& e, const std::vector<ast::CallArgument>& args) {
     // The result may carry the borrow out of the call (§36.5), and out of the full
-    // expression where that is read no further.
+    // expression where that is read no further. An object that is made here carries none,
+    // whatever its maker keeps (§15.4).
     // A `ref` or `out` location carries it out as well (K8.4).
-    // An object that is made here may keep the literal, so it has to end here too.
-    const bool kept = dynamic_cast<const ast::NewExpr*>(&e)
-                          ? !endsInPlace_.count(&e)
-                          : mayCarryBorrowOn(e) && !readInPlace_.count(&e);
-    if (kept || lendsByLocation(args)) return;
-    for (std::size_t i = 0; i < args.size(); ++i) {
-        if (dynamic_cast<const ast::CollectionLiteralExpr*>(args[i].value.get()) &&
-            isPlainArgument(e, i))
-            callBoundedLiterals_.insert(args[i].value.get());
-    }
+    if ((!makesOwnObject(e) && mayCarryBorrowOn(e) && !readInPlace_.count(&e)) ||
+        lendsByLocation(args))
+        return;
+    const auto admit = [&](const auto& self, const ast::Expr& value) -> void {
+        forEachValueArm(value, [&](const ast::Expr& arm) {
+            const auto* const literal = dynamic_cast<const ast::CollectionLiteralExpr*>(&arm);
+            if (!literal || !callBoundedLiterals_.insert(literal).second) return;
+            for (const auto& element : literal->elements)
+                if (element) self(self, *element);
+        });
+    };
+    for (std::size_t i = 0; i < args.size(); ++i)
+        if (args[i].value && isPlainArgument(e, i)) admit(admit, *args[i].value);
 }
 
 // Every sub-expression of `e`, a lambda literal's body included, classifying
@@ -18113,6 +18150,7 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
         sub(nc->callee);
+        if (disposalWalkIsStructural_) noteCallBoundedLiterals(e, nc->args);
         scanFieldReadArgsInArgs(nc->args);
         scanFieldReadArgsInCall(nc->callee.get(), nc->args, nullptr);
         return;

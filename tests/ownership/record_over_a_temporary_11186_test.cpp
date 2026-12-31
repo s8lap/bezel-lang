@@ -68,6 +68,9 @@ BEZEL_TEST(record_over_a_temporary_11186, every_position_is_refused_spec_9_7) {
                                          "static method Get(): int => Use(new Pair(new Item(), "
                                          "1));")},
              {"member read", program("Console.WriteLine(new Pair(new Item(), 1).K);")},
+             {"atom local, given to an object",
+              program("using var h := (var z := new Item(); new Holder(new Pair(z, 1))); "
+                      "Console.WriteLine(h.N);")},
              {"named argument of a lending call",
               program("Console.WriteLine(Use(new Pair(Same<Item>(x := new Item()), 1)));",
                       "static method Same<T>(x: T): T => x;")},

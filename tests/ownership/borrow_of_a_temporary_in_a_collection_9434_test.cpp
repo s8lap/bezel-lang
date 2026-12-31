@@ -179,21 +179,22 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, argument_literal_is_kept_
 }
 
 // §15.4: "It is admitted where the collection is itself a temporary of the same full
-// expression". An object made from the literal ends there too where it is only read (K8.1),
-// and a `case` scrutinee ends with the construct (K8.3).
-BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, literal_that_ends_with_an_object_spec_15_4) {
-    const auto over = [](const std::string& body) {
+// expression", and "the admission does not depend on what the call returns" (#11635). A `case`
+// scrutinee ends with the construct (K8.3).
+BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, literal_that_makes_an_object_spec_15_4) {
+    const auto over = [](const std::string& body, const std::string& member = "") {
         return program(body, "static method Same<T>(x: T): T => x; static method Lent<T>(ys: "
                              "Array<T>): T => ys[0]; static method See(r: Reader): int => "
-                             "r.First();") +
+                             "r.First(); " + member) +
                R"(public class Reader(xs: Array<Item>)
   private _x: Item := xs[0];
+  public N: int := xs[0].N;
   public method First(): int => _x.N;
-  public method Again(): owned Reader => new Reader([_x]);
 end Reader;
 public class Keeper
   public owned R: Reader? := null;
   public method Put(owned r: Reader): int R := r; return 1; end Put;
+  public method Of(xs: Array<Item>): owned Reader => new Reader(xs);
 end Keeper;
 public record Pair(It: Item, K: int);
 public class Holder(p: Pair) public K: int := p.K; end Holder;
@@ -218,20 +219,41 @@ public class Holder(p: Pair) public K: int := p.K; end Holder;
                    {"`case` block",
                     over("var s := 0; " + lent + "=> do var n := a.N; s := n; end end case; "
                          "Console.WriteLine(s);"),
+                    "7\n0\n"},
+                   {"object bound",
+                    over("using var r := " + made + "; Console.WriteLine(r.N);"), "7\n0\n"},
+                   {"object returned",
+                    over("using var r := Made(); Console.WriteLine(r.N);",
+                         "static method Made(): owned Reader => " + made + ";"),
+                    "7\n0\n"},
+                   {"object handed on",
+                    over("using var k := new Keeper(); k.Put(" + made + "); "
+                         "Console.WriteLine(k.R!.N);"),
+                    "7\n0\n"},
+                   {"object handed on by an atom",
+                    over("using var k := new Keeper(); Console.WriteLine((var r := " + made +
+                         "; k.Put(move r))); Console.WriteLine(k.R!.N);"),
+                    "1\n7\n0\n"},
+                   {"`owned` collection",
+                    over("using var h := Copy([Same<Item>(new Item())]); "
+                         "Console.WriteLine(h.Count);",
+                         "static method Copy(ys: Array<Item>): owned Array<Item> => [ys[0]];"),
+                    "1\n0\n"},
+                   {"`owned` object of a method",
+                    over("using var k := new Keeper(); using var r := k.Of([Same<Item>(new "
+                         "Item())]); Console.WriteLine(r.N);"),
                     "7\n0\n"}}),
         std::string());
     const std::string kept = "using var k := new Item(); var b := k; ";
     BEZEL_EXPECT_EQ(
-        notRefused({{"object bound",
-                     over("using var r := " + made + "; Console.WriteLine(r.First());")},
-                    {"object handed on",
-                     over("using var k := new Keeper(); k.Put(" + made + "); "
-                          "Console.WriteLine(k.R!.First());")},
-                    {"object handed on by an atom",
-                     over("using var k := new Keeper(); Console.WriteLine((var r := " + made +
-                          "; k.Put(move r))); Console.WriteLine(k.R!.First());")},
-                    {"object that made another",
-                     over("using var r := " + made + ".Again(); Console.WriteLine(r.First());")},
+        notRefused({{"frame",
+                     over("var it := Each([Same<Item>(new Item())]); for var n in it do "
+                          "Console.WriteLine(n); end;",
+                          "static method Each(ys: Array<Item>): IEnumerable<int> for var y in ys do "
+                          "yield return y.N; end; end Each;")},
+                    {"`owned` parameter",
+                     over("Console.WriteLine(Own([Same<Item>(new Item())]));",
+                          "static method Own(owned ys: Array<Item>): int => ys.Count;")},
                     {"binding kept",
                      over(kept + lent + "=> b := a end case; Console.WriteLine(b.N);")},
                     {"binding kept by a method",
