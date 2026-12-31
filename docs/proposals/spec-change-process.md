@@ -52,7 +52,7 @@ The class decides how much review a change needs. When in doubt between two clas
 
 | Class | What it is | What it needs |
 |---|---|---|
-| Editorial | wording, layout, a broken link | the mechanical gate (§3) |
+| Editorial | wording, layout, a broken link | the mechanical gate (§3), and one reader who confirms that no rule changed |
 | Clarification | states a rule that the text already implies, or adds an example | the mechanical gate, and one reader who confirms that no rule changed |
 | Ruling | decides a case that the text leaves open or answers in two ways | the mechanical gate, a critique (§4), and an entry with the decision, the alternatives and the reasons |
 | Design change | changes a settled rule, or adds or removes a feature | an accepted proposal (§6), and then what a ruling needs |
@@ -110,12 +110,12 @@ A finding that a rule is missing names the closest sections and says why each fa
    - A ruling has a date and names no person. Quote nobody.
    - Check each cited section number against its heading. Use no library name that the library document does not have.
 
-2. **The changelog entry**, at the end of `Bezel_Changelog.md`, under `### v0.NNN changelog (v0.MMM → v0.NNN)`. It has a title with the date, one bullet for each change (the rule, the issue, what was declined and why), and then the paragraphs *Classification*, *Interface deltas (Appendix E)*, *Documents touched* and *Migration*. The migration part lists every program that is newly rejected or newly admitted, and every reading that was chosen. If a change lifts a check, name exactly which case it lifts. A ratchet names the revision of the warning and the revision of the error.
+2. **The changelog entry**, at the end of `Bezel_Changelog.md`, under `### v0.NNN changelog (v0.MMM → v0.NNN)`. It has a title with the date, one bullet for each change (the rule, the issue, what was declined and why), and then the paragraphs *Classification*, *Interface deltas (Appendix E)*, *Documents touched* and *Migration*. The migration part lists every program that is newly rejected, newly admitted, newly defined or newly warned about, and every reading that was chosen. If a change lifts a check, name exactly which case it lifts. A ratchet names the revision of the warning and the revision of the error, and says what a program sees between them.
 
-3. **An issue for what the compiler does not do yet**, with the label `spec-tracking`, the section and the revision. The spec leads the compiler on purpose ([#4454](https://github.com/s8lap/bezel-lang/issues/4454)): a question is cheapest to decide while its context is fresh. So the backlog never holds up a revision. It has to stay visible:
+3. **An issue for what the compiler does not do yet**, with the label `spec-tracking`, the section and the revision. The spec leads the compiler on purpose ([#4454](https://github.com/s8lap/bezel-lang/issues/4454)): a question is cheapest to decide while its context is fresh. So the backlog never holds up a revision: it has no upper limit, and rulings are not frozen while the compiler catches up (`DECLINED.md`, the #4454 rows). It has to stay visible:
 
    - each open difference has one issue with that label;
-   - a library member that is not implemented has the marker `⚠ **Spec-ahead-of-implementation (#N):**` in the text. A language rule has no marker. Its record is the issue and the failing rule case;
+   - a library member that is not implemented has the marker `⚠ Spec-ahead-of-implementation (#N):` in the text, with the number as a link, and its entry in `Bezel_For_Code_Generation.md` has the same number. A language rule has no marker. Its record is the issue and the failing rule case;
    - the entry's migration part names the differences of the revision.
 
 3b. **An issue for what the compiler does and the text lacks.** Before writing that something does not exist or is not allowed, search `src/` and `tests/` for it. If the search does not settle the matter, record the question and do not claim the absence.
@@ -185,7 +185,7 @@ The queue has two parts: the open issues with `spec-question`, `spec-defect` or 
 2. Run the program from the issue, if there is one. Record what the compiler does without treating it as the answer.
 3. Choose the reading that the principles of the kernel (Appendix F) and the neighboring rules support. Prefer the simplest rule that is sound. Prefer to narrow the text over adding an exception.
 4. If the answer contradicts a recorded decision or adds a rule to the language, it is a proposal, not a ruling.
-5. Post the ruling: the reading, what decides it, what is declined and why, what the next revision will say, and what the compiler has to change. Then correct the labels.
+5. Post the ruling: the reading, what decides it, what is declined and why, what the next revision will say, and what the compiler has to change. Then correct the labels: remove `spec-question` or `spec-defect`, and add `spec-tracking` if the compiler has to change. An issue with `needs-owner-decision` is the maintainer's to decide: post a recommendation, and leave the label.
 
 A few rulings wait for each other and land together. Before a revision starts, check for new questions on the same subject.
 
@@ -203,7 +203,7 @@ Before writing:
 The text:
 
 - [ ] A change to §36 to §41, Appendix F or §30.5 says how it stands to the kernel: derived (from which K), an extension of an axiom (which), or a new axiom with its row.
-- [ ] A new compile-time rule says what it reads: the body alone, facts of other bodies (which), or the exception for generic instantiation (proposal 0105 §1).
+- [ ] A new compile-time rule says what it reads: the body alone, facts of other bodies (which), or the exception for generic instantiation (proposal 0105 §1). A rule that reads anything else changes that invariant: say so, with the reason.
 - [ ] Every passage that restates the rule is changed, in all the documents.
 - [ ] No absence is claimed without a search of `src/` and `tests/` (§5 item 3b).
 - [ ] The rationale has the reason. `DECLINED.md` has a row for each new refusal, deferral or removal, and its count is right. A shipped feature leaves the deferred list of rationale §18.
@@ -233,7 +233,7 @@ After the merge:
 
 ## 10. The subtraction review
 
-Most removals from the language came about through a defect or through a proposal on another subject. So every twenty revisions one pass asks a single question of the whole surface: what no longer earns its place? The interval is counted in revisions, because they are what adds surface. A pass may be skipped or moved.
+Most removals from the language came about through a defect or through a proposal on another subject. So every twenty revisions one pass asks a single question of the whole surface: what no longer earns its place? The interval is counted in revisions, because they are what adds surface. It runs from the last pass, which the changelog records: v0.338, with proposals 0181 to 0186. Each pass updates this line. A pass may be skipped or moved.
 
 A feature that stays needs a reason as much as one that goes. The evidence is real programs. That the compiler does not implement a feature is no reason to remove it: such a feature is kept and marked (§5 item 3).
 

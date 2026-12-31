@@ -4,12 +4,13 @@
 #
 # It regenerates two committed files, the rule corpus's manifest.tsv and
 # coverage.tsv, and says so if that changed them: commit the result. It builds no
-# compiler. It takes about a minute.
+# compiler. It takes about half a minute. The output is kept only after a failure.
 #
 # Usage:  scripts/spec_check.sh
 set -u
 cd "$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "spec_check: not in a git repo" >&2; exit 2; }
-OUT="$(mktemp -d "${SCRATCH:-/var/tmp}/spec_check.XXXXXX")" || exit 2
+BASE="${SCRATCH:-/var/tmp/bezel-scratch}"
+mkdir -p "$BASE" && OUT="$(mktemp -d "$BASE/spec_check.XXXXXX")" || exit 2
 RULES=tests/conformance/rules
 GEN="$RULES/manifest.tsv $RULES/coverage.tsv"
 before="$(cat $GEN | sha256sum)"
@@ -36,6 +37,9 @@ for name in generate documents proposals citations corpus corpus-tools; do
   fi
 done
 [ "$before" = "$(cat $GEN | sha256sum)" ] || echo "note  manifest.tsv or coverage.tsv was regenerated: commit it with the change"
-echo "      full output: $OUT"
-[ "$fail" = 0 ] && echo "spec_check: OK" || echo "spec_check: FAIL"
+if [ "$fail" = 0 ]; then
+  rm -r -- "$OUT"; echo "spec_check: OK"
+else
+  echo "      full output: $OUT"; echo "spec_check: FAIL"
+fi
 exit "$fail"
