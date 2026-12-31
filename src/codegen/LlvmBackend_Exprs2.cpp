@@ -19182,14 +19182,14 @@ llvm::Value* Emitter::buildRecordValue(
                 // produces a boxed `()`", and a record field is a location like
                 // any other, so `new R(1, ())` at an `O: Object` field owes the
                 // box; without it the null `v` took the bail below and the WHOLE
-                // record construction degraded through #2434. Ordered after the
-                // `()?` arm because the two targets are disjoint (a `()?` field
-                // is not an Object/interface target, so `boxForTarget` returns
-                // `v` unchanged for it, and vice versa) — the order cannot
-                // change any outcome, only the reading. Both are gated on `!v`,
-                // so a field that DID lower a value is untouched.
+                // record construction degraded through #2434.
+                //
+                // A value of any other value type owes it too (§8.6, #7238):
+                // the raw bits were stored in the reference field. A reference
+                // is a pointer here and needs no box.
                 if (!v) v = unitValueForTarget(v, fty, arg->value.get());
-                if (!v) v = boxForTarget(v, fty, arg->value.get());
+                if (!v || !v->getType()->isPointerTy())
+                    v = boxForTarget(v, fty, arg->value.get());
                 if (!v) return nullptr;
                 // fix #5978 (§8.1, v0.338): a function value placed in an
                 // `Object` field takes the cell's object view.

@@ -13641,11 +13641,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             protoRecordAdopt(rawMv, a->value.get());
                         }
                         // §4.7: a unit argument has no lowered value.
-                        if (!raw) {
+                        if (!raw)
                             raw = unitValueForTarget(raw, &payloadRt,
                                                      a->value.get());
+                        // §8.6: a value type at an `Object` or interface
+                        // payload is boxed, as at a parameter (#7238).
+                        if (!raw || !raw->getType()->isPointerTy())
                             raw = boxForTarget(raw, &payloadRt, a->value.get());
-                        }
                         if (!raw && !diverged_ &&
                             !ctx_.diagnostics().hasErrors()) {
                             ctx_.diagnostics().report(

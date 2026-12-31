@@ -10,6 +10,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::runAotCheckedLenient;
 using bezel::test::wrongRuns;
 
 namespace {
@@ -30,6 +31,11 @@ public class H
   public property P: Object => this.f;
   public property Kind: string => "k";
 end H;
+public record Ob(O: Object, N: int);
+public choice Slot
+  Any(O: Object),
+  Empty;
+end Slot;
 public class Program
   )" + member + R"(
   static method Show(o: Object)
@@ -113,4 +119,15 @@ BEZEL_TEST(object_is_a_class_7238, an_object_is_lent_and_moved_like_a_class_spec
              "5\nD5\n"},
         }),
         "");
+}
+
+// §8.6: a value at an `Object` location is boxed. The raw bits were stored.
+BEZEL_TEST(object_is_a_class_7238, a_value_in_a_record_or_a_choice_is_boxed_spec_8_6) {
+    const auto record = runAotCheckedLenient(program("var r := new Ob(3 + 4, 5); Show(r.O);"));
+    BEZEL_EXPECT_TRUE(record.ran);
+    BEZEL_EXPECT_EQ(record.stdoutText, "7\n");
+    const auto choice = runAotCheckedLenient(program(
+        "var n := 8; var s := Slot.Any(n); case s of Any(o) => Show(o), Empty => Console.WriteLine(0) end;"));
+    BEZEL_EXPECT_TRUE(choice.ran);
+    BEZEL_EXPECT_EQ(choice.stdoutText, "8\n");
 }
