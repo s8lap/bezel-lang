@@ -4026,6 +4026,15 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         // The materialized array is a fresh temporary with no other owner — wrap
         // it as an OWNING lazy ARRAY source so bz_lazy_dispose frees it (leak-free
         // for both the terminal drain and the Where/Select/… for-in consumers).
+        // The materialized array holds a reference on each string (§37.8).
+        const sema::TypeRef* strRef = resolveTypeParamRef(elemRef);
+        if (strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
+            strRef->primitive == sema::PrimitiveType::String &&
+            et->isPointerTy())
+            return builder_.CreateCall(
+                runtime_.declare("bz_lazy_from_owned_strings", ptrTy(),
+                                 {ptrTy()}),
+                {matArr}, "lazy.ienum");
         auto* wrapFn =
             runtime_.declare("bz_lazy_from_owned_array", ptrTy(), {ptrTy(), i64()});
         return builder_.CreateCall(wrapFn, {matArr, builder_.getInt64(esz)},
@@ -4432,10 +4441,9 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         int64_t esz = lazyElemSize(et, module_->getDataLayout());
         // A `string` element is a §28.11 runtime-managed reference: the
         // materialize took a +1 on it, so the lazy source OWNS it and
-        // releases it at its dispose (`bz_lazy_from_owned_str_dict_array`
-        // releases the element at slot offset 0 — for an `Array<string>` that
-        // IS the string). Every other element type is an inline value or a
-        // borrow, and the plain owning-array wrap is right for it.
+        // releases it at its dispose (`bz_lazy_from_owned_strings`). Every
+        // other element type is an inline value or a borrow, and the plain
+        // owning-array wrap is right for it.
         const sema::TypeRef* strRef = resolveTypeParamRef(userElem);
         const bool strElem =
             strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
@@ -4452,9 +4460,13 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
             return builder_.CreateCall(
                 borrowFn, {userArr, builder_.getInt64(esz)}, "lazy.userenum");
         }
-        auto* ownFn = runtime_.declare(strElem ? "bz_lazy_from_owned_str_dict_array"
-                                                : "bz_lazy_from_owned_array",
-                                       ptrTy(), {ptrTy(), i64()});
+        if (strElem && et->isPointerTy())
+            return builder_.CreateCall(
+                runtime_.declare("bz_lazy_from_owned_strings", ptrTy(),
+                                 {ptrTy()}),
+                {userArr}, "lazy.userenum");
+        auto* ownFn = runtime_.declare("bz_lazy_from_owned_array", ptrTy(),
+                                       {ptrTy(), i64()});
         return builder_.CreateCall(ownFn, {userArr, builder_.getInt64(esz)},
                                    "lazy.userenum");
     }

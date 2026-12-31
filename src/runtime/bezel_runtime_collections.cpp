@@ -5223,6 +5223,15 @@ extern "C" void* bz_lazy_from_owned_str_dict_array(void* arr, int64_t esz) {
     return e;
 }
 
+// A query over a snapshot `arr` of strings that holds one reference on each: the
+// strings live as long as the query (§37.8), and an array made from it takes
+// references of its own (`bz_lazy_yields_pooled_strings`).
+extern "C" void* bz_lazy_from_owned_strings(void* arr) {
+    auto* e = (bz_lazy_t*)bz_lazy_from_owned_str_dict_array(arr, sizeof(void*));
+    e->str_results = 1;
+    return e;
+}
+
 // #422 / §28.9 / §28.3: mark a freshly-built lazy enumerator as the OWNER of its
 // operator closure, so bz_lazy_dispose releases it (frees the +1 inline-lambda
 // cell + env once the pipeline is disposed). Codegen calls this immediately

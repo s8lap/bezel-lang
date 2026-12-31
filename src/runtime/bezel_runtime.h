@@ -715,6 +715,7 @@ void bz_set_coll_keys_dispose(void* d, void (*dispose_coll)(void*));
 // element keys (bz_dict_keys_gen) into an owned buffer iterated by index; the
 // snapshot is freed when the enumerator is disposed. `elem_size` is the stored
 // element byte count (the set's key_size). Mirrors bz_lazy_from_array.
+void* bz_lazy_from_owned_strings(void* arr);
 void* bz_lazy_from_set(void* set, int64_t elem_size);
 
 // ---------------------------------------------------------------------------

@@ -38281,6 +38281,12 @@ llvm::Value* Emitter::wrapSortedSetAsIEnumerable(
         llvm::Value* set, const sema::TypeRef* iEnumTy) {
     llvm::Value* arr = sortedSetSnapshotToSortedArray(set, iEnumTy, nullptr);
     if (!arr) return nullptr;
+    // The wrapper releases its array's strings (§41.1), and these are the set's.
+    if (isStringElementTypeRefResolved(iEnumTy->genericArgs[0]))
+        builder_.CreateCall(
+            runtime_.declare("bz_array_retain_strings",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+            {arr});
     return wrapOwnedArrayAsIEnumerable(arr, iEnumTy);
 }
 
