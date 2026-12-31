@@ -1764,6 +1764,16 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             continue;
         }
         llvm::Value* val = builder_.CreateLoad(ptrTy(), addr);
+        // §36.7 #2615: a field of type `ICollection<T>` and its siblings releases
+        // its value as a local of that type does.
+        if (isCollectionInterfaceName(it->collTy)) {
+            llvm::AllocaInst* slot = allocCleanupSlot();
+            builder_.CreateStore(val, slot);
+            emitDisposals({buildCollectionTempDisposal(slot, it->collTy)},
+                          /*isUnwind=*/false);
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
+            continue;
+        }
         // #362 / stdlib §4.5: an owned collection field frees its backing and
         // cascades disposal into its class elements (for an owning collection).
         // bz_array_free / bz_llist_free are null-safe, so no field null-check needed.
@@ -20552,6 +20562,7 @@ const sema::TypeRef* Emitter::ownedCollectionFieldType(const sema::FieldSymbol* 
         // admitted; collIsOwning at the disposal sites marks it owning.
         if (isBorrowingListInterfaceName(rt)) return rt;
         if (isOwningListInterfaceName(rt)) return rt;
+        if (isCollectionInterfaceName(rt)) return rt;  // #2615
         return nullptr;
     }
     if (!hasOwnedModifier(fs)) return nullptr;
@@ -20604,6 +20615,7 @@ const sema::TypeRef* Emitter::ownedCollectionFieldType(const sema::FieldSymbol* 
     // named IList/IOwningList keeps the existing class-instance path.
     if (isBorrowingListInterfaceName(rt)) return rt;
     if (isOwningListInterfaceName(rt)) return rt;
+    if (isCollectionInterfaceName(rt)) return rt;  // #2615
     return nullptr;
 }
 

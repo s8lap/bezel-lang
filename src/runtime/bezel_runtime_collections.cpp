@@ -92,15 +92,27 @@ extern "C" int32_t bz_obj_is_array(void* obj) {
     return bz_word0_is_array(obj) ? 1 : 0;
 }
 
+// #2615 (§36.7, §41.1, v0.387): the declared interface knows neither the backing
+// nor who owns the elements: an `ICollection<string>` can hold a `Set<string>`,
+// whose strings are the table's keys, and an `IReadOnlyCollection<C>` an
+// `OwningArray<C>`. The value's own record (#2608, #8533) decides, and
+// `dispose_elem`, which the static element type gives, serves a value without one.
+static void bz_llist_free_recorded(void* listp, void (*dispose_elem)(void*));
+static void bz_dict_free_recorded(void* dp);
+
 extern "C" void bz_runtime_dispose(void* p, void (*dispose_elem)(void*)) {
     if (!p) return;
-    if (bz_word0_is_array(p)) { bz_array_free(p, dispose_elem); return; }
+    if (bz_word0_is_array(p)) {
+        auto* recorded = ((bz_array_t*)p)->elem_disposer;
+        bz_array_free(p, recorded ? recorded : dispose_elem);
+        return;
+    }
     if (bz_word0_is(p, (void*)bz_llist_vtable)) {
-        bz_llist_free(p, dispose_elem);
+        bz_llist_free_recorded(p, dispose_elem);
         return;
     }
     if (bz_word0_is(p, (void*)bz_dict_vtable)) {
-        bz_dict_free(p, dispose_elem);
+        bz_dict_free_recorded(p);
         return;
     }
     // untagged — bounded leak (see header).
@@ -2911,6 +2923,17 @@ extern "C" void bz_dict_obj_dispose(void* dp) {
     bz_dict_mark_disposed(dp, d->dyn_value_disposer);
 }
 
+// `bz_runtime_dispose`'s table arm: the steps of the slot above, and the block. A
+// table without a record frees its buckets only.
+static void bz_dict_free_recorded(void* dp) {
+    auto* d = (bz_dict_t*)dp;
+    if (!d->disposed) {
+        if (d->dyn_string_keys) bz_set_string_keys_release(dp);
+        if (d->dyn_key_disposer) bz_set_coll_keys_dispose(dp, d->dyn_key_disposer);
+    }
+    bz_dict_free(dp, d->dyn_value_disposer);
+}
+
 // bz_dict_vtable's ToString slot: §8.5's default, the qualified type name —
 // the instantiation name stamped at construction, else the head alone (a
 // table the runtime produced), as bz_array_obj_tostring does.
@@ -4548,6 +4571,12 @@ extern "C" void bz_llist_obj_dispose(void* listp) {
     if (!l) return;
     bz_llist_release_contents(l, l->dyn_disposer);
     l->mod_count++;  // §29.12: a structural mutation, as Clear is
+}
+
+// `bz_runtime_dispose`'s list arm. A recorded list carries its type's name.
+static void bz_llist_free_recorded(void* listp, void (*dispose_elem)(void*)) {
+    auto* l = (bz_llist_t*)listp;
+    bz_llist_free(listp, l->type_name ? l->dyn_disposer : dispose_elem);
 }
 
 // bz_llist_vtable's ToString slot: §8.5's default, the qualified type name —

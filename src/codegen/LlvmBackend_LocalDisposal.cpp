@@ -12115,7 +12115,10 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
     // borrowed-element policy was applied instead of the owning one, and each
     // `new Box()` element leaked (400 allocations / 200 calls under ASan).
     // Use builtinTypeName which consults both astNode and importedName.
-    bool isOwning = common::isOwningPrefixedName(builtinTypeName(collTy));
+    const bool isOwning =
+        common::isOwningPrefixedName(builtinTypeName(collTy)) ||
+        builtinTypeName(collTy) == "IOwningCollection" ||
+        builtinTypeName(collTy) == "IOwningList";
     auto isStrElem = [&](const sema::TypeRef* el, bool owning) {
         if (!el || el->nullable) return false;
         ElementPolicy p = elementPolicyFor(el, owning);
@@ -12271,6 +12274,14 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
     if (!d.collectionElemDisposer &&
         isStrElemResolved(el, /*owning=*/false))
         d.collectionElemDisposer = stringElementReleaseThunk();
+    // §36.7 (v0.387) #2615: behind `ICollection<T>`, `IReadOnlyCollection<T>` and
+    // `IOwningCollection<T>` the kind of the collection is known at run time only.
+    // An `ICollection` of functions is an array or a list; a stack and a queue,
+    // whose slots do not count a function, implement the read-only interface alone.
+    d.collIfaceRuntimeKind = isCollectionInterfaceName(collTy);
+    if (!d.collectionElemDisposer && builtinTypeName(collTy) == "ICollection" &&
+        isFunctionElementSlotPaired(std::string_view("Array"), el))
+        d.collectionElemDisposer = functionElementReleaseThunk();
     return d;
 }
 

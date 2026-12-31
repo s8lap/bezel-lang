@@ -8631,6 +8631,17 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
     sema::Symbol* sym = ctx_.exprSymbol(target);
     auto* fs = dynamic_cast<sema::FieldSymbol*>(sym);
     const sema::TypeRef* collTy = fs ? ownedCollectionFieldType(fs) : nullptr;
+    // §38.3 #2615: the displaced value of an `ICollection<T>` field.
+    if (isCollectionInterfaceName(collTy)) {
+        llvm::AllocaInst* slot = allocCleanupSlot();
+        builder_.CreateStore(oldVal, slot);
+        emitDisposals({buildCollectionTempDisposal(slot, collTy)},
+                      /*isUnwind=*/false);
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+        builder_.CreateStore(newVal, fieldAddr);
+        return true;
+    }
 
     // §28.5/§28.11, #894: OwningDictionary<K,V> owns its V values (genericArgs[1]),
     // NOT its K keys (genericArgs[0]).  Free the OLD dict via bz_dict_free so that
