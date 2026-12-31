@@ -10065,8 +10065,13 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs,
     // "-x"` on a ctor parameter frees the caller's borrow — the #2696
     // use-after-free. Emitted right after bindParameters, in the entry block,
     // which dominates every assignment in the body.
+    // The `Object` slots that alias or hold a string, around the string walk as
+    // in emitFunctionBody (fix #7075).
+    collectObjectStringReleaseEligible(body);
+    objectStringReleaseEligibleFn_ = fn;
     collectStringReleaseEligible(body);
     stringReleaseEligibleFn_ = fn;
+    collectObjectStringReleaseEligible(body);
     retainAssignedStringParams(body, params);
     // fix #4068 / §28.3 / §28.9 / stdlib §5 (v0.295): the constructor body
     // was running ONLY the string-release eligibility walk — every other

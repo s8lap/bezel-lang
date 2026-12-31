@@ -168,6 +168,20 @@ const char* kObjectSlotReassignedToBox =
     "  var j := 0; var sink := 0; "
     "  while j < 100 do "
     "    var o: Object := new Object(); "
+    "    o := j; "
+    "    sink := sink + o.GetHashCode(); "
+    "    j := j + 1; "
+    "  end; "
+    "  return sink mod 256; "
+    "end Main; end C;";
+
+// The control: `=` compares, so the slot keeps its instance.
+const char* kObjectSlotComparedWithBox =
+    "module M; "
+    "class C public static method Main(): int "
+    "  var j := 0; var sink := 0; "
+    "  while j < 100 do "
+    "    var o: Object := new Object(); "
     "    o = j; "
     "    sink := sink + o.GetHashCode(); "
     "    j := j + 1; "
@@ -255,6 +269,18 @@ BEZEL_TEST(object_instance_reclaimed_5437,
 BEZEL_TEST(object_instance_reclaimed_5437,
            object_slot_reassigned_to_box_keeps_box_8_6) {
     JitResult r = runAotChecked(kObjectSlotReassignedToBox);
+    // #3733: a silent `return` here would report a clean PASS on a box whose
+    // ASan link is unavailable — green while asserting nothing about memory
+    // safety. Invert the branch so the skip is LOUD, then skip.
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    if (wasSkipped(r)) return;
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 86);
+}
+
+BEZEL_TEST(object_instance_reclaimed_5437,
+           object_slot_compared_with_box_keeps_its_instance) {
+    JitResult r = runAotChecked(kObjectSlotComparedWithBox);
     // #3733: a silent `return` here would report a clean PASS on a box whose
     // ASan link is unavailable — green while asserting nothing about memory
     // safety. Invert the branch so the skip is LOUD, then skip.

@@ -3350,6 +3350,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // leaves it false, so the scope end never releases a
                     // reference the slot does not hold.
                     if (newOstrKind == 1 && !ostrRetained) newOstrKind = 0;
+                    // A string minted by the right-hand side brings the slot's
+                    // reference with it (fix #7075).
+                    if (ostrState && isPlusOneStringProducer(as->value.get()))
+                        newOstrKind = 1;
                     if (ostrState && newOstrKind >= 0) {
                         llvm::Value* oldIsStr = builder_.CreateLoad(
                             llvm::Type::getInt1Ty(llvm_), ostrState,
@@ -3440,7 +3444,17 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // for them), so this sibling handles the Dictionary/Array/LinkedList
                     // case. Finds the registered Disposal entry in disposeStack_ and
                     // calls the appropriate bz_*_free. Same moved-from suppression.
-                    if (!as->lhsMovedFromAtStore)
+                    // #7075 (§38.3, v0.390): a loan in an `Object` or
+                    // interface local is not disposed, of whatever kind.
+                    const auto loanInObjectLocal = [&] {
+                        if (!as->lhsBorrowedAtStore) return false;
+                        const sema::Symbol* const sym =
+                            ctx_.exprSymbol(*as->target);
+                        return sym && ownedClassLocalSlotIsObjectTyped(
+                                          dynamic_cast<const ast::LocalDecl*>(
+                                              sym->decl));
+                    };
+                    if (!as->lhsMovedFromAtStore && !loanInObjectLocal())
                         disposeDisplacedCollectionLocal(as->target.get(), addr,
                                                       rhs);
                     // #914: a narrowed value-nullable RHS (sema proved non-null)

@@ -1350,6 +1350,7 @@ void bz_array_pop_at(void* arrp, int64_t idx, void* out, int64_t elem_size) {
 // calloc-zeroed NULL in place. Idempotent and null-safe.
 void bz_array_set_elem_disposer(void* arrp, void (*dispose_elem)(void*)) {
     if (!arrp) return;
+    if (bz_array_is_canonical_empty(arrp)) return;  // shared: never stamped
     ((bz_array_t*)arrp)->elem_disposer = dispose_elem;
 }
 

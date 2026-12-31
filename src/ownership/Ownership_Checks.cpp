@@ -24872,6 +24872,8 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
         const LocalOwnership& o = it->second;
         st.takenByInlineLiteral =
             st.takenByInlineLiteral && o.takenByInlineLiteral;  // #11478
+        st.storedBuiltinOwnedCall =
+            st.storedBuiltinOwnedCall && o.storedBuiltinOwnedCall;  // #7075
         // §28.2 (v0.357) holder rule, #7435 / #7441: "every value in the
         // holder's source set (K2.2) has been so disposed ON EVERY PATH to the
         // use". The two incoming paths must agree on WHAT the holder borrows
@@ -30830,6 +30832,13 @@ bool MethodOwnership::isUnassignedHeapCollectionLiteralLocal(
 // exactly this predicate being asked (and answered) in the classification
 // call but never asked again at the consume-tracking call, so a second
 // owned-field / owning-slot store of the SAME local sailed through unmarked.
+bool MethodOwnership::isBuiltinOwnedCallValue(const ast::Expr* value) {
+    const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+    return call && (common::isBuiltinOwnedMaterializerCall(*call, ctx_) ||
+                    common::isBuiltinOwnedStaticFactoryCall(*call, ctx_) ||
+                    common::isBuiltinOwnedTransferCall(*call, ctx_));
+}
+
 bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id) {
     auto* st = lookupStateFor(id);
     if (!st || st->state != OwnershipState::Borrowed) return false;
@@ -30874,9 +30883,45 @@ bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id
     // disposal, since `producerState` still reports Borrowed for these).
     // `producerState` classifies an owned transfer (`TakeCurrent()`, §29.1)
     // only at a class or interface element, so one of a collection is here.
-    return common::isBuiltinOwnedMaterializerCall(*mce, ctx_) ||
-           common::isBuiltinOwnedStaticFactoryCall(*mce, ctx_) ||
-           common::isBuiltinOwnedTransferCall(*mce, ctx_);
+    return isBuiltinOwnedCallValue(mce);
+}
+
+bool MethodOwnership::yieldsBuiltinOwnedCall(const ast::Expr* value) {
+    if (!value) return false;
+    value = lookThroughForceUnwrap(value);
+    const std::vector<const ast::Expr*> arms = joinArms(*value);
+    if (arms.empty()) {
+        // `isBuiltinOwnedTransferCall` knows `Deserialize` by its name alone. A
+        // method, or a field or property of a function type, of that name is not
+        // the library's: its own type says what it returns (§36.4).
+        const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+        const sema::Symbol* callee =
+            call && call->callee ? ctx_.exprSymbol(*call->callee) : nullptr;
+        return !dynamic_cast<const sema::MethodSymbol*>(callee) &&
+               !dynamic_cast<const sema::FieldSymbol*>(callee) &&
+               !dynamic_cast<const sema::PropertySymbol*>(callee) &&
+               isBuiltinOwnedCallValue(value);
+    }
+    // As `joinOwnership`: a `null` or `throw` arm absorbs (K7.5).
+    bool any = false;
+    for (const ast::Expr* arm : arms) {
+        if (arm && (startsNull(*arm) || dynamic_cast<const ast::ThrowExpr*>(arm)))
+            continue;
+        if (!yieldsBuiltinOwnedCall(arm)) return false;
+        any = true;
+    }
+    return any;
+}
+
+bool MethodOwnership::holdsBuiltinOwnedCallResult(const LocalOwnership& st) {
+    if (st.state != OwnershipState::Borrowed || st.holdsLoan ||
+        !st.storedBuiltinOwnedCall)
+        return false;
+    // The store that the state names is one of them too.
+    if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(st.obligationOrigin))
+        return yieldsBuiltinOwnedCall(ld->initializer.get());
+    const auto* as = dynamic_cast<const ast::AssignmentStmt*>(st.obligationOrigin);
+    return as && as->op == ":=" && yieldsBuiltinOwnedCall(as->value.get());
 }
 
 bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {

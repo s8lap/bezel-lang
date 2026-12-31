@@ -2334,6 +2334,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         llvm::AllocaInst* state = nullptr;
         if (reassigned) {
             state = entryAlloca(llvm::Type::getInt1Ty(llvm_));
+            if (smStateStruct_) keepSlotInFrame(state);
             // Initializer is a string-typed identifier — the slot is a string.
             builder_.CreateStore(builder_.getInt1(true), state);
         }
@@ -2361,7 +2362,10 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         objectStringLateLocals_.count(static_cast<const void*>(declNode)) &&
         !disposeStack_.empty()) {
         llvm::AllocaInst* state = entryAlloca(llvm::Type::getInt1Ty(llvm_));
-        builder_.CreateStore(builder_.getInt1(false), state);
+        if (smStateStruct_) keepSlotInFrame(state);
+        // A string minted for the slot is the slot's from the start.
+        builder_.CreateStore(
+            builder_.getInt1(v && isPlusOneStringProducer(init)), state);
         if (objectStringReleaseEligible_.count(
                 static_cast<const void*>(declNode))) {
             Disposal d{slot, nullptr};
@@ -5088,7 +5092,13 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     // that lift is what keeps a §29.2-minted ITERATOR-FORMAT wrapper frame
     // disposable — the frame is a FRESH allocation this declaration alone
     // holds, and the borrow pin is about the SOURCE, not about the frame.
-    if (!pinned && usingVarRhsIsPlainParameterBorrow(ld)) pinned = true;
+    // A value or string parameter lends nothing: an `Object` local that starts
+    // with its box owns the instance a later store leaves in it (fix #7075,
+    // §36.3 *Adoption*, v0.390).
+    if (!pinned && usingVarRhsIsPlainParameterBorrow(ld) &&
+        !(ld->autoDropAtScopeEnd && ownedClassLocalSlotIsObjectTyped(ld) &&
+          adoptedObjectSafeStoreSource(ld->initializer.get())))
+        pinned = true;
     // fix #6194 / §30.11 / §28.10 (v0.345): a `using var` (or `await using
     // var`) over a STORED-TASK SOURCE's `Task` property is a §28.10
     // BORROW-PIN. §30.11: "The **source owns the task object** its `Task`
@@ -6959,6 +6969,34 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
         attachOwningTaskResultDisposer(d, tt);
         disposeStack_.back().push_back(d);
         return;
+    }
+    // fix #7075 (§38.3, v0.390): a store may leave any value in an `Object` or
+    // interface local that starts with a collection or a `StringBuilder`. The
+    // entries below free a value of the initializer's type without asking, so
+    // they are for a local that provably still holds its initializer. Whether
+    // the ownership pass drops the local at its scope end or only on some
+    // paths (a `move` on another, an async body) does not change what the slot
+    // may hold. `boxForTarget` has told the header of a borrowing array what
+    // its element type knew (§41.1).
+    if (ownedClassLocalSlotIsObjectTyped(ld) &&
+        !opaqueLocalProvablyUnwritten(ld)) {
+        const auto startsWithBuilder = [&] {
+            const ast::Expr* const init = ld->initializer.get();
+            if (!init) return false;
+            if (const auto* made = dynamic_cast<const ast::NewExpr*>(init);
+                made && newExprBuiltinHead(made) == "StringBuilder")
+                return true;
+            const sema::TypeRef* const rt = ctx_.exprType(*init);
+            return rt && rt->kind == sema::TypeRef::Kind::Named &&
+                   !rt->declaration && rt->headName() == "StringBuilder";
+        };
+        if (collectionTypeOfLocal(ld) || dictTypeOfLocal(ld) ||
+            linkedListTypeOfLocal(ld) || startsWithBuilder()) {
+            Disposal d{it->second, nullptr};
+            d.objectSlotDispose = true;
+            disposeStack_.back().push_back(d);
+            return;
+        }
     }
     // #362 / stdlib §4.5: a `using var` bound to a heap collection
     // (Array<T>/OwningArray<T>/Dictionary/Set/…). These are builtins with no

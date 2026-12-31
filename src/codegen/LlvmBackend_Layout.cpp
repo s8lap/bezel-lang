@@ -6954,6 +6954,27 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
         declTy = concreteTarget;
     }
     const sema::TypeRef* srcTy = ctx_.exprType(*init);
+    // fix #7075 (§41.1, §38.3, v0.390): a borrowing array that holds a
+    // reference per element (an `Array<string>`, an array of function values)
+    // gives each back at its disposal, and only its static type says so. That
+    // type ends here, at an `Object` or interface location, so the header takes
+    // the record that the array's `Dispose` slot reads; a list and a table have
+    // theirs from `stampErasedDisposalRecord`. A typed free hands its own
+    // element release over and does not read the record.
+    if (v && v->getType()->isPointerTy() && isCollectionTypeName(srcTy) &&
+        !common::isOwningPrefixedName(builtinTypeName(srcTy))) {
+        const Disposal typed = buildCollectionTempDisposal(nullptr, srcTy);
+        llvm::Value* release = typed.collectionElemDisposer;
+        if (!release && !srcTy->genericArgs.empty() &&
+            isFunctionElementSlotPaired(srcTy, srcTy->genericArgs[0]))
+            release = functionElementReleaseThunk();
+        if (typed.collection && release)
+            builder_.CreateCall(
+                runtime_.declare("bz_array_set_elem_disposer",
+                                 llvm::Type::getVoidTy(llvm_),
+                                 {ptrTy(), ptrTy()}),
+                {v, release});
+    }
     // fix #6320 (§8.6 / §9.4 / §35.1, v0.338): sema leaves a record/choice
     // `this` untyped (see lowerWith), so its source type is the receiver's
     // own. `v` is the loaded receiver value (lowerExpr), boxed like any other

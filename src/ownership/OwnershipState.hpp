@@ -210,6 +210,12 @@ struct LocalOwnership {
     // is unknown and is treated as before. Set at every store, OR at a join:
     // one path with a loan is a store of a borrow.
     bool holdsLoan = false;
+    // #7075 (§36.3, v0.390): true when, on every path to here, the value
+    // stored in this local last is the owned result of a standard-library
+    // call (`xs.ToArray()`), for which `producerState` leaves the Borrowed
+    // state too. Set at every store, AND at a join: such a local holds no
+    // loan (`MethodOwnership::holdsBuiltinOwnedCallResult`).
+    bool storedBuiltinOwnedCall = false;
     // For Owned: a back-pointer to the AST node where the obligation
     // was created (the `:= EXPR` site), used for diagnostic notes.
     const ast::Node* obligationOrigin = nullptr;

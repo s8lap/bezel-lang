@@ -2376,8 +2376,12 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // Disposals on the throw edge — and a SUSPEND returns from resume
         // without touching disposeStack_, so a suspended local is released once,
         // by the activation that finally completes. // per §28.9, §30.2
+        // The `Object` slots that hold a string, as in emitFunctionBody (#7075).
+        collectObjectStringReleaseEligible(*ci.stmts);
+        objectStringReleaseEligibleFn_ = resumeFn;
         collectStringReleaseEligible(*ci.stmts);
         stringReleaseEligibleFn_ = resumeFn;
+        collectObjectStringReleaseEligible(*ci.stmts);
         // §30.9 / §31.2 (#438): start with no pending handler-context spill slots;
         // lowerTry registers them as it lowers any in-handler await.
         asyncHandlerSpillSlots_.clear();
@@ -3283,8 +3287,12 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         // without touching disposeStack_, so a local live across an `await` is
         // released once, by the activation that completes. // per §28.9, §30.2
         if (!lam.exprBody) {
+            // The `Object` slots that hold a string, as in emitFunctionBody (#7075).
+            collectObjectStringReleaseEligible(lam.stmts);
+            objectStringReleaseEligibleFn_ = resumeFn;
             collectStringReleaseEligible(lam.stmts);
             stringReleaseEligibleFn_ = resumeFn;
+            collectObjectStringReleaseEligible(lam.stmts);
             // fix #2696 / §28.1 / §28.9: CO-GATE the parameter retain with the
             // parameter release the pin just enabled (see lowerLambda's mirror
             // and emitAsyncMethod's). The retains themselves are emitted where the
@@ -4612,8 +4620,12 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // is covered by the yield handler's smIterCleanupAtState_ snapshot
         // (issue 3579), which the async Dispose replays with the frame locals
         // restored. // per §29.7, §30.7
+        // The `Object` slots that hold a string, as in emitFunctionBody (#7075).
+        collectObjectStringReleaseEligible(*ci.stmts);
+        objectStringReleaseEligibleFn_ = resumeFn;
         collectStringReleaseEligible(*ci.stmts);
         stringReleaseEligibleFn_ = resumeFn;
+        collectObjectStringReleaseEligible(*ci.stmts);
         // narrow #3553 / #422 / §27.5 / §28.9 / §30.7: one more member of the
         // "re-establish this pass for the resume fn" family the async-ITERATOR
         // body was missing. A `var` CLOSURE local in the body — `var f :=
@@ -5525,6 +5537,26 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             if (lit == locals_.end()) continue;
                             Disposal d = ac.disposal;
                             d.slot = lit->second;
+                            // The bit that says whether the slot holds a
+                            // string lives in the spill area (fix #7075).
+                            if (auto bit = smSpillSlotField_.find(
+                                    d.objectStringReleaseState);
+                                d.objectStringReleaseState) {
+                                if (bit == smSpillSlotField_.end()) continue;
+                                llvm::Type* i1 = builder_.getInt1Ty();
+                                llvm::Value* area = builder_.CreateLoad(
+                                    ptrTy(),
+                                    builder_.CreateStructGEP(
+                                        stateStructTy, self, SPILL_PTR_FIELD),
+                                    "objstr.area");
+                                d.objectStringReleaseState = entryAlloca(i1);
+                                builder_.CreateStore(
+                                    builder_.CreateLoad(
+                                        i1, builder_.CreateStructGEP(
+                                                bit->second.first, area,
+                                                bit->second.second)),
+                                    d.objectStringReleaseState);
+                            }
                             std::vector<Disposal> one{d};
                             emitDisposals(one);
                         } else if (ac.kind == IterCleanup::Kind::EnumFrame) {

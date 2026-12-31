@@ -2759,8 +2759,12 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // sentinel (-2) so a later MoveNext cannot resume past the yield, and a
         // run-to-exhaustion iterator parks at -1, whose switch default runs no
         // cleanup. So still exactly once on either exit. // per §29.7, §28.10
+        // The `Object` slots that hold a string, as in emitFunctionBody (#7075).
+        collectObjectStringReleaseEligible(*ci.stmts);
+        objectStringReleaseEligibleFn_ = moveNextFn;
         collectStringReleaseEligible(*ci.stmts);
         stringReleaseEligibleFn_ = moveNextFn;
+        collectObjectStringReleaseEligible(*ci.stmts);
         // fix #3500 (§27.5 / §28.9 / §29.3, v0.283): the FOURTH re-establishment
         // in this block, and the last of the scope-end reclaim families that was
         // still missing — the §27.5 CLOSURE-local release and the CAPTURE-CELL
@@ -3701,6 +3705,26 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             if (lit == locals_.end()) continue;  // not restored
                             Disposal d = ac.disposal;
                             d.slot = lit->second;
+                            // The bit that says whether the slot holds a
+                            // string lives in the spill area (fix #7075).
+                            if (auto bit = smSpillSlotField_.find(
+                                    d.objectStringReleaseState);
+                                d.objectStringReleaseState) {
+                                if (bit == smSpillSlotField_.end()) continue;
+                                llvm::Type* i1 = builder_.getInt1Ty();
+                                llvm::Value* area = builder_.CreateLoad(
+                                    ptrTy(),
+                                    builder_.CreateStructGEP(
+                                        stateStructTy, self, SPILL_PTR_FIELD),
+                                    "objstr.area");
+                                d.objectStringReleaseState = entryAlloca(i1);
+                                builder_.CreateStore(
+                                    builder_.CreateLoad(
+                                        i1, builder_.CreateStructGEP(
+                                                bit->second.first, area,
+                                                bit->second.second)),
+                                    d.objectStringReleaseState);
+                            }
                             std::vector<Disposal> one{d};
                             emitDisposals(one);
                         } else if (ac.kind == IterCleanup::Kind::EnumFrame) {

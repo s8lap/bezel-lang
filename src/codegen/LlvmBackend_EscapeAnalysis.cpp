@@ -21433,7 +21433,21 @@ void Emitter::collectStringReleaseEligible(
         };
         for (auto& s : body) pre(s.get());
     }
+    // The locals a store leaves with anything but a new string.
+    std::unordered_set<const ast::LocalDecl*> otherValueStored;
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (const auto* store = dynamic_cast<const ast::AssignmentStmt*>(s))
+            if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+                    store->target.get()))
+                if (const auto* local = dynamic_cast<sema::LocalSymbol*>(
+                        ctx_.exprSymbol(*name)))
+                    if (const auto* ld =
+                            // LOCALDECL-ONLY: a §21.1 `const` is no store target.
+                            dynamic_cast<const ast::LocalDecl*>(local->decl)) {
+                        reassignedOpaqueLocals_.insert(ld);
+                        if (!isPlusOneStringProducer(store->value.get()))
+                            otherValueStored.insert(ld);
+                    }
         if (!s) return;
         {
             // fix #3416: LocalDecl OR §21.1 LocalConstDecl, decoded once.
@@ -22077,6 +22091,16 @@ void Emitter::collectStringReleaseEligible(
         w.ctorRecordBorrowDecl = &ctorRecordBorrowDecl_;  // fix #5855
         const StringEscapeWalker proto = w;  // fix #9712: pre-walk state
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
+        // fix #7075 (§8.6, §37.8, v0.390): a store may leave a box, a class
+        // instance or another owner's string in an `Object` or interface local,
+        // and this release does not ask. A body that collects
+        // objectStringLateLocals_ keeps a bit for such a local.
+        // LOCALDECL-ONLY: a §21.1 `const` is no store target.
+        const auto* const local = dynamic_cast<const ast::LocalDecl*>(ld);
+        if (local && ownedClassLocalSlotIsObjectTyped(local) &&
+            (otherValueStored.count(local) ||
+             objectStringLateLocals_.count(static_cast<const void*>(local))))
+            continue;
         if (!w.escaped || returnedOnlyUnderBranch(ld, proto))
             stringReleaseEligible_.insert(static_cast<const void*>(ld));
     }
@@ -29979,6 +30003,8 @@ int Emitter::boxLocalAssignmentSourceKind(const ast::Expr* valueExpr) {
         isUserMethodBoxReturnCall(valueExpr) ||
         isUserPropertyBoxRead(valueExpr))
         return 1;
+    // fix #7075 (§8.1, §8.6): `new Object()` is a class instance, never a box.
+    if (dynamic_cast<const ast::NewExpr*>(valueExpr)) return 0;
     if (isObjectOrInterfaceTarget(srcTy)) return -1;
     return 0;
 }
@@ -32174,7 +32200,13 @@ void Emitter::collectObjectStringReleaseEligible(
                         const bool strSrc =
                             as->op == ":=" &&
                             isObjectStringSource(as->value.get()) == 1;
-                        if (strSrc && pendingLate.erase(tld)) {
+                        // A new string on either side comes with the slot's
+                        // reference (#7075).
+                        const bool newString =
+                            as->op == ":=" &&
+                            (isPlusOneStringProducer(as->value.get()) ||
+                             isPlusOneStringProducer(tld->initializer.get()));
+                        if ((strSrc || newString) && pendingLate.erase(tld)) {
                             candidates.push_back(tld);
                             objectStringBorrowAll_.insert(
                                 static_cast<const void*>(tld));

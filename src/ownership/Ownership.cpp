@@ -2367,6 +2367,8 @@ bool sameState(const BlockState& a, const BlockState& b) {
         if (la.holdsLoan != it->second.holdsLoan) return false;
         if (la.takenByInlineLiteral != it->second.takenByInlineLiteral)
             return false;  // #11478
+        if (la.storedBuiltinOwnedCall != it->second.storedBuiltinOwnedCall)
+            return false;  // #7075
         // §28.2 (#7435): the holder facts DO feed a later decision (the use
         // check), and a "not disposed" arriving round a back edge can need a
         // pass more than the states do — so they take part in convergence.
@@ -8018,6 +8020,25 @@ ValueOwnership MethodOwnership::joinOwnership(
     return meet.value_or(ValueOwnership::Unknown);
 }
 
+// The arms of the `if`, `case` and `??` rows of §36.4; empty for any other
+// form. An arm that is not an expression is null.
+std::vector<const ast::Expr*> MethodOwnership::joinArms(const ast::Expr& value) {
+    std::vector<const ast::Expr*> arms;
+    if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&value)) {
+        arms = {cond->thenValue.get(), cond->elseValue.get()};
+    } else if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(&value)) {
+        for (const ast::CaseArm& arm : sel->arms)
+            arms.push_back(arm.bodyKind == ast::CaseArmBodyKind::Expression
+                               ? arm.exprBody.get()
+                               : nullptr);
+    } else if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(&value);
+               bin && bin->op == "??" && !ctx_.exprSymbol(value)) {
+        // With a symbol it is a user-defined `operator ??`, a call.
+        arms = {bin->left.get(), bin->right.get()};
+    }
+    return arms;
+}
+
 // See the header. Every Borrowed answer below rests on a row of §36.4; a form
 // without one is Unknown, never a borrow.
 ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
@@ -8032,19 +8053,7 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
                    ? ValueOwnership::Owned
                    : ValueOwnership::Unknown;
     };
-    std::vector<const ast::Expr*> arms;
-    if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&value)) {
-        arms = {cond->thenValue.get(), cond->elseValue.get()};
-    } else if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(&value)) {
-        for (const ast::CaseArm& arm : sel->arms)
-            arms.push_back(arm.bodyKind == ast::CaseArmBodyKind::Expression
-                               ? arm.exprBody.get()
-                               : nullptr);
-    } else if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(&value);
-               bin && bin->op == "??" && !symbol) {
-        // With a symbol it is a user-defined `operator ??`, a call.
-        arms = {bin->left.get(), bin->right.get()};
-    }
+    const std::vector<const ast::Expr*> arms = joinArms(value);
     if (!arms.empty()) {
         const ValueOwnership meet = joinOwnership(arms);
         return meet == ValueOwnership::Unknown ? producer() : meet;
@@ -8298,6 +8307,8 @@ void MethodOwnership::adoptStoredValue(LocalOwnership& local,
     local.takenByInlineLiteral = false;  // #11478
     local.holdsLoan = local.state == OwnershipState::Borrowed &&
                       storeLeavesLoan(value);
+    local.storedBuiltinOwnedCall = local.state == OwnershipState::Borrowed &&
+                                   yieldsBuiltinOwnedCall(&value);  // #7075
 }
 
 void MethodOwnership::checkOwningYieldOperand(const ast::Expr& value) {
@@ -14085,7 +14096,12 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // await-spent / explicitly-disposed (those are Owned-state
             // markers), so the plain state test is the whole predicate.
             // Final emit pass only, like the flags above.
-            if (recordOwnedAtStore && st.state == OwnershipState::Borrowed)
+            //
+            // #7075 (§36.3, v0.390): the state is also Borrowed for a local that
+            // holds the owned result of a standard-library call
+            // (`xs.ToArray()`). That value is no loan.
+            if (recordOwnedAtStore && st.state == OwnershipState::Borrowed &&
+                !holdsBuiltinOwnedCallResult(st))
                 const_cast<ast::AssignmentStmt&>(as).lhsBorrowedAtStore = true;
             adoptStoredValue(st, *as.value);
             if (recordOwnedAtStore && st.state == OwnershipState::Owned)

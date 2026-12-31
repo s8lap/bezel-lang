@@ -4307,15 +4307,15 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
 //      vtable → NOTHING is disposed (§28.9: a function value is
 //      runtime-managed).
 //   3. `bz_obj_is_tagged_builtin(obj)` — 1 iff word 0 is one of the
-//      runtime-owned built-in vtables (#6776's tags): the array-backed ones
-//      (`bz_array_vtable` / `bz_sb_vtable`) or the Mutex /
-//      CancellationTokenSource handles. An array backing is a §15.2 heap-array
-//      CLASS, so it carries the obligation and goes through the CLASS
-//      PROTOCOL below (its vtable slot 2 is the runtime's own array Dispose,
-//      `bz_array_obj_dispose` — the header-consulting element disposer — and
-//      the reclaim frees the header). A Mutex / CTS handle is left to its own
-//      release rule (a bounded leak, never a wild free: their structs are 32
-//      bytes, too small for the kind-tag probe `bz_runtime_dispose` reads).
+//      runtime-owned built-in vtables (#6776's tags): a collection's
+//      (`bz_array_vtable` / `bz_sb_vtable` / `bz_dict_vtable` /
+//      `bz_llist_vtable`) or a Mutex / CancellationTokenSource handle's. A
+//      collection is a CLASS (§15.2), so it carries the obligation and goes
+//      through the CLASS PROTOCOL below (its vtable slot 2 is the runtime's
+//      own Dispose — the header-consulting element disposer — and the reclaim
+//      frees the header). `bz_runtime_kind` tells it apart. A Mutex / CTS
+//      handle is left to its own release rule (a bounded leak, never a wild
+//      free).
 //   4. Otherwise word 0 IS a class / box vtable. The vtable's Dispose SLOT
 //      decides: a §8.6 box's slot 2 is the shared no-op `bz$exDispose`
 //      (every box vtable — record / enum / primitive / span / inline-array —
@@ -4366,18 +4366,18 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
         builder_.CreateICmpNE(isTagged, builder_.getInt32(0)),
         taggedBB, disposeBB);
     builder_.SetInsertPoint(taggedBB);
-    // A tagged built-in: the ARRAY-BACKED one (a §15.2 heap-array class)
-    // carries the obligation and takes the class protocol; a Mutex /
-    // CancellationTokenSource handle does NOT — its vtable Dispose slot
-    // (`bz_mutex_obj_dispose` / `bz_cts_obj_dispose`) frees the handle
-    // ITSELF, so a Dispose-then-reclaim discharge would free it twice. It is
-    // left to its own release rule: a bounded leak, never a double free.
-    auto* isArrFn = runtime_.declare("bz_obj_is_array", i32(), {ptrTy()});
-    llvm::Value* isArr = builder_.CreateCall(
-        isArrFn, {obj}, "objslot.isarr");
+    // A tagged built-in: a COLLECTION (§15.2) carries the obligation and takes
+    // the class protocol, whose Dispose runs the element disposer that the
+    // collection recorded at its construction (#7075: a hash table and a linked
+    // list too). A Mutex / CancellationTokenSource handle does NOT: its vtable
+    // Dispose slot (`bz_mutex_obj_dispose` / `bz_cts_obj_dispose`) frees the
+    // handle ITSELF, so a Dispose-then-reclaim discharge would free it twice.
+    // It is left to its own release rule: a bounded leak, never a double free.
+    llvm::Value* kind = builder_.CreateCall(
+        runtime_.declare("bz_runtime_kind", i64(), {ptrTy()}), {obj},
+        "objslot.kind");
     builder_.CreateCondBr(
-        builder_.CreateICmpNE(isArr, builder_.getInt32(0)),
-        disposeBB, contBB);
+        builder_.CreateICmpNE(kind, builder_.getInt64(0)), disposeBB, contBB);
     builder_.SetInsertPoint(disposeBB);
     // (4) the CLASS PROTOCOL: the vtable's own Dispose (slot 2 — the
     // class's idempotent Dispose, §28.4) and then the reclaim. For a §8.6
@@ -9863,10 +9863,14 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
         auto* contBB = llvm::BasicBlock::Create(llvm_, "reassign.cont", currentFn_);
         builder_.CreateCondBr(doDispose, dispBB, contBB);
         builder_.SetInsertPoint(dispBB);
-        if (objectTypedSlot)
+        if (objectTypedSlot) {
             emitObjectSlotDisposal(old);
-        else
+            // #7075: disposeDisplacedCollectionLocal runs after this and reads
+            // the slot; it finds nothing left to dispose.
+            builder_.CreateStore(nullp, addr);
+        } else {
             emitDisposeAndReclaim(old);
+        }
         builder_.CreateBr(contBB);
         builder_.SetInsertPoint(contBB);
     };
@@ -10703,6 +10707,33 @@ void Emitter::disposeDisplacedCollectionLocal(const ast::Expr* target,
         }
     }
     if (!entry) return;  // no registered disposal entry (e.g. borrow-typed local)
+    // #7075 (§38.3, v0.390): the displaced value of an `Object` or interface
+    // local may be of any kind. disposeDisplacedOwnedClassLocal has disposed it
+    // and cleared the slot where the ownership pass calls the local owned at
+    // this store. That pass keeps no state for a store in a lambda body or an
+    // accessor: there the local still owns the collection that it began with
+    // (it has a scope-end entry, so it is no loan), and the run-time kind says
+    // whether that is what the slot holds. A box, a string or an instance
+    // there is not touched.
+    if (ownedClassLocalSlotIsObjectTyped(ld)) {
+        llvm::Value* old = builder_.CreateLoad(ptrTy(), addr, "objcoll.old");
+        llvm::Value* kind = builder_.CreateCall(
+            runtime_.declare("bz_runtime_kind", i64(), {ptrTy()}), {old},
+            "objcoll.kind");
+        llvm::Value* dispose =
+            builder_.CreateICmpNE(kind, builder_.getInt64(0), "objcoll.is");
+        if (newVal && newVal->getType()->isPointerTy())
+            dispose = builder_.CreateAnd(
+                dispose, builder_.CreateICmpNE(old, newVal, "objcoll.diff"));
+        auto* doBB = llvm::BasicBlock::Create(llvm_, "objcoll.dispose", currentFn_);
+        auto* contBB = llvm::BasicBlock::Create(llvm_, "objcoll.cont", currentFn_);
+        builder_.CreateCondBr(dispose, doBB, contBB);
+        builder_.SetInsertPoint(doBB);
+        emitObjectSlotDisposal(old);
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+        return;
+    }
     // fix-forward #6776 (§28.7 / stdlib §4.10 / §4.18, v0.340): the REGISTERED
     // entry's kind decides the free, not the local's head name. A `Set<T>` or
     // `SortedSet<T>` whose element is generic-dict-eligible is bz_dict_t*-backed
@@ -16948,11 +16979,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             llvm::Value* obj = builder_.CreateLoad(ptrTy(), addr);
             llvm::Value* isNull = builder_.CreateICmpEQ(
                 obj, llvm::ConstantPointerNull::get(ptrTy()));
-            if (it->cls) {
-                if (llvm::Value* held =
-                        objectSlotHeldByRuntimeRelease(it->slot, &scope))
-                    isNull = builder_.CreateOr(isNull, held, "objslot.skip");
-            }
+            if (llvm::Value* held =
+                    objectSlotHeldByRuntimeRelease(it->slot, &scope))
+                isNull = builder_.CreateOr(isNull, held, "objslot.skip");
             auto* dispBB = llvm::BasicBlock::Create(llvm_, "objslot.dispose",
                                                     currentFn_);
             auto* contBB = llvm::BasicBlock::Create(llvm_, "objslot.cont2",

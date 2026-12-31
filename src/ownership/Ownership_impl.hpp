@@ -2829,6 +2829,7 @@ private:
     // itself owns its value is `states_`' answer, not this one's.
     ValueOwnership valueOwnership(const ast::Expr& e);
     ValueOwnership joinOwnership(const std::vector<const ast::Expr*>& arms);
+    std::vector<const ast::Expr*> joinArms(const ast::Expr& value);
 
     // §36.3: what the binding that `id` names holds; the answer
     // `valueOwnership` leaves to the state. Owned: an Owned-state local, an
@@ -7868,6 +7869,17 @@ private:
     // exactly ONE disposer (the `owned` sink) and admitting the transfer
     // cannot double-free. // per §21.1, §28.3, §28.5, §28.11, stdlib §5/§4.4/§9.6, #4042, #4057, #5284
     bool isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id);
+    // The three families of calls named above.
+    bool isBuiltinOwnedCallValue(const ast::Expr* value);
+    // `value` is such a call, seen through `!`, or an `if`, `case` or `??`
+    // expression whose arms all are (`joinArms`), a `null` or `throw` arm
+    // aside.
+    bool yieldsBuiltinOwnedCall(const ast::Expr* value);
+    // #7075 (§36.3, v0.390): the same question about the value that the last
+    // store left in a local on every path: its initializer, or the value of
+    // an assignment (`LocalOwnership::storedBuiltinOwnedCall`). Such a local
+    // holds no loan, whatever its Borrowed state suggests.
+    bool holdsBuiltinOwnedCallResult(const LocalOwnership& st);
 
     // fix #5278 (§15.4, §28.3 Producers table, K3.13): true when `e` (after
     // peeling a leading `move` / bare `!`) is a bare read of a LOCAL declared
