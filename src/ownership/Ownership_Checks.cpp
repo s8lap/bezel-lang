@@ -26122,9 +26122,16 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         const bool stores = as->value && !argHoldsNoBorrow(*as->value) &&
                             !dynamic_cast<const sema::LocalSymbol*>(named) &&
                             !dynamic_cast<const sema::ParameterSymbol*>(named);
-        if (stores) ++borrowStoreDepth_;
+        // `d[k] := x` on a borrowing collection freezes nothing more than `d.Add(k, x)`
+        // does (§41.1).
+        const auto* const slot = dynamic_cast<const ast::IndexExpr*>(as->target.get());
+        const bool adds = slot && slot->target &&
+                          isBorrowingFamilyCollectionHead(
+                              builtinCollectionHead(ctx_.exprType(*slot->target)));
+        unsigned& depth = adds ? borrowGivenDepth_ : borrowStoreDepth_;
+        if (stores) ++depth;
         if (as->value) recordBorrowUseStatementExpr(*as->value, named);
-        if (stores) --borrowStoreDepth_;
+        if (stores) --depth;
         // fix #5847 (§9.7, v0.334): the indexer-set sink
         // (`spans[0] := buf.AsSpan();`) contributes to its collection local's
         // one source set. Runs BEFORE the plain-rebind arm below so the

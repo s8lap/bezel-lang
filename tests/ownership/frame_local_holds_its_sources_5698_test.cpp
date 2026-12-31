@@ -227,3 +227,28 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, element_kept_after_the_loop_is_re
                    "cannot consume `l` here"),
         std::string{});
 }
+
+// §41.1: "A store freezes nothing. The holder may still be consumed or reassigned while the
+// collection keeps the borrow", and `d[k] := x` is a store as `d.Add(k, x)` is.
+BEZEL_TEST(frame_local_holds_its_sources_5698, indexed_store_freezes_nothing_spec_41_1) {
+    const std::string page = "var page := new OwningArray<R>(); page.Add(new R(1)); ";
+    const std::string anew = " page := new OwningArray<R>(); page.Add(new R(2)); end;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"dictionary",
+                    program(page + "for var i in 0..<3 do var t := new Dictionary<int, R>(); for "
+                            "var x in page do t[x.N] := x; end; Console.WriteLine(t.Count);" +
+                            anew),
+                    "1\n1\n1\n"},
+                   {"array",
+                    program(page + "for var i in 0..<3 do var t: Array<R?> := [null]; for var x "
+                            "in page do t[0] := x; end; Console.WriteLine(t.Count);" + anew),
+                    "1\n1\n1\n"}}),
+        std::string{});
+    BEZEL_EXPECT_EQ(
+        notRefused({{"inline array",
+                     program(page + "var a: [2]R? := [null, null]; for var i in 0..<3 do if a[0] "
+                             "<> null then Console.WriteLine(a[0]!.N); end; for var y in page do "
+                             "a[0] := y; end;" + anew)}},
+                   "cannot consume `page` here"),
+        std::string{});
+}
