@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 41.1
 //! title: the keys of a fresh dictionary may be kept where the key class has a destructor
-//! rule: What a copy takes from a borrowing-family temporary otherwise is sourced where its
+//! rule: Otherwise, what is read from a borrowing-family temporary is sourced where its
 //!   elements came from.
 //! cites: 41.1, 15.4
 //! expect: run

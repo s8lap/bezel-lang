@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.4
 //! title: a literal that is a constructor argument may borrow from a temporary
-//! rule: and so is a constructor call with such an argument
+//! rule: and so is a call of a class's constructor with such an argument
 //! cites: 15.4, 41.1
 //! expect: run
 //! output: disposed 3

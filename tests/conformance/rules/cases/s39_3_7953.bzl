@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 39.3
 //! title: a field that was disposed on one path is still not null
-//! rule: The disposal does not empty the field, so the test would not tell that the value was
-//!   disposed.
+//! rule: The disposal does not empty the field, so a null test would not tell that the value
+//!   was disposed.
 //! cites: 39.3, 37.1
 //! expect: run
 //! output: disposed 1
