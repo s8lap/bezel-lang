@@ -2342,6 +2342,9 @@ private:
         captureEdgeSets_;
     std::unordered_map<const sema::Symbol*, std::vector<sema::Symbol*>>
         captureLeafSets_;
+    // The lambdas assigned to a holder.
+    std::unordered_map<const sema::Symbol*, std::vector<const ast::LambdaExpr*>>
+        captureLambdas_;
     // fix #6296 (§28.3 *Provenance* clause 1, v0.338): the escape-bound
     // sources `sym` — a function-typed local — carries, per the fixpoint map.
     // Empty when `sym` is not a tracked function-typed local or carries no
@@ -6798,6 +6801,9 @@ private:
     // range? False for a local without a known declaration position.
     bool lambdaDeclares(const ast::LambdaExpr& lam,
                         const sema::Symbol& sym) const;
+    // Does a lambda in `value`, a nested one included, declare `sym`? Such a
+    // binding is no capture of `value` (§39.1, *Provenance* clause 1).
+    bool lambdaInDeclares(const ast::Expr& value, const sema::Symbol& sym) const;
     static std::optional<std::uint32_t> localDeclOffset(
         const sema::Symbol& sym);
 

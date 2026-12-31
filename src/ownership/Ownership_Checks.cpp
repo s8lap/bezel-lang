@@ -14311,6 +14311,17 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         appendDeepMoveOnlyChoiceCaptures(*lam, ids);  // fix #7891, §28.9
         for (const ast::IdentifierExpr* id : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
+            // §39.1, *Provenance* clause 1: a binding the lambda declares is no
+            // capture. A closure among them brings what it captures itself.
+            if (sym && lambdaDeclares(*lam, *sym)) {
+                for (sema::Symbol* held : captureSourcesOf(sym)) {
+                    if (lambdaDeclares(*lam, *held)) continue;
+                    if (isEscapeBoundLocal(held)) return held;
+                    if (sema::Symbol* root = capturedAliasEscapeBoundSource(held))
+                        return root;
+                }
+                continue;
+            }
             // fix #8165 (§28.3 *Producers*, §28.3.8, §28.9, stdlib §9.6,
             // v0.355): a local over a FRESH OWNED builtin `Array<T>`
             // production (`var a := t.Split(",")`) is an OWNED local for the
@@ -20016,6 +20027,18 @@ bool MethodOwnership::lambdaDeclares(const ast::LambdaExpr& lam,
     }
     const std::optional<std::uint32_t> off = localDeclOffset(sym);
     return off && *off >= lam.span.begin.offset && *off < lam.span.end.offset;
+}
+
+bool MethodOwnership::lambdaInDeclares(const ast::Expr& value,
+                                       const sema::Symbol& sym) const {
+    bool declared = false;
+    const auto onExpr = [&](const ast::Expr& e) {
+        const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(&e);
+        declared = declared || (lambda && lambdaDeclares(*lambda, sym));
+    };
+    const auto onStmt = [](const ast::Stmt&) {};
+    walkExprDeep(value, onExpr, onStmt);
+    return declared;
 }
 
 // fix #8895 (§31.1 *The throw operand*, v0.359): a COMPOSITE operand of a
@@ -26971,6 +26994,7 @@ void MethodOwnership::collectCaptureSourceFixpoint(
     const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     captureEdgeSets_.clear();
     captureLeafSets_.clear();
+    captureLambdas_.clear();
     captureSourceFixpoint_.clear();
     for (const auto& s : body)
         if (s) collectCaptureSourceFixpointStmt(*s);
@@ -26989,12 +27013,23 @@ void MethodOwnership::collectCaptureSourceFixpoint(
         for (auto& [holder, carried] : captureSourceFixpoint_) {
             auto e = captureEdgeSets_.find(holder);
             if (e == captureEdgeSets_.end()) continue;
+            // What a closure inside `holder`'s lambda captures of that lambda's
+            // own bindings is no capture of `holder`.
+            const auto lambdas = captureLambdas_.find(holder);
+            const auto ownBinding = [&](const sema::Symbol& s) {
+                return lambdas != captureLambdas_.end() &&
+                       std::any_of(lambdas->second.begin(), lambdas->second.end(),
+                                   [&](const ast::LambdaExpr* lam) {
+                                       return lambdaDeclares(*lam, s);
+                                   });
+            };
             for (sema::Symbol* next : e->second) {
                 auto src = captureSourceFixpoint_.find(next);
                 if (src == captureSourceFixpoint_.end()) continue;
                 for (sema::Symbol* s : src->second) {
                     if (std::find(carried.begin(), carried.end(), s) ==
-                        carried.end()) {
+                            carried.end() &&
+                        !ownBinding(*s)) {
                         carried.push_back(s);
                         changed = true;
                     }
@@ -27118,6 +27153,7 @@ void MethodOwnership::collectCaptureSourcesInto(sema::Symbol* holder,
         std::vector<const ast::IdentifierExpr*> ids;
         collectLambdaIdentifiers(*lam, ids);
         appendDeepMoveOnlyChoiceCaptures(*lam, ids);  // fix #7891, §28.9
+        captureLambdas_[holder].push_back(lam);
         for (const ast::IdentifierExpr* id : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
             if (!sym) continue;
@@ -27135,6 +27171,7 @@ void MethodOwnership::collectCaptureSourcesInto(sema::Symbol* holder,
                 // Filtering later, where states_ is populated, is also the more
                 // precise placement: liveness is a flow property, and a source
                 // disposed before the return is correctly not a live borrow.
+                if (lambdaInDeclares(value, *sym)) continue;  // no capture
                 auto& l = captureLeafSets_[holder];
                 if (std::find(l.begin(), l.end(), sym) == l.end())
                     l.push_back(sym);
