@@ -75,4 +75,7 @@ BEZEL_TEST(redundant_marker_expression_body_11621, announced_by_the_type_38_1) {
         "static async method P(owned x: Item): Task<Item> return move x; end P;", kReturn));
     BEZEL_EXPECT_TRUE(refusesMarker(
         "static async method P(owned x: Item): OwningTask<Item> => move x;", kArrow));
+    // `Object` is a class (§3.1).
+    BEZEL_EXPECT_TRUE(refusesMarker(
+        "static async method P(owned x: Object): Task<Object> return move x; end P;", kReturn));
 }

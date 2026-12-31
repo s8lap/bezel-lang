@@ -947,7 +947,11 @@ bool returnTypeAnnouncesTransfer(const sema::TypeRef* declared, bool isAsync) {
     const std::string_view head = declared->headName();
     if (!isAsync) return isTaskFamilyHead(head) || isIterableInterfaceHead(head);
     if (!isTaskFamilyHead(head) || declared->genericArgs.empty()) return false;
-    return head == "OwningTask" || isClassLikeResult(declared->genericArgs[0]);
+    // `Object` "is a class" (§3.1), which its TypeRef records as a primitive.
+    const sema::TypeRef* result = declared->genericArgs[0];
+    return head == "OwningTask" || isClassLikeResult(result) ||
+           (result && result->kind == sema::TypeRef::Kind::Primitive &&
+            result->primitive == sema::PrimitiveType::Object);
 }
 
 const ast::IdentifierExpr* redundantlyMovedReturnOperand(
