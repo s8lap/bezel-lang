@@ -29283,6 +29283,33 @@ struct InteriorAliasWalker {
                nodeAliases.count(static_cast<const void*>(loc->decl)) != 0;
     }
 
+    // fix #2740: can `e`'s own value be, or hold, an interior node? An entry of
+    // a dictionary (stdlib §4.5) holds its value.
+    bool isEntry(const ast::Expr* e) const {
+        const sema::TypeRef* t = ctx.exprType(*e);
+        return t && !t->declaration && t->headName() == "DictionaryEntry";
+    }
+    bool mayHoldNode(const ast::Expr* e) const {
+        return !mayYieldNode || mayYieldNode(e) || isEntry(e);
+    }
+    // fix #2740: `kv.Value`, `kv` an entry an admitted loop is bound to. It IS
+    // an interior node when its type is a collection.
+    bool isEntryValue(const ast::Expr* e) const {
+        auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
+        return m && m->member == "Value" && isNodeAlias(m->target.get()) &&
+               isEntry(m->target.get());
+    }
+
+    // fix #2740: does `e` name the root or a node by a path of entries and
+    // indices? The indices themselves are walked as any other operand.
+    bool isNodePlace(const ast::Expr* e) {
+        if (isTarget(e) || isNodeAlias(e) || isEntryValue(e)) return true;
+        auto* ix = dynamic_cast<const ast::IndexExpr*>(e);
+        if (!ix || !isNodePlace(ix->target.get())) return false;
+        for (auto& a : ix->indices) expr(a.value.get(), /*nodeOk=*/false);
+        return true;
+    }
+
     // Members of the ROOT that cannot yield an interior node. Deliberately
     // excludes `Values` (yields the nodes) and every mutator (`Add`, `Insert`,
     // `Remove`, `Clear`, the indexer set) — a mutator would grow or shrink the
@@ -29327,7 +29354,9 @@ struct InteriorAliasWalker {
             // the root's scope, which the scope-end interior free would then
             // dangle. Admissible only where an interior node read out of the
             // root is: a borrow position that cannot retain it (nodeOk).
-            if (!nodeOk && isNodeAlias(id)) safe = false;
+            // fix #2740: an alias whose type is no collection (the `int` of an
+            // interior `Array<int>`) is an element, not a node.
+            if (!nodeOk && isNodeAlias(id) && mayHoldNode(id)) safe = false;
             return;
         }
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
@@ -29365,7 +29394,21 @@ struct InteriorAliasWalker {
                 if (!rootMemberCannotYieldNode(m->member)) safe = false;
                 return;
             }
-            expr(m->target.get(), nodeMemberIsScalarRead(m->member));
+            // fix #2740: a member that reads through a node without keeping it
+            // is admitted by its RESULT's type, as the index arm above does:
+            // `kv.Value` where a node may stand, `kv.Key` and `node.Count`
+            // unless their type is a collection.
+            const bool entryRead =
+                (m->member == "Value" || m->member == "Key") &&
+                isNodeAlias(m->target.get()) && isEntry(m->target.get());
+            const bool scalarRead = nodeMemberIsScalarRead(m->member);
+            if (entryRead || scalarRead) {
+                expr(m->target.get(), /*nodeOk=*/true);
+                const bool nodeHere = nodeOk && isEntryValue(m);
+                if (!nodeHere && mayHoldNode(m)) safe = false;
+                return;
+            }
+            expr(m->target.get(), /*nodeOk=*/false);
             return;
         }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
@@ -29594,7 +29637,8 @@ struct InteriorAliasWalker {
             // of those. So an unadmitted iterable can never put an interior node
             // into an UNtracked loop variable, and loops over unrelated sources
             // (`for var i in 0..rows.Count-1`) keep today's behaviour untouched.
-            if (isTarget(fs->iterable.get()) || isNodeAlias(fs->iterable.get())) {
+            // fix #2740: `kv.Value`, `rows[0]` and `kv.Value[0]` are such nodes too.
+            if (isNodePlace(fs->iterable.get())) {
                 // Outside what the paragraph above reasons about, so: deny.
                 // `await for` is a different (async) enumerator + disposal
                 // protocol; a `with` clause introduces a second borrow of the
@@ -29671,6 +29715,18 @@ struct InteriorAliasWalker {
 
 }  // namespace
 
+// Is `t` a type without a declaration that a collection converts to (§11.2, §8.1)?
+// `for var x: IReadOnlyList<int> in tree[0]` binds a node under such a type.
+static bool isCollectionSupertype(const sema::TypeRef* t) {
+    if (t->kind == sema::TypeRef::Kind::Primitive)
+        return t->primitive == sema::PrimitiveType::Object;
+    if (t->kind != sema::TypeRef::Kind::Named) return false;
+    const std::string_view head = t->headName();
+    return hasCollectionOrSharedRelease(t) || t->isResolvedTypeParam() ||
+           common::isIterFormatEnumerableHead(head);
+}
+
+
 bool Emitter::literalTreeInteriorAliasSafe(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         const ast::Node* ld) const {
@@ -29683,11 +29739,11 @@ bool Emitter::literalTreeInteriorAliasSafe(
     // declaration-less builtins as nodes.
     w.mayYieldNode = [this](const ast::Expr* e) -> bool {
         if (!e) return true;
-        const sema::TypeRef* t = ctx_.exprType(*e);
+        const sema::TypeRef* t = resolveTypeParamRef(ctx_.exprType(*e));
         if (!t) return true;
         if (t->declaration) return false;
         return isDictTypeName(t) || isLinkedListTypeName(t) ||
-               isCollectionTypeName(t);
+               isCollectionTypeName(t) || isCollectionSupertype(t);
     };
     w.stmts(body);
     return w.safe;
@@ -29710,11 +29766,11 @@ bool Emitter::dictFlatValueFreeSafe(
     w.flatAliasMode = true;
     w.mayYieldNode = [this](const ast::Expr* e) -> bool {
         if (!e) return true;
-        const sema::TypeRef* t = ctx_.exprType(*e);
+        const sema::TypeRef* t = resolveTypeParamRef(ctx_.exprType(*e));
         if (!t) return true;
         if (t->declaration) return false;
         return isDictTypeName(t) || isLinkedListTypeName(t) ||
-               isCollectionTypeName(t);
+               isCollectionTypeName(t) || isCollectionSupertype(t);
     };
     w.stmts(body);
     return w.safe;
