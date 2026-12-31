@@ -325,3 +325,20 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, record_read_before_a_reassignment
                    "`o`"),
         std::string{});
 }
+
+// §37.5: "The rule is uniform across body kinds": an iterator's body disposes a move-only
+// value that no path consumed where its scope ends, with the must-use warning.
+BEZEL_TEST(frame_local_holds_its_sources_5698, move_only_local_of_an_iterator_spec_37_5) {
+    const auto over = [](const std::string& body) {
+        return program("for var t in I.Go() do Console.WriteLine(t); end;",
+                       "public choice Ch A(owned v: R), B; end Ch; public class I public static "
+                       "method Go(): IEnumerable<int> var w := Ch.A(new R(1)); " + body +
+                       " end Go; end I;");
+    };
+    const std::string read = " yield return (case w of A(var v) => v.N, _ => 0);";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"assigned from another",
+                    over("var u := Ch.A(new R(2)); yield return 1; w := u;" + read), "1\n2\n"},
+                   {"assigned from itself", over("yield return 1; w := w;" + read), "1\n1\n"}}),
+        std::string{});
+}

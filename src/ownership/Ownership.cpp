@@ -1475,11 +1475,11 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
             // §28.3 reject — `.Dispose()` is admitted there and is exactly the
             // non-nulling shape the parameter side has to record.
             bool moveOnlyValuePerPathAutoDrop = false;
-            if (st.maybeConsumed) {
+            if (st.maybeConsumed || sawYield_) {
                 const auto* ls =
                     dynamic_cast<const sema::LocalSymbol*>(sym);
                 const auto* ld =
-                    // LOCALDECL-ONLY: reached only under `st.maybeConsumed`; a `const` local's state is never Owned, so never maybe-consumed
+                    // LOCALDECL-ONLY: a `const` local's state is never Owned
                     ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl)
                        : nullptr;
                 if (ld) {
@@ -1495,6 +1495,17 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
             }
             const bool perPathAutoDrop =
                 ownedParamPerPathAutoDrop || moveOnlyValuePerPathAutoDrop;
+            // "The rule is uniform across body kinds" (§37.5): the frame of an iterator disposes
+            // its move-only values, at their scope's end or with the enumerator.
+            if (sawYield_ && moveOnlyValuePerPathAutoDrop) {
+                ctx_.diagnostics().report(
+                    Severity::Warning, obligationDiagLoc(sym, st),
+                    std::string("owned value in `") + std::string(sym->name) +
+                        "` is implicitly disposed at the end of its scope "
+                        "(§28.3 must-use / auto-drop); `move` or `_ := …` "
+                        "discharges it explicitly");
+                continue;
+            }
             if (!isAsync_ && !sawYield_ && !isDestructor_ &&
                 (!st.maybeConsumed || perPathAutoDrop) &&
                 (reassignedLocals.count(sym) == 0 ||
