@@ -13770,6 +13770,9 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
             stored = lowerCollectionIndexerSet(*ix, rhs, as.value.get(),
                                                /*valIsFreshPlusOneString=*/false,
                                                /*keyOwnedByCaller=*/true);
+        // The setter took the variable of an owning `for` on this path.
+        if (stored && as.rhsOwnedAtStore)
+            nullTransferredOwnedLocalSlot(as.value.get());
     }
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         builder_.CreateBr(endBB);
@@ -26516,14 +26519,15 @@ void Emitter::nullTransferredOwnedLocalSlot(const ast::Expr* argValue) {
     // Also handle `move x`: MoveExpr wrapping an IdentifierExpr.
     // per §A.4 / proposal 0090 (v0.246): `owned` is not an ArgModifiers
     // alternative; `move x` is the call-site transfer marker. Both forms need
-    // the same slot-nulling treatment.
+    // the same slot-nulling treatment. A `!` names the same binding (§17.8).
+    argValue = expr_queries::peelPostfixBang(argValue);
     const ast::IdentifierExpr* id =
         dynamic_cast<const ast::IdentifierExpr*>(argValue);
     if (!id) {
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(argValue))
             if (u->op == "move")
                 id = dynamic_cast<const ast::IdentifierExpr*>(
-                    u->operand.get());
+                    expr_queries::peelPostfixBang(u->operand.get()));
     }
     if (!id) return;
     sema::Symbol* asym = ctx_.exprSymbol(*id);
@@ -26618,7 +26622,7 @@ void Emitter::handOverInlineElements(const ast::Expr* value) {
         if (et && et->kind == sema::TypeRef::Kind::Named && et->declaration &&
             (et->declaration->kind == ast::TypeDeclKind::Class ||
              et->declaration->kind == ast::TypeDeclKind::Interface))
-            nullTransferredOwnedLocalSlot(expr_queries::peelPostfixBang(el));
+            nullTransferredOwnedLocalSlot(el);
     }
 }
 

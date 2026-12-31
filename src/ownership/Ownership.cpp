@@ -12448,6 +12448,47 @@ bool MethodOwnership::holdsClassifiedValue(const ast::IdentifierExpr& read) {
                    (st->source || st->holdsLoan)));
 }
 
+// §36.3 *State match on reassignment*, "a binding that a construct introduces": "The
+// binding of a pattern …, a loop variable over a borrowing source …, and a caught
+// exception … are borrowed-state ones". So is a plain parameter (#9707). The flow
+// tracks none of them, and no store changes their state.
+bool MethodOwnership::refuseOwnedIntoIntroducedBorrow(const ast::AssignmentStmt& as) {
+    const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    if (!id || !as.value || as.op != ":=" || as.valueHasOwnedMarker) return false;
+    const sema::Symbol* const target = ctx_.exprSymbol(*id);
+    if (!target) return false;
+    const auto* const parameter = dynamic_cast<const sema::ParameterSymbol*>(target);
+    const auto* const local = dynamic_cast<const sema::LocalSymbol*>(target);
+    const auto* const loop = dynamic_cast<const ast::ForStmt*>(target->decl);
+    const bool borrows =
+        (parameter && parameter->modifier.empty()) ||
+        (loop && loop->iterable && !iterableIsOwningEnumerable(*loop) &&
+         !enumeratorOwnsElements(*loop->iterable)) ||
+        (local && local->isCatchBinding) || borrowedPatternBindings_.count(target);
+    // A collection literal is a fresh owned value (§36.4). It has no type of its own.
+    bool makesOwnedValue = producerState(*as.value) == OwnershipState::Owned;
+    forEachValueArm(*as.value, [&](const ast::Expr& arm) {
+        makesOwnedValue = makesOwnedValue ||
+                          dynamic_cast<const ast::CollectionLiteralExpr*>(&arm);
+    });
+    const char* moveOnly = nullptr;
+    const sema::TypeRef* const type = ctx_.exprType(*id);
+    // Into an `Object` binding a value type or a string is boxed, and a box has no
+    // owner (§8.6); an object of a class has one.
+    const bool takesReference =
+        type && type->kind == sema::TypeRef::Kind::Primitive &&
+                type->primitive == sema::PrimitiveType::Object
+            ? isBorrowableOwnedSinkType(ctx_.exprType(*as.value))
+            : isBorrowableOwnedSinkType(type);
+    if (!borrows ||
+        !(takesReference || common::isMoveOnlyValueType(type, ctx_, moveOnly)) ||
+        !makesOwnedValue)
+        return false;
+    report(Severity::Error, as.value->span.begin,
+           ownedIntoBorrowedStateMessage(std::string(id->name)));
+    return true;
+}
+
 void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // Slice O4: `x := EXPR` where x is a tracked local updates x's
     // state to match the producer of EXPR.
@@ -12587,6 +12628,27 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             (callResultIsAnnouncedBorrow(*as.value) ||
              storesProvenBorrow(*as.value)))
             reportBorrowAtOwnedSink(as.value->span.begin);
+        // Where the store happens it takes the variable of an owning `for`, which is
+        // maybe-consumed after it (F.1 K1 state 4). Codegen empties the variable's slot
+        // on that path (`rhsOwnedAtStore`), so the disposal at the end of the iteration
+        // or of a displaced value skips it.
+        if (const auto* const element = dynamic_cast<const ast::IdentifierExpr*>(
+                lookThroughForceUnwrap(as.value.get()));
+            element && !as.storeNeverHappens &&
+            (targetIsOwningInlineArraySlot(*as.target) ||
+             targetIsOwnedField(*as.target) || indexerSetterTakesOwned(*as.target) ||
+             propertySetterTakesOwned(*as.target))) {
+            LocalOwnership* const held = lookupStateFor(*element);
+            const sema::Symbol* const sym = ctx_.exprSymbol(*element);
+            const auto* const loop =
+                sym ? dynamic_cast<const ast::ForStmt*>(sym->decl) : nullptr;
+            if (held && held->state == OwnershipState::Owned && loop &&
+                iterableIsOwningEnumerable(*loop)) {
+                held->maybeConsumed = true;
+                if (!suppressDiag_)
+                    const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
+            }
+        }
         if (const auto* id =
                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
             for (auto& [sym, st] : states_) {
@@ -14027,21 +14089,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 assignmentInstallsOwnedCollectionLiteral(sym, as.value.get());
             return;
         }
-        // §36.3 *State match on reassignment*: a plain parameter and the variable of a
-        // borrowing loop hold a borrow, though the flow does not track them (#9707).
-        const sema::Symbol* const target = ctx_.exprSymbol(*id);
-        const auto* const parameter = dynamic_cast<const sema::ParameterSymbol*>(target);
-        const auto* const loop =
-            target ? dynamic_cast<const ast::ForStmt*>(target->decl) : nullptr;
-        if (as.op == ":=" && !as.valueHasOwnedMarker &&
-            ((parameter && parameter->modifier.empty()) ||
-             (loop && loop->iterable && !enumeratorOwnsElements(*loop->iterable))) &&
-            isBorrowableOwnedSinkType(ctx_.exprType(*id)) &&
-            producerState(*as.value) == OwnershipState::Owned) {
-            report(Severity::Error, as.value->span.begin,
-                   ownedIntoBorrowedStateMessage(std::string(id->name)));
-            return;
-        }
+        if (refuseOwnedIntoIntroducedBorrow(as)) return;
         // §28.8.1 / #825: name not found in local states — this bare identifier
         // may resolve to an owned FIELD (implicit `this`). If so, clear the
         // field's moved-from mark: `_field := value` is the unqualified

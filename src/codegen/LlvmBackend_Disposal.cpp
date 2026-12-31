@@ -9814,7 +9814,44 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
     if (!loc) return;  // a parameter (borrow or owned) — excluded
     auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
-    if (!ld) return;  // not a plain `var` local
+    if (!ld) {
+        // §36.3 *State match on reassignment*: a payload binding of an owning match
+        // (§35.5) and the variable of an owning `for` (§29.2) are owned-state ones, so a
+        // store into one disposes the value that it displaces, as the end of the arm or
+        // the iteration would. Whatever consumes or disposes such a binding nulls its
+        // slot, so the store displaces nothing on the paths that did (clause 4).
+        llvm::AllocaInst* const slot = localSlot(*target);
+        if (!slot) return;
+        std::vector<Disposal> held;
+        if (const auto* loop = dynamic_cast<const ast::ForStmt*>(loc->decl)) {
+            if (common::iterableIsOwningEnumerable(*loop, ctx_))
+                held.push_back(ownedIterVarDisposal(*loop, slot));
+        } else if (const auto* bound =
+                       dynamic_cast<const ast::BindingPattern*>(loc->decl);
+                   bound && bound->owningMatchTransferredPayload) {
+            for (const std::vector<Disposal>& scope : disposeStack_)
+                for (const Disposal& d : scope)
+                    if (d.slot == slot && d.dynamicDispose) held.assign(1, d);
+        }
+        if (held.empty()) return;
+        llvm::BasicBlock* done = nullptr;
+        if (newVal && newVal->getType()->isPointerTy()) {
+            // The store of what the binding holds already displaces nothing.
+            llvm::Value* const old =
+                builder_.CreateLoad(newVal->getType(), addr, "binding.old");
+            auto* const displace =
+                llvm::BasicBlock::Create(llvm_, "binding.displace", currentFn_);
+            done = llvm::BasicBlock::Create(llvm_, "binding.displaced", currentFn_);
+            builder_.CreateCondBr(builder_.CreateICmpNE(old, newVal), displace, done);
+            builder_.SetInsertPoint(displace);
+        }
+        emitDisposals(held, /*isUnwind=*/false);
+        if (done) {
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(done);
+        }
+        return;
+    }
     // fix #7882 (§28.7 / §30.5, v0.355): the drop-on-overwrite of an owned
     // TASK-FAMILY local. §28.7 is type-agnostic — "Assignment to an owned
     // field or owned local disposes the displaced value" — but a Task is

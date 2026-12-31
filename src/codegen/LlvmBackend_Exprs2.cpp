@@ -1260,9 +1260,11 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                 // null-guarded, so nulling here prevents a double-dispose when the
                 // object is moved to a new owner that disposes it.
                 const bool isIterVarAutoDrop = [&]() -> bool {
+                    // A store may displace what is left on another path even where
+                    // the body's end disposes nothing (§36.3 clause 4).
                     if (auto* fs_node =
                             dynamic_cast<const ast::ForStmt*>(loc->decl))
-                        return fs_node->ownedIterVarAutoDropAtBodyEnd;
+                        return common::iterableIsOwningEnumerable(*fs_node, ctx_);
                     return false;
                 }();
                 // (d) fix #4016 (§28.3 K3.4/K7.4, v0.294): this bare `move x`

@@ -406,6 +406,9 @@ struct AssignmentStmt : Stmt {
     // adopted instance. Set only on the final emit pass, like the flag above.
     bool lhsOwnedAtStore = false;
     bool rhsOwnedAtStore = false;
+    // Set by sema on a `??=` over a target that is never null: the assignment never
+    // happens (§6.6, §7.7), so the value is not consumed.
+    bool storeNeverHappens = false;
     // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half of the
     // same converged fact. `lhsBorrowedAtStore` — the LHS local held a BORROW
     // at this store, so the value it displaces is a LOAN (owned elsewhere),

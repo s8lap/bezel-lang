@@ -2574,6 +2574,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          !isPlusOneStringProducer(as->value.get()))
                     refs_->emitStringRetain(rhs);
                 builder_.CreateStore(rhs, addr);
+                // The field took the variable of an owning `for` on this path.
+                if (as->rhsOwnedAtStore && !localSlot(*as->target))
+                    nullTransferredOwnedLocalSlot(as->value.get());
                 // fix #8595 (§8.6 / §28.9): the §8.6 BOX the `??=` just
                 // stored is the SLOT's own +1 (§28.9: "boxed values are
                 // runtime-managed"), and the scope-end release that frees it
@@ -3867,6 +3870,15 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         if (auto* vls =
                                 dynamic_cast<sema::LocalSymbol*>(
                                     ctx_.exprSymbol(*vid))) {
+                            // The variable of an owning `for` (§29.2) is moved-from
+                            // too, and the disposal at the end of the iteration and
+                            // the one of a displaced value (§36.3 clause 4) read its
+                            // slot. (No payload of an owning match arrives here: it
+                            // may not be stored without `move`.)
+                            if (const auto* loop =
+                                    dynamic_cast<const ast::ForStmt*>(vls->decl);
+                                loop && common::iterableIsOwningEnumerable(*loop, ctx_))
+                                nullTransferredOwnedLocalSlot(srcExpr);
                             if (auto* vld =
                                     dynamic_cast<const ast::LocalDecl*>(
                                         vls->decl)) {
@@ -10933,6 +10945,88 @@ const sema::TypeRef* Emitter::forVarType(const ast::ForStmt* fs) {
                               subst_.semaTypes());
 }
 
+// The disposal of what the variable of an owning `for` (§29.2) holds in `slot`: at the
+// end of an iteration, and where a store displaces it (§38.3).
+Emitter::Disposal Emitter::ownedIterVarDisposal(const ast::ForStmt& fs,
+                                                llvm::AllocaInst* slot) {
+    // §30.5 / §29.2 (#1888): a drained `OwningTask<T>`/`Task<T>` iteration
+    // variable (`for var task in tasks.Drain() do results.Add(await task);
+    // end`) is a TASK, not a class object — its frame has no Bezel vtable, so
+    // the class-vtable `dynamicDispose` below (emitDisposeAndReclaim) would
+    // read a bogus vtable slot and crash. A bound task's frame is never freed
+    // by the `await` (freeTaskAfter is only set for an anonymous CallExpr
+    // operand, LlvmBackend_Async.cpp lowerAwait); it is freed at scope/body-end
+    // via `bz_task_fire_and_forget`, EXACTLY as a plain `var t := M(); await t;`
+    // task local is (the by-type `d.task` registration in lowerStmt's LocalDecl
+    // arm above).
+    // Mirror that here for the iter var: dispose it via the task path
+    // (fire-and-forget, idempotent on a spent/complete task), carrying the
+    // per-T owned-result disposer for an `OwningTask<T:class>` so a drained-but-
+    // never-awaited task also reclaims its produced result (a no-op once the
+    // await has taken/nulled it). // per §30.5 / §29.2
+    const sema::TypeRef* iterElemTy = nullptr;
+    if (fs.iterable) {
+        if (const sema::TypeRef* itTy = ctx_.exprType(*fs.iterable))
+            if (!itTy->genericArgs.empty() && itTy->genericArgs[0])
+                iterElemTy = resolveTypeParamRef(itTy->genericArgs[0]);
+    }
+    bool iterVarIsTask = isTaskTypeName(iterElemTy);
+    // #628 / stdlib §4.9 v0.135: a `for var entry in d.Drain() do` iter var
+    // is a DrainedEntry<K,V> struct {K key; V* value}, NOT a class object —
+    // its slot is a struct alloca, and reading the first 8 bytes as a class
+    // vtable (the dynamicDispose path) would dispatch through whatever bytes
+    // happen to be at field[0] (for string keys, a bz_string_t's data ptr —
+    // bogus, crash). The DrainedEntry disposal path (LlvmBackend_Disposal.cpp
+    // emitDisposals's `drainedEntry` arm) loads V* from field[1], disposes it
+    // via emitDisposeAndReclaim, and (for string keys) releases the bz_string_t
+    // at field[0]. The fields drainedEntryKeyType / drainedEntryValType /
+    // drainedEntryKeyIsString / drainedEntryValDisposer carry the LLVM types
+    // and the optional vtable-static disposer thunk.
+    bool iterVarIsDrainedEntry = iterElemTy &&
+        iterElemTy->kind == sema::TypeRef::Kind::Named &&
+        !iterElemTy->declaration &&
+        iterElemTy->importedName == "DrainedEntry" &&
+        iterElemTy->genericArgs.size() >= 2 &&
+        iterElemTy->genericArgs[0] && iterElemTy->genericArgs[1];
+    Disposal id{slot, nullptr};
+    if (iterVarIsTask) {
+        id.task = true;
+        if (iterElemTy && !iterElemTy->genericArgs.empty() &&
+            iterElemTy->genericArgs[0]) {
+            ElementPolicy pol =
+                elementPolicyFor(iterElemTy->genericArgs[0],
+                                 /*owningFamily=*/true);
+            if (pol.cat == ElementPolicy::Category::ClassOwned)
+                id.taskOwnedResultDisposer =
+                    pol.disposerThunk;
+        }
+    } else if (iterVarIsDrainedEntry) {
+        // DrainedEntry<K,V>: dispose V (the owned class at field[1]) and
+        // release the key string at field[0] when K is string. The slot is
+        // a struct alloca {K key; V* value} matching the lowerDictDrainFor
+        // entry layout, so the same field GEPs work.
+        const sema::TypeRef* kTy = iterElemTy->genericArgs[0];
+        const sema::TypeRef* vTy = iterElemTy->genericArgs[1];
+        id.drainedEntry = true;
+        // fix #9050 (F1): the string-vs-not release test reads the
+        // RESOLVED key (§14.1), the same one lowerDictDrainFor's decode
+        // reads; at `K = string` the unresolved parameter skipped the
+        // release of the key string the decode minted.
+        const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+        id.drainedEntryKeyIsString =
+            kCls->kind == sema::TypeRef::Kind::Primitive &&
+            kCls->primitive == sema::PrimitiveType::String;
+        id.drainedEntryKeyType = lowerTypeRef(kTy);
+        id.drainedEntryValType = lowerTypeRef(vTy);
+        id.drainedEntryValDisposer =
+            elementPolicyFor(vTy, /*owning=*/true).disposerThunk;
+    } else {
+        id.dynamicDispose = true;
+    }
+    return id;
+}
+
+
 // §27.5 / #754: lower a for-loop body, pre-boxing the loop variable into a
 // fresh per-iteration cell at body entry IF a closure in the body captures it.
 //
@@ -11245,82 +11339,9 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     }
 
     if (iterVarSlot) {
-        // §30.5 / §29.2 (#1888): a drained `OwningTask<T>`/`Task<T>` iteration
-        // variable (`for var task in tasks.Drain() do results.Add(await task);
-        // end`) is a TASK, not a class object — its frame has no Bezel vtable, so
-        // the class-vtable `dynamicDispose` below (emitDisposeAndReclaim) would
-        // read a bogus vtable slot and crash. A bound task's frame is never freed
-        // by the `await` (freeTaskAfter is only set for an anonymous CallExpr
-        // operand, LlvmBackend_Async.cpp lowerAwait); it is freed at scope/body-end
-        // via `bz_task_fire_and_forget`, EXACTLY as a plain `var t := M(); await t;`
-        // task local is (the by-type `d.task` registration in lowerStmt's LocalDecl
-        // arm above).
-        // Mirror that here for the iter var: dispose it via the task path
-        // (fire-and-forget, idempotent on a spent/complete task), carrying the
-        // per-T owned-result disposer for an `OwningTask<T:class>` so a drained-but-
-        // never-awaited task also reclaims its produced result (a no-op once the
-        // await has taken/nulled it). // per §30.5 / §29.2
-        const sema::TypeRef* iterElemTy = nullptr;
-        if (fs.iterable) {
-            if (const sema::TypeRef* itTy = ctx_.exprType(*fs.iterable))
-                if (!itTy->genericArgs.empty() && itTy->genericArgs[0])
-                    iterElemTy = resolveTypeParamRef(itTy->genericArgs[0]);
-        }
-        bool iterVarIsTask = isTaskTypeName(iterElemTy);
-        // #628 / stdlib §4.9 v0.135: a `for var entry in d.Drain() do` iter var
-        // is a DrainedEntry<K,V> struct {K key; V* value}, NOT a class object —
-        // its slot is a struct alloca, and reading the first 8 bytes as a class
-        // vtable (the dynamicDispose path) would dispatch through whatever bytes
-        // happen to be at field[0] (for string keys, a bz_string_t's data ptr —
-        // bogus, crash). The DrainedEntry disposal path (LlvmBackend_Disposal.cpp
-        // emitDisposals's `drainedEntry` arm) loads V* from field[1], disposes it
-        // via emitDisposeAndReclaim, and (for string keys) releases the bz_string_t
-        // at field[0]. The fields drainedEntryKeyType / drainedEntryValType /
-        // drainedEntryKeyIsString / drainedEntryValDisposer carry the LLVM types
-        // and the optional vtable-static disposer thunk.
-        bool iterVarIsDrainedEntry = iterElemTy &&
-            iterElemTy->kind == sema::TypeRef::Kind::Named &&
-            !iterElemTy->declaration &&
-            iterElemTy->importedName == "DrainedEntry" &&
-            iterElemTy->genericArgs.size() >= 2 &&
-            iterElemTy->genericArgs[0] && iterElemTy->genericArgs[1];
         // Push outermost scope: per-iteration iter-var disposal.
         disposeStack_.emplace_back();
-        Disposal id{iterVarSlot, nullptr};
-        if (iterVarIsTask) {
-            id.task = true;
-            if (iterElemTy && !iterElemTy->genericArgs.empty() &&
-                iterElemTy->genericArgs[0]) {
-                ElementPolicy pol =
-                    elementPolicyFor(iterElemTy->genericArgs[0],
-                                     /*owningFamily=*/true);
-                if (pol.cat == ElementPolicy::Category::ClassOwned)
-                    id.taskOwnedResultDisposer =
-                        pol.disposerThunk;
-            }
-        } else if (iterVarIsDrainedEntry) {
-            // DrainedEntry<K,V>: dispose V (the owned class at field[1]) and
-            // release the key string at field[0] when K is string. The slot is
-            // a struct alloca {K key; V* value} matching the lowerDictDrainFor
-            // entry layout, so the same field GEPs work.
-            const sema::TypeRef* kTy = iterElemTy->genericArgs[0];
-            const sema::TypeRef* vTy = iterElemTy->genericArgs[1];
-            id.drainedEntry = true;
-            // fix #9050 (F1): the string-vs-not release test reads the
-            // RESOLVED key (§14.1), the same one lowerDictDrainFor's decode
-            // reads; at `K = string` the unresolved parameter skipped the
-            // release of the key string the decode minted.
-            const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
-            id.drainedEntryKeyIsString =
-                kCls->kind == sema::TypeRef::Kind::Primitive &&
-                kCls->primitive == sema::PrimitiveType::String;
-            id.drainedEntryKeyType = lowerTypeRef(kTy);
-            id.drainedEntryValType = lowerTypeRef(vTy);
-            id.drainedEntryValDisposer =
-                elementPolicyFor(vTy, /*owning=*/true).disposerThunk;
-        } else {
-            id.dynamicDispose = true;
-        }
+        const Disposal id = ownedIterVarDisposal(fs, iterVarSlot);
         disposeStack_.back().push_back(id);
     }
 

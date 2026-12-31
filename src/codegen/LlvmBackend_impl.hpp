@@ -24929,6 +24929,7 @@ private:
                                          llvm::Value* addr, llvm::Type* elemTy,
                                          llvm::Value* newVal,
                                          bool ownedAtStore = false);
+    Disposal ownedIterVarDisposal(const ast::ForStmt& fs, llvm::AllocaInst* slot);
 
     // fix #10122 (stdlib §4.9, v0.361): the §4.9 `DrainedEntry<K, V>` class's
     // own DECLARED constructor — `new DrainedEntry<K, V>(key, owned value: V)`

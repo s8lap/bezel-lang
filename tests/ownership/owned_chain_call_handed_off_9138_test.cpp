@@ -505,7 +505,7 @@ BEZEL_TEST(owned_chain_call_not_handed_off_9138,
 //     a local symbol but a BORROW — of the collection's slot on the default
 //     (borrowing) iteration path (§29.2), of the scrutinee for a pattern
 //     binding (§19.3 *Pattern binding and ownership*) — so it disposes
-//     nothing and the store is no transfer into an owning location.
+//     nothing, and §36.3 refuses to store an owned value in it.
 //
 // Each was clean (count = values produced, no leak) before the first cut and
 // leaked every value on the first fix-forward (MEASURED, 200 iterations:
@@ -613,10 +613,10 @@ BEZEL_TEST(owned_chain_call_not_handed_off_9138,
                     std::string());
 }
 
-// RED on the first fix-forward (200 leaked allocations, count 0): the `:=` arm
-// treated the borrowing `case` pattern binding as an owning local.
+// So is the binding of a match that lends its scrutinee (§19.3).
 BEZEL_TEST(owned_chain_call_not_handed_off_9138,
-           case_binding_assign_result_is_disposed_exactly_once) {
-    JitResult r = runAotChecked(caseBindingAssignProgram());
-    expectClean(r, 0, "200\n200\n");
+           case_binding_takes_no_owned_value_spec_36_3) {
+    BEZEL_EXPECT_EQ(bezel::test::notRefused({{"case", caseBindingAssignProgram()}},
+                                            "cannot assign an owned value to `b`"),
+                    std::string());
 }

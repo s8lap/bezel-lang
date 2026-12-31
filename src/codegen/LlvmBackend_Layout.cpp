@@ -8005,16 +8005,20 @@ llvm::AllocaInst* Emitter::localSlot(const ast::Expr& e) {
 
 
 // The slot of a local or `owned` parameter whose null-guarded disposal covers the
-// paths that did not consume it (`dischargedByArmTransfer`, §38.4 K7.4).
+// paths that did not consume it (`dischargedByArmTransfer`, §38.4 K7.4). The variable
+// of an owning `for` (§29.2) has the same disposal at the end of each iteration.
 llvm::AllocaInst* Emitter::perPathDisposedSlot(const ast::IdentifierExpr& id) {
     sema::Symbol* sym = ctx_.exprSymbol(id);
     bool perPath = false;
     if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym))
         perPath = ps->dischargedByArmTransfer;
-    else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym))
+    else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
         // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl))
             perPath = ld->dischargedByArmTransfer;
+        else if (auto* loop = dynamic_cast<const ast::ForStmt*>(ls->decl))
+            perPath = loop->ownedIterVarAutoDropAtBodyEnd;
+    }
     return perPath ? localSlot(id) : nullptr;
 }
 

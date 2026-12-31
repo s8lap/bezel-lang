@@ -42110,6 +42110,8 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             // binding keeps its declared type here and stays silent.
             if (as->op == "??=" && as->target && as->value) {
                 TypeRef* toTy = ctx_.exprType(*as->target);
+                const_cast<ast::AssignmentStmt*>(as)->storeNeverHappens =
+                    coalesceLeftIsNonNullable(toTy);
                 if (toTy && !toTy->nullable)
                     checkCoalesceNonNullableLeft(
                         toTy, as->value.get(),

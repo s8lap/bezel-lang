@@ -9385,6 +9385,9 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
                 dynamic_cast<const ast::IdentifierExpr*>(as->target.get());
             if (tid && assignmentGivesOwnedValue(*as, closureScanStack_.back()))
                 reportOwnedStoreInCaptured(*tid);
+            if (const sema::Symbol* own = tid ? ctx_.exprSymbol(*tid) : nullptr;
+                own && lambdaDeclares(*closureScanStack_.back(), *own))
+                refuseOwnedIntoIntroducedBorrow(*as);
         }
         // fix #9196 (§28.3 K3.1 + *Captured owned bindings*, §28.11, v0.359):
         // a store of a captured owned binding into an OWNING-COLLECTION slot
@@ -17307,6 +17310,14 @@ void MethodOwnership::registerBorrowOnlyArmBindings(
     // type test — leaves the construct "never moves from the scrutinee".
     const bool owning = owningMatchScrutineeForm(scrutinee);
     const sema::TypeRef* scrutRef = ctx_.exprType(*scrutinee);
+    bool matchesOwnedPayload = false;
+    const auto* const marked = dynamic_cast<const ast::UnaryExpr*>(scrutinee);
+    if (scrutRef && scrutRef->declaration &&
+        (dynamic_cast<const ast::CallExpr*>(scrutinee) || (marked && marked->op == "move")))
+        for (const sema::ChoiceCaseSymbol* c : sema::choiceCasesOf(scrutRef->declaration))
+            if (c && c->caseDecl)
+                for (const ast::Param& payload : c->caseDecl->payload)
+                    matchesOwnedPayload |= payload.modifier == "owned";
     for (const ast::CaseArm& arm : arms) {
         std::vector<const ast::Node*> anchors;
         collectArmBindingAnchors(arm.pattern.get(), anchors);
@@ -17330,6 +17341,14 @@ void MethodOwnership::registerBorrowOnlyArmBindings(
                     if (ls->decl == anchor) { bindSym = ls; break; }
             }
             if (!bindSym) continue;
+            // An `owned` payload of type `Object` is moved too, and is in no set.
+            const sema::TypeRef* const bound = bindSym->declType;
+            const bool mayBeMoved = matchesOwnedPayload && bound &&
+                                    bound->kind == sema::TypeRef::Kind::Primitive &&
+                                    bound->primitive == sema::PrimitiveType::Object;
+            if (!mayBeMoved && std::find(transferred.begin(), transferred.end(),
+                                         bindSym) == transferred.end())
+                borrowedPatternBindings_.insert(bindSym);
             // §19.3 "Named-slot bindings and ownership" (v0.334): did this
             // binding come from an unmarked named slot? Diagnostic wording
             // only (see `collectNamedSlotAnchors`); the verdict below is the
@@ -19326,6 +19345,7 @@ void MethodOwnership::collectCaseArmBorrowSources(
     // fix #4664: per-method side state, like pendingThrowableInTryChecks_ —
     // the checker instance is reused across members. // per §35.5, v0.307
     borrowOnlyArmBindings_.clear();
+    borrowedPatternBindings_.clear();
     borrowOnlyMoveOnlyArmBindings_.clear();   // fix #4803, same per-method reset
     ownedStoredMoveOnlyLocals_.clear();       // fix #11477
     owningMatchTransferBindings_.clear();   // fix #4734, same per-method reset

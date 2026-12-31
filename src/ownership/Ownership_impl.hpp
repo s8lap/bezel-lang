@@ -4560,6 +4560,7 @@ private:
     void checkOperandConsumeFreeze(const ast::Expr& operation);
     void checkOperandConsumesIn(const ast::Expr& e);  // in `e` and what is in it
     void checkStoreConsumeFreeze(const ast::AssignmentStmt& store);
+    bool refuseOwnedIntoIntroducedBorrow(const ast::AssignmentStmt& as);  // §36.3
     // The operands that borrow while a later one is evaluated: their holder sources,
     // and the expressions, for a consume of a field they are read through.
     struct LentOperands {
@@ -5901,6 +5902,8 @@ private:
     };
     std::unordered_map<const sema::Symbol*, BorrowOnlyArmBinding>
         borrowOnlyArmBindings_;
+    // Every pattern binding that is no payload of an owning match, whatever its type.
+    std::unordered_set<const sema::Symbol*> borrowedPatternBindings_;
     void registerBorrowOnlyArmBindings(const std::vector<ast::CaseArm>& arms,
                                        const ast::Expr* scrutinee);
 
