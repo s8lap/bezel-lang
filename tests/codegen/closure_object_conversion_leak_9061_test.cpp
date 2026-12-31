@@ -28,6 +28,7 @@
 #include <string>
 
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;
@@ -232,9 +233,10 @@ R"BZL(      var h := new Hx(); h.Fill(); var g := h.Get(); h.Keep(new Foo(2));
 )BZL"))), "1800\n");
 }
 
-// Review probe j04_get_then_holder_dies.
-BEZEL_TEST(closure_object_conversion_leak_9061, getter_value_returned_past_holder_disposal_spec_28_9) {
-    BEZEL_EXPECT_EQ(outOf(runAotChecked(holderProgram(
+// Review probe j04_get_then_holder_dies. `h.Get()` has a class type, so it is a borrow
+// of `h` whatever it holds (§36.5 row 4, v0.387), and `h` ends with the call (#7238).
+BEZEL_TEST(closure_object_conversion_leak_9061, getter_value_returned_past_holder_disposal_refused_spec_36_5) {
+    BEZEL_EXPECT_EQ(bezel::test::notRefusedChecked({{"getter value", holderProgram(
 R"BZL(  public method Get(): Object? => _o;
 )BZL",
 R"BZL(  public static method Fill(r: Hx) var f: () -> int := lambda() => 9; r.Keep(f); end Fill;
@@ -242,7 +244,7 @@ R"BZL(  public static method Fill(r: Hx) var f: () -> int := lambda() => 9; r.Ke
 )BZL",
 R"BZL(      var g := H.Grab();
       if g is () -> int then t := t + (g as () -> int)!(); end if;
-)BZL"))), "1800\n");
+)BZL")}}, "borrow returned from `h` would outlive its source"), std::string{});
 }
 
 // The invocation through the field is a reader: the closure displaces the

@@ -419,8 +419,7 @@ public class Bag<T>
   end Second;
 end Bag;
 public class Own
-  public static method First(o: Object?): Object
-    using var b := new Bag<int>();
+  public static method First(b: Bag<int>, o: Object?): Object
     return b.First(o);
   end First;
 end Own;
@@ -433,8 +432,8 @@ public class Program
     using var b := new Bag<int>();
     Console.WriteLine(b.Second());
     Console.WriteLine(b.First(b.Second()));
-    Console.WriteLine(b.First(Own.First(null)));
-    Console.WriteLine(Own.First(b.First(null)));
+    Console.WriteLine(b.First(Own.First(b, null)));
+    Console.WriteLine(Own.First(b, b.First(null)));
     return 0;
   end Main;
 end Program;

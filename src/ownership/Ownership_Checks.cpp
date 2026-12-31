@@ -6873,6 +6873,34 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
     bool mayBorrow = returnedExprMayBorrow(e) ||
                      (common::isBorrowBearingBuiltinClassRef(ctx_.exprType(e)) &&
                       !common::producesFreshOwnedValue(e, ctx_));
+    // An `Object` read from a class instance is a borrow whatever it holds
+    // (§36.4), and a cast names the object of its operand (§17.4). Each arm is
+    // judged by itself: one that hands over a string or a value lends nothing
+    // (§36.3 *Join*). #7238
+    const auto isObject = [](const sema::TypeRef* t) {
+        return t && t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::Object;
+    };
+    if (!mayBorrow && isObject(ctx_.exprType(e))) {
+        std::vector<std::pair<const ast::IdentifierExpr*, int>> notLent;
+        const std::function<void(const ast::Expr&)> judge = [&](const ast::Expr& x) {
+            forEachValueArm(x, [&](const ast::Expr& arm) {
+                const auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&arm);
+                if (cast && cast->op == "as" && cast->operand)
+                    judge(*cast->operand);
+                else if (isObject(ctx_.exprType(arm)) || returnedExprMayBorrow(arm))
+                    mayBorrow = true;
+                else
+                    collectReturnBorrowRoots(arm, kRootTop, notLent);
+            });
+        };
+        judge(e);
+        std::erase_if(roots, [&](const auto& root) {
+            return std::any_of(notLent.begin(), notLent.end(), [&](const auto& r) {
+                return r.first == root.first;
+            });
+        });
+    }
     if (!mayBorrow) return;
     // fix #4959: whether the returned `??` is an OWNED producer (#1029), in
     // which case its bare owned-local operands are transferred, not borrowed.

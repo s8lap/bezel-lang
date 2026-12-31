@@ -7640,6 +7640,9 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         if (ue->op == "move" && ue->operand) {
             if (const sema::TypeRef* opTy = ctx_.exprType(*ue->operand)) {
+                // `Object` is a class (§3.1), so its `move` transfers as well
+                // (§38.4, #7238).
+                if (isPlainObjectType(opTy)) return OwnershipState::Owned;
                 if (opTy->kind == sema::TypeRef::Kind::Named &&
                     opTy->declaration &&
                     (opTy->declaration->kind == ast::TypeDeclKind::Class ||
@@ -10038,14 +10041,19 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
             // *local or parameter* with no source that outlives the call may
             // not be returned"). // per §28.10, §28.6, §26.7, #2137
             // A class result lends from the receiver whatever the body returns
-            // (§36.5 row 4). An interface result may be a box, which has no owner.
+            // (§36.5 row 4), and `Object` is a class (§3.1, #7238). An interface
+            // result may be a box, which has no owner.
             const sema::TypeRef* result = ctx_.exprType(*ce);
             const bool classResult =
                 result && result->kind == sema::TypeRef::Kind::Named &&
                 result->declaration &&
                 result->declaration->kind == ast::TypeDeclKind::Class;
+            const bool lentObject =
+                isPlainObjectType(result) &&
+                std::find(md->modifiers.begin(), md->modifiers.end(),
+                          "static") == md->modifiers.end();
             if (!isAsync && !isManualGetEnumeratorWrap && !md->returnOwned &&
-                ((classResult && lendsFromReceiver(*md)) ||
+                (lentObject || (classResult && lendsFromReceiver(*md)) ||
                  methodReturnsOnlyReceiverSourcedBorrows(*md)))
                 return true;
         }
@@ -21823,7 +21831,9 @@ void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
     // same use-after-free; `isBorrowableType` alone reads `declaration->kind`
     // and answered false for it. Use the owned-sink twin that also recognises
     // the borrow-bearing builtin class heads. // per §28.3
-    if (!isBorrowableOwnedSinkType(ctx_.resolvedType(*returnType_))) return;
+    const sema::TypeRef* const declared = ctx_.resolvedType(*returnType_);
+    const bool object = isPlainObjectType(declared);
+    if (!object && !isBorrowableOwnedSinkType(declared)) return;
     // §28.3 announcement table row 4 (v0.307): an instance method's
     // non-`owned` plain concrete class/interface return admits ONLY a
     // receiver-sourced borrow — "return only a receiver-(parameter-)
@@ -21855,7 +21865,9 @@ void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
             "`owned` to transfer ownership to the caller");
         return;
     }
-    if (!ownedArgSourceIsBorrow(e)) return;
+    // An `Object` that a parameter holds may be a box or a string, which no one
+    // owns (§37.8), and a body does not tell.
+    if (object || !ownedArgSourceIsBorrow(e)) return;
     // Is the borrow's root a plain (non-`owned`) parameter? Only then is the
     // return non-receiver-sourced. `this`/`base` and receiver field reads are
     // admitted (their root is not a ParameterSymbol).

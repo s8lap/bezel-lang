@@ -250,15 +250,21 @@ BEZEL_TEST(async_object_result_teardown_5949,
                   "n := n + 4; end;")));
 }
 
-// An owned LOCAL upcast with `as`: the local keeps its obligation.
+// An owned LOCAL upcast with `as`: the cast names the local's instance (§17.4),
+// which the body disposes, so the borrow may not leave (§39.1, v0.387, #7238).
 BEZEL_TEST(async_object_result_teardown_5949,
-          task_object_owned_local_upcast_not_reclaimed_by_task_looped_30_5) {
-    expectCleanRun(withTypes(kPlain,
-        "public static async method F(): Task<Object> "
-        "var p := new Plain(); return p as Object; end F; ",
-        "async method Main(): Task<int>",
-        loopAsync("do using var t := F(); var r := await t; "
-                  "n := n + 4; end;")));
+          task_object_owned_local_upcast_is_refused_39_1) {
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefusedChecked(
+            {{"owned local upcast",
+              withTypes(kPlain,
+                        "public static async method F(): Task<Object> "
+                        "var p := new Plain(); return p as Object; end F; ",
+                        "async method Main(): Task<int>",
+                        loopAsync("do using var t := F(); var r := await t; "
+                                  "n := n + 4; end;"))}},
+            "borrow returned from `p` would outlive its source"),
+        std::string{});
 }
 
 // A collection the body owns, held through an `Object` local: the body disposes
