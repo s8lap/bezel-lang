@@ -15041,11 +15041,12 @@ void MethodOwnership::checkOwningMatchArmEscape(const ast::CaseExpr& ce) {
 // fix #9739 (§28.3.8 provenance clause 1, v0.360): "a captured value that
 // carries no borrow — a value type that holds none, a null-source value, a
 // `string` — contributes nothing". Decided by TYPE STRUCTURE: a scalar or
-// `string` (and their nullables), an enum, a value-like choice (§35.4 rule 3:
-// never holds a borrow), or a record every storage field of which is itself
+// `string` (and their nullables), an enum, a value builtin other than a span or a
+// token (`DateTime`, `Range<int>`), a plain inline array of such a type, a
+// value-like choice (§35.4 rule 3: never holds a borrow), or a record every storage field of which is itself
 // such a type (auto-properties count as storage, §9.2). `Object` and `None` share the Primitive kind but `Object` is a
 // class; a function value, a class, an interface, a generic parameter, an
-// array, a borrow-bearing or owning choice and a record with any of those
+// `Array`, a borrow-bearing or owning choice and a record with any of those
 // fields all answer false, so a captured copy of one stays a capture.
 // `seen` bounds a self-referential record (a static-field cycle).
 static bool typeCarriesNoBorrow(const sema::TypeRef* t,
@@ -15055,6 +15056,14 @@ static bool typeCarriesNoBorrow(const sema::TypeRef* t,
     if (t->kind == sema::TypeRef::Kind::Primitive)
         return t->primitive != sema::PrimitiveType::Object &&
                t->primitive != sema::PrimitiveType::None;
+    if (t->kind == sema::TypeRef::Kind::InlineArray)
+        return !t->arrayOwned && typeCarriesNoBorrow(t->arrayElement, ctx, seen);
+    if (sema::isStdlibValueBuiltinType(t) && !isBuiltinSpanTypeRef(t) &&
+        !common::isCancellationTokenType(t))
+        return std::all_of(t->genericArgs.begin(), t->genericArgs.end(),
+                           [&](const sema::TypeRef* argument) {
+                               return typeCarriesNoBorrow(argument, ctx, seen);
+                           });
     if (t->kind != sema::TypeRef::Kind::Named || !t->declaration) return false;
     const sema::TypeSymbol* ts = t->declaration;
     if (ts->kind == ast::TypeDeclKind::Enum) return true;
@@ -15081,6 +15090,30 @@ static bool typeCarriesNoBorrow(const sema::TypeRef* t,
         return !carrying;
     }
     return false;
+}
+
+// Does `r with(…)` keep a borrow that `r` carries? "All other fields keep their
+// values from the source record" (§9.5), so it does unless every component that
+// can hold a borrow is assigned. // per §9.5, §9.7, v0.387
+static bool withKeepsBorrows(const ast::WithExpr& with, sema::SemaContext& ctx) {
+    const sema::TypeRef* type = with.source ? ctx.exprType(*with.source) : nullptr;
+    if (!type || type->kind != sema::TypeRef::Kind::Named || !type->declaration)
+        return true;
+    common::RecordSubstEnv env;
+    common::seedRecordSubstEnv(*type->declaration, *type, /*incoming=*/nullptr, env);
+    bool keeps = false;
+    sema::recordStorageMembers(
+        type->declaration, ctx, [&](const sema::RecordStorageMember& m) {
+            const bool assigned =
+                std::any_of(with.assigns.begin(), with.assigns.end(),
+                            [&](const auto& a) { return a.name == m.name; });
+            std::unordered_set<const sema::TypeRef*> seen;
+            keeps = !assigned &&
+                    !typeCarriesNoBorrow(
+                        common::resolveRecordFieldSubst(m.type, &env).ty, ctx, seen);
+            return !keeps;
+        });
+    return keeps;
 }
 
 // fix #9751 (§3.6 holds-borrows, §28.3.8 provenance clause 1, v0.360): is
@@ -15322,11 +15355,12 @@ void MethodOwnership::collectOwningMatchSourceRoots(
         collectOwningMatchValueCtorArgRoots(e, ne->args, nullptr, aliases, out);
         return;
     }
-    // fix #9751: `r with(I := b)` carries the source record's borrows and
-    // those of every assigned component (§9.5).
+    // fix #9751: `r with(I := b)` carries the borrows of the components that
+    // the copy keeps and those of every assigned one (§9.5).
     if (auto* we = dynamic_cast<const ast::WithExpr*>(&e)) {
         if (!owningMatchValueHoldsBorrows(ctx_.exprType(e), ctx_)) return;
-        if (we->source) collectOwningMatchSourceRoots(*we->source, aliases, out);
+        if (we->source && withKeepsBorrows(*we, ctx_))
+            collectOwningMatchSourceRoots(*we->source, aliases, out);
         for (const auto& as : we->assigns) {
             if (!as.value) continue;
             std::unordered_set<const sema::TypeRef*> seen;
@@ -26171,7 +26205,7 @@ void MethodOwnership::collectRecordBorrowRoots(
         return;
     }
     if (const auto* with = dynamic_cast<const ast::WithExpr*>(value)) {
-        if (with->source) collect(*with->source);
+        if (with->source && withKeepsBorrows(*with, ctx_)) collect(*with->source);
         for (const auto& assign : with->assigns)
             if (assign.value) collect(*assign.value);
         return;
