@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: a handler reached before the second await still has that task pending
-//! rule: A `catch` or `finally` part is reached from each point of the protected body that can raise
+//! rule: A `catch` or `finally` part is reached from every statement of the protected body
 //! cites: 28.3.9, 28.3.1
 //! expect: reject
 //! diagnostic: `a`
