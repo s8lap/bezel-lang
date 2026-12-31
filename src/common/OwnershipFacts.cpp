@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "ownership/ExprWalker.hpp"
 #include "sema/FieldSymbolAccessors.hpp"
 #include "sema/IfaceBound.hpp"
 #include "sema/SemaContext.hpp"
@@ -3593,10 +3594,9 @@ namespace {
 // DENY-BY-DEFAULT, unlike every other walker in the tree (CaptureWalker &c.,
 // which silently ignore an unrecognised node). Here an unrecognised node could
 // HIDE a discharge of the parameter, and a hidden discharge is a double-free —
-// so `ok` is cleared on any node kind the scan does not enumerate, and the
-// caller then keeps the §28.3 reject. Every `return` below is reached only
-// after the node's children have been visited or the node has been proved
-// child-free.
+// so `ok` is cleared where a node that the scan does not enumerate uses the
+// parameter for more than a read (`Uses`), and the caller then keeps the §28.3
+// reject.
 struct FrameNullableParamScan {
     const sema::SemaContext& ctx;
     const sema::Symbol* param;
@@ -3640,159 +3640,88 @@ struct FrameNullableParamScan {
                isParamMoveTransfer(a.value.get());
     }
 
-    // finally-body walker: deny ANY occurrence of the parameter (borrow or
-    // discharge). The outer stmt()/expr() allow a bare identifier only in
-    // specific safe positions (the marked-adoption RHS, `p.F` borrow read);
-    // from the §29.8 / §30.1 viewpoint a finally-body occurrence is at best a
-    // false-positive (a borrow read that the frame doesn't double-free) and
-    // at worst a duplicate-discharge (a marked adoption the iterator's
-    // re-driven finally chains would lower twice). Either way, conservatively
-    // reject. // per §29.8 / §30.1
-    void finallyStmt(const ast::Stmt* s) {
-        if (!ok || !s) return;
-        if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
-            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(es->expr.get())) {
-                if (ctx.exprSymbol(*id) == param) ok = false;
-                return;
-            }
-            // Any expression-level occurrence of the parameter (member access,
-            // call argument, etc.) inside finally: deny.
-            finallyExpr(es->expr.get());
-            return;
+    // Is `e` the parameter, also under `!` or `as`?
+    bool isParamValue(const ast::Expr* e) const {
+        for (;;) {
+            if (auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e))
+                e = bang->operand.get();
+            else if (auto* as = dynamic_cast<const ast::TypeTestExpr*>(e); as && as->op == "as")
+                e = as->operand.get();
+            else
+                return isParamRef(e);
         }
-        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
-            if (ld->initializer) {
-                if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(ld->initializer.get())) {
-                    if (ctx.exprSymbol(*id) == param) ok = false;
-                    return;
-                }
-                finallyExpr(ld->initializer.get());
-            }
-            return;
-        }
-        if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
-            for (auto& b : ts->body) finallyStmt(b.get());
-            for (auto& ca : ts->catches) {
-                if (ca.body) finallyStmt(ca.body.get());
-            }
-            for (auto& b : ts->finallyBody) finallyStmt(b.get());
-            return;
-        }
-        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
-            for (auto& b : is->ifBranch.body) finallyStmt(b.get());
-            for (auto& br : is->elifBranches)
-                for (auto& b : br.body) finallyStmt(b.get());
-            for (auto& b : is->elseBody) finallyStmt(b.get());
-            return;
-        }
-        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
-            for (auto& b : ws->body) finallyStmt(b.get());
-            return;
-        }
-        if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
-            for (auto& b : fs->body) finallyStmt(b.get());
-            return;
-        }
-        if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
-            for (auto& b : d->body) finallyStmt(b.get());
-            return;
-        }
-        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
-            finallyExpr(r->value.get());
-            return;
-        }
-        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
-            finallyExpr(as->target.get());
-            finallyExpr(as->value.get());
-            return;
-        }
-        if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
-            finallyExpr(ds->value.get());
-            return;
-        }
-        if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
-            finallyExpr(ys->value.get());
-            return;
-        }
-        if (auto* es = dynamic_cast<const ast::ThrowStmt*>(s)) {
-            finallyExpr(es->value.get());
-            return;
-        }
-        if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
-            finallyExpr(inc->target.get());
-            return;
-        }
-        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
-            finallyExpr(lc->value.get());
-            return;
-        }
-        // Any other shape — deny conservatively.
-        ok = false;
     }
 
-    void finallyExpr(const ast::Expr* e) {
-        if (!ok || !e) return;
-        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
-            if (ctx.exprSymbol(*id) == param) ok = false;
-            return;
+    // The walk over a node of any kind that counts the uses of the parameter and those
+    // that only read it: a member of it, a test, a borrowed argument (§36.5).
+    struct Uses {
+        const FrameNullableParamScan& scan;
+        int all = 0;
+        int reads = 0;
+
+        void read(const ast::Expr* e) { reads += scan.isParamValue(e) ? 1 : 0; }
+        static bool isNull(const ast::Expr* e) {
+            return dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
         }
-        if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
-            finallyExpr(m->target.get()); return;
+
+        void arguments(const ast::Expr* callee, const std::vector<ast::CallArgument>& args) {
+            const auto* method = dynamic_cast<const sema::MethodSymbol*>(
+                callee ? scan.ctx.exprSymbol(*callee) : nullptr);
+            if (!method || method->params.size() != args.size()) return;
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                const auto* formal =
+                    dynamic_cast<const sema::ParameterSymbol*>(method->params[i]);
+                if (formal && formal->modifier.empty() && args[i].modifier.empty() &&
+                    args[i].name.empty())
+                    read(args[i].value.get());
+            }
         }
-        if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
-            finallyExpr(m->target.get()); return;
+
+        void operator()(const ast::Expr& e) {
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
+                if (scan.isParamRef(id) || id->name == scan.param->name) ++all;
+            } else if (auto* marked = dynamic_cast<const ast::MarkedTransferExpr*>(&e)) {
+                if (marked->name == scan.param->name) ++all;
+            } else if (auto* lambda = dynamic_cast<const ast::LambdaExpr*>(&e)) {
+                // A closure that captures it may run at any time.
+                Uses inner{scan};
+                auto none = [](const ast::Stmt&) {};
+                ownership::forEachChild(
+                    *lambda,
+                    [&](const ast::Expr& c) { ownership::walkExprDeep(c, inner, none); },
+                    [&](const ast::Stmt& c) { ownership::walkStmtDeep(c, inner, none); });
+                if (inner.all) ++all;
+            } else if (auto* member = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+                if (member->member != "Dispose") read(member->target.get());
+            } else if (auto* member = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
+                if (member->member != "Dispose") read(member->target.get());
+            } else if (auto* test = dynamic_cast<const ast::TypeTestExpr*>(&e)) {
+                if (test->op != "as") read(test->operand.get());
+            } else if (auto* equal = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+                if (isNull(equal->right.get()) && equal->op != "??") read(equal->left.get());
+                if (isNull(equal->left.get()) && equal->op != "??") read(equal->right.get());
+            } else if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+                arguments(call->callee.get(), call->args);
+            }
         }
-        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
-            finallyExpr(c->callee.get());
-            for (auto& a : c->args) finallyExpr(a.value.get());
-            return;
-        }
-        if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
-            finallyExpr(c->callee.get());
-            for (auto& a : c->args) finallyExpr(a.value.get());
-            return;
-        }
-        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
-            finallyExpr(b->left.get()); finallyExpr(b->right.get()); return;
-        }
-        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
-            finallyExpr(u->operand.get()); return;
-        }
-        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
-            finallyExpr(p->operand.get()); return;
-        }
-        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
-            finallyExpr(t->operand.get()); return;
-        }
-        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
-            finallyExpr(c->condition.get()); finallyExpr(c->thenValue.get());
-            finallyExpr(c->elseValue.get()); return;
-        }
-        if (auto* t = dynamic_cast<const ast::ThrowExpr*>(e)) {
-            finallyExpr(t->operand.get()); return;
-        }
-        if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
-            finallyExpr(r->lo.get()); finallyExpr(r->hi.get());
-            finallyExpr(r->step.get()); return;
-        }
-        if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
-            for (auto& a : n->args) finallyExpr(a.value.get()); return;
-        }
-        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
-            finallyExpr(ix->target.get());
-            for (auto& a : ix->indices) finallyExpr(a.value.get());
-            return;
-        }
-        if (auto* ise = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
-            for (auto& part : ise->parts) finallyExpr(part.expr.get());
-            return;
-        }
-        // Any other shape — deny conservatively.
-        ok = false;
+    };
+
+    // Does nothing in the node move the parameter out or dispose it?
+    bool leaves(const ast::Expr& e) const {
+        Uses uses{*this};
+        auto none = [](const ast::Stmt&) {};
+        ownership::walkExprDeep(e, uses, none);
+        return uses.all == uses.reads;
+    }
+    bool leaves(const ast::Stmt& s) const {
+        Uses uses{*this};
+        auto none = [](const ast::Stmt&) {};
+        ownership::walkStmtDeep(s, uses, none);
+        return uses.all == uses.reads;
     }
 
     void expr(const ast::Expr* e) {
-        if (!ok || !e) return;
+        if (!ok || !e || leaves(*e)) return;
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             // A bare read reached here through a position the allowlist below
             // did not clear — treat it as a possible discharge.
@@ -3908,16 +3837,9 @@ struct FrameNullableParamScan {
             for (auto& part : is->parts) expr(part.expr.get());
             return;
         }
-        if (dynamic_cast<const ast::IntLiteralExpr*>(e) ||
-            dynamic_cast<const ast::FloatLiteralExpr*>(e) ||
-            dynamic_cast<const ast::StringLiteralExpr*>(e) ||
-            dynamic_cast<const ast::CharLiteralExpr*>(e) ||
-            dynamic_cast<const ast::BoolLiteralExpr*>(e) ||
-            dynamic_cast<const ast::NullLiteralExpr*>(e))
-            return;  // child-free leaves
         // Anything else (lambdas, `case`/`when` expressions, binding atoms,
-        // marked transfers, collection literals, `with`, …) may hide a
-        // discharge in a position this scan does not model.
+        // marked transfers, collection literals, `with`, …) uses the parameter
+        // in a position that this scan does not model.
         ok = false;
     }
 
@@ -3970,7 +3892,14 @@ struct FrameNullableParamScan {
             return;
         }
         if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
-            expr(ys->value.get()); return;   // `yield return p` → reject
+            // `yield return p`: a borrow in an iterator that lends its elements,
+            // and in an owning one a move whose lowering nulls the frame slot
+            // (§29.8, #11205).
+            const ast::Expr* y = ys->value.get();
+            while (auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(y))
+                y = bang->operand.get();
+            if (!isParamRef(y)) expr(y);
+            return;
         }
         if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
             expr(is->ifBranch.condition.get());
@@ -4003,7 +3932,7 @@ struct FrameNullableParamScan {
             // #2310 / §29.8 / §30.1 (#973a residual): descend into the try body
             // and each catch arm normally — a discharge in either is admitted (the
             // matching lowering sites null the frame slot beside the alloca).
-            // Deny only an occurrence inside the finally body: a marked adoption
+            // In the finally body the parameter may only be read: a marked adoption
             // spelled in a `finally` is lowered TWICE — once on the body's own path
             // and once more when the iterator's Dispose re-runs the pending
             // finally chains for a suspended state — and reasoning about which of
@@ -4017,21 +3946,20 @@ struct FrameNullableParamScan {
                 if (ca.body) stmt(ca.body.get());
             }
             if (!ts->hasFinally) return;
-            // finally body: only an occurrence of the parameter as a discharge is
-            // a problem; a borrow read is fine. Match the same sentinel the
-            // existing deny rules use (treat any occurrence of the parameter as a
-            // possible discharge, so the rest of the scan continues to flag
-            // it).
-            for (auto& b : ts->finallyBody) {
-                finallyStmt(b.get());
-                if (!ok) return;
+            for (auto& b : ts->finallyBody)
+                if (b && !leaves(*b)) ok = false;
+            return;
+        }
+        if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            expr(cs->scrutinee.get());
+            for (auto& arm : cs->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                for (auto& b : arm.stmts) stmt(b.get());
             }
             return;
         }
-        // A `case` / anything else. `case` arms and binding atoms are denied
-        // for the deny-what-is-not-modelled reason (each is a false reject of a
-        // possibly valid program, never a miscompile). // per §29.8 / §30.1
-        ok = false;
+        if (!leaves(*s)) ok = false;
     }
 };
 

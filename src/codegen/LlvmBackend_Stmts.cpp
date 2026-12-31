@@ -8814,6 +8814,16 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             builder_.SetInsertPoint(contBB2);
                         }
                         builder_.CreateStore(v, cvField);
+                        if (iterIsOwningIter_) {
+                            // Per §29.8 the frame does not dispose an `owned`
+                            // parameter that the body has moved out of.
+                            const ast::Expr* moved = ys->value.get();
+                            while (auto* bang =
+                                       dynamic_cast<const ast::PostfixBangExpr*>(
+                                           moved))
+                                moved = bang->operand.get();
+                            nullStateMachineOwnedParamCapture(moved);
+                        }
                     }
                 }
             }
