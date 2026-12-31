@@ -170,3 +170,35 @@ end Rest;
     BEZEL_EXPECT_EQ(notRefused(closures, "closure capturing `s` is assigned to `f`"),
                     std::string());
 }
+
+// §17.11: the default of a nullable type is `null`, so it is a null source (§9.7).
+BEZEL_TEST(record_over_a_temporary_11186, default_is_a_null_source_spec_17_11) {
+    const std::string types = R"(end Program;
+public record Opt(It: Item?, K: int);
+public choice May
+  Some(It: Object?),
+  None;
+end May;
+)";
+    const auto over = [&](const std::string& body, const std::string& member = "") {
+        std::string text = program(body, member);
+        const std::string end = "end Program;\n";
+        return text.replace(text.rfind(end), end.size(), types);
+    };
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"record", over("var p := new Opt(default(Item?), 1); Console.WriteLine(p.K);"),
+                    "1\n"},
+                   {"choice", over("var c := May.Some(default(Object?)); Console.WriteLine((case c "
+                                   "of Some(_) => 1, None => 0));"),
+                    "1\n"},
+                   {"returned", over("Console.WriteLine(Get().K);",
+                                     "static method Get(): Opt => new Opt(default(Item?), 3);"),
+                    "3\n"},
+                   {"arm", over("var p := new Opt((if kept.N > 9 then kept else default(Item?)), "
+                                "2); Console.WriteLine(p.K);"),
+                    "2\n"},
+                   {"with", over("var p := new Opt(kept, 4); var q := p with (It := "
+                                 "default(Item?)); Console.WriteLine(q.It is null);"),
+                    "True\n"}}),
+        std::string());
+}

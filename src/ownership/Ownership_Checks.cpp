@@ -10204,7 +10204,10 @@ bool MethodOwnership::typeHoldsReference(
 
 // §9.7: see the header.
 bool MethodOwnership::isNullSourceExpr(const ast::Expr& e) {
-    if (dynamic_cast<const ast::NullLiteralExpr*>(&e)) return true;
+    // A default holds null at every reference (§17.11): `string` has none, nor a choice.
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::DefaultExpr*>(&e))
+        return true;
     if (dynamic_cast<const ast::ConditionalExpr*>(&e) ||
         dynamic_cast<const ast::CaseExpr*>(&e)) {
         bool all = true;
@@ -10214,10 +10217,6 @@ bool MethodOwnership::isNullSourceExpr(const ast::Expr& e) {
         return all;
     }
     const sema::TypeRef* type = ctx_.exprType(e);
-    // The token's default is `CancellationToken.None`.
-    if (const auto* d = dynamic_cast<const ast::DefaultExpr*>(&e))
-        return common::isCancellationTokenType(
-            d->type ? ctx_.resolvedType(*d->type) : type);
     const std::vector<ast::CallArgument>* args = nullptr;
     CalleeFormals formals;
     if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
