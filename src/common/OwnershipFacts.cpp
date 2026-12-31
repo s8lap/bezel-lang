@@ -938,6 +938,42 @@ bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx) {
     return functionValueReturnsOwned(*call->callee);
 }
 
+static const ast::Expr* throughForceUnwrap(const ast::Expr* e);
+
+bool returnTypeAnnouncesTransfer(const sema::TypeRef* declared, bool isAsync) {
+    if (!declared || declared->kind != sema::TypeRef::Kind::Named ||
+        declared->declaration || declared->isResolvedTypeParam())
+        return false;
+    const std::string_view head = declared->headName();
+    if (!isAsync) return isTaskFamilyHead(head) || isIterableInterfaceHead(head);
+    if (!isTaskFamilyHead(head) || declared->genericArgs.empty()) return false;
+    return head == "OwningTask" || isClassLikeResult(declared->genericArgs[0]);
+}
+
+const ast::IdentifierExpr* redundantlyMovedReturnOperand(
+    const ast::Expr& value, const sema::SemaContext& ctx) {
+    const auto* marked = dynamic_cast<const ast::UnaryExpr*>(&value);
+    if (!marked || marked->op != "move" || !marked->operand) return nullptr;
+    // The `!` is transparent to the marker (§17.8).
+    const auto* named = dynamic_cast<const ast::IdentifierExpr*>(
+        throughForceUnwrap(marked->operand.get()));
+    const sema::Symbol* source = named ? ctx.exprSymbol(*named) : nullptr;
+    return dynamic_cast<const sema::LocalSymbol*>(source) ||
+                   dynamic_cast<const sema::ParameterSymbol*>(source)
+               ? named
+               : nullptr;
+}
+
+std::string redundantReturnMarkerMessage(std::string_view name,
+                                         bool expressionBody) {
+    return std::string("the `move` marker is redundant on ") +
+           (expressionBody ? "an expression body" : "a `return` operand") +
+           " — the owned return type already announces the ownership transfer; "
+           "write `" +
+           (expressionBody ? "=> " : "return ") + std::string(name) +
+           "` without `move` (§38.1; K3.13 marker economy; K3.2 return; §17.8)";
+}
+
 // §36.4, stdlib §4.5 / §4.7 / §4.9 (#860): the built-in members with an
 // `out owned` slot, and the slot's position. See the header.
 bool builtinOutOwnedArg(const ast::Expr* callee, std::size_t argPos,

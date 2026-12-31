@@ -44,7 +44,7 @@ BEZEL_TEST(generic_owned_type_param_return_string_11005,
     printsCleanly(runAotChecked(R"BZL(module M;
 import System;
 public class G
-  public static method Id<T>(owned x: T): owned T => move x;
+  public static method Id<T>(owned x: T): owned T => x;
   public static method Block<T>(owned x: T): owned T
     return x;
   end Block;
@@ -75,7 +75,7 @@ BEZEL_TEST(generic_owned_type_param_return_string_11005,
     printsCleanly(runAotChecked(R"BZL(module M;
 import System;
 public class G
-  static method In<T>(owned x: T): owned T => move x;
+  static method In<T>(owned x: T): owned T => x;
   public static method Arrow<T>(owned x: T): owned T => G.In<T>(move x);
   public static method Local<T>(owned x: T): owned T
     var y := G.In<T>(move x);
@@ -109,7 +109,7 @@ public interface IId<T>
   method Id(owned x: T): owned T;
 end IId;
 public class B<T>: IId<T>
-  public virtual method Id(owned x: T): owned T => move x;
+  public virtual method Id(owned x: T): owned T => x;
 end B;
 public class D<T>: B<T>
   public override method Id(owned x: T): owned T
@@ -168,7 +168,7 @@ BEZEL_TEST(generic_owned_type_param_return_string_11005,
     mods.push_back({"Lib", R"BZL(module Lib;
 import System;
 public class C<T>
-  public method Id(owned x: T): owned T => move x;
+  public method Id(owned x: T): owned T => x;
 end C;
 )BZL"});
     mods.push_back({"App", R"BZL(module App;

@@ -29,7 +29,7 @@ public class S
   public static method Drain(owned r: R): () r.N := 2; end Drain;
   public static method Apply(f: () -> int): int => f();
   public static method Sink(view: R, owned c: R): int c.Dispose(); return view.N; end Sink;
-  public static method Id(owned r: R): owned R => move r;
+  public static method Id(owned r: R): owned R => r;
 end S;
 public class K
   public V: int := 0;

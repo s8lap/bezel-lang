@@ -88,7 +88,6 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, query_holds_a_fresh_colle
             {{"return", program(use, yields + "return " + query + "; end Get;")},
              {"expression body", program(use, yields + "=> " + query + ";")},
              {"named", program(use, yields + "var q := " + query + "; return q; end Get;")},
-             {"moved", program(use, yields + "var q := " + query + "; return move q; end Get;")},
              {"`yield return`",
               program("for var q in All() do Console.WriteLine(q.Count()); end;",
                       "static method All(): IEnumerable<IEnumerable<Item>> yield return " + query +

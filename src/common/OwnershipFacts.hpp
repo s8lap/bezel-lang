@@ -48,6 +48,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,6 +60,7 @@ struct Stmt;
 struct ForStmt;
 struct CallArgument;
 struct CallExpr;
+struct IdentifierExpr;
 struct IndexExpr;
 struct MethodDecl;
 struct BindExpr;
@@ -475,6 +477,22 @@ const ast::Expr& builderFluentRoot(const ast::Expr& e,
 // returns (`returnValueIsFreshOwned`), the lambda at a plain slot
 // (`checkConcreteSlotLambdaBody`) and the inferred lambda's own return slot.
 bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx);
+
+// Does a return of type `declared` announce the transfer without `owned`: a
+// `Task`-family or iterable-family type (§36.4), and in an `async` body the
+// result position of `OwningTask<T>`, or of `Task<T>` at a class or interface
+// `T` (§30.2)? A type parameter announces nothing. // per §38.1, v0.387
+bool returnTypeAnnouncesTransfer(const sema::TypeRef* declared, bool isAsync);
+
+// The marker rule at a return that announces the transfer (§38.1, v0.387): the
+// local or parameter that `value` marks with `move`, or null when the operand
+// carries no redundant marker (`move` out of a field, no `move`).
+const ast::IdentifierExpr* redundantlyMovedReturnOperand(
+    const ast::Expr& value, const sema::SemaContext& ctx);
+
+// The diagnostic for it. `expressionBody`: the operand is the body of `=>`.
+std::string redundantReturnMarkerMessage(std::string_view name,
+                                         bool expressionBody);
 
 // §28.3 K3.4 (v0.209, #2080; extended #4006 for the `move` spelling; #4016):
 // true when `e` is a BARE `move <identifier>` — the spec's CURRENT canonical

@@ -8172,6 +8172,14 @@ private:
                                         const TypeRef* declared,
                                         std::size_t arityCandidates);
 
+    // fix #11621 (§38.1, v0.387): `move x` over the lambda's own binding is a
+    // redundant marker where its return announces the transfer.
+    void checkRedundantMoveOnLambdaReturns(const ast::LambdaExpr& lam,
+                                           bool returnsOwned,
+                                           const TypeRef* declaredRet);
+    // A lambda may be typed more than once.
+    std::unordered_set<const ast::Expr*> redundantLambdaMovesReported_;
+
     // fix #2758 (§23.5, v0.241): "Index arguments are **positional-only**. The
     // named-argument form (`Identifier :=`, §22.5) is not admitted at an index
     // position — a compile error naming this rule." An IndexExpr's indices

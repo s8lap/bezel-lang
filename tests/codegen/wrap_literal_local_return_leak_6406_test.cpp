@@ -118,15 +118,19 @@ BEZEL_TEST(wrap_literal_local_return_leak_6406,
         "      for var x in Consume.F() do s := s + x; end; "));
 }
 
-// `return move a;` — the §28.8.1 transfer mark spelling of the same return.
+// `return move a;` is refused since #11621: an iterable-family return announces
+// the transfer (K3.2), so the marker is redundant (§38.1, v0.387).
 BEZEL_TEST(wrap_literal_local_return_leak_6406,
-           array_literal_local_move_returned_spec_28_3_7) {
-    expectCleanSum1800(program(
+           array_literal_local_move_returned_rejected_spec_38_1) {
+    auto r = bezel::test::runAot(program(
         "  public static method F(): IEnumerable<int> "
         "    var a: Array<int> := [1, 2, 3]; "
         "    return move a; "
         "  end F; ",
         kBoundUse));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "the `move` marker is redundant on a `return` operand"));
 }
 
 // Generic `T`: the element size is resolved at the instantiation (#8240) and

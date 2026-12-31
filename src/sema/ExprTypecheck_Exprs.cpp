@@ -1754,6 +1754,37 @@ void ExprTC::checkIndexArgTypes(const ast::IndexExpr& ix, const ast::Expr& e,
 // `Object`, nullable or not) or a Named slot with a resolved declaration — a
 // bare type-parameter slot is not judged here (it may still be an
 // unsubstituted callee type parameter).
+// fix #11621 (§38.1, v0.387): the marker rule of a method's return, at a
+// lambda "with such a return". `declaredRet` is the lambda's ascription or the
+// return slot of its target; an inferred return announces nothing. A captured
+// binding is left to the ownership pass, which refuses its transfer whatever
+// the spelling (§38.1 *Captured owned bindings*).
+void ExprTC::checkRedundantMoveOnLambdaReturns(const ast::LambdaExpr& lam,
+                                               bool returnsOwned,
+                                               const TypeRef* declaredRet) {
+    if (!returnsOwned &&
+        !common::returnTypeAnnouncesTransfer(declaredRet, lam.isAsync))
+        return;
+    forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+        const ast::IdentifierExpr* id =
+            common::redundantlyMovedReturnOperand(*value, ctx_);
+        if (!id) return;
+        const auto* local =
+            dynamic_cast<const LocalSymbol*>(ctx_.exprSymbol(*id));
+        const bool own =
+            local ? local->decl &&
+                        local->decl->span.begin.offset >= lam.span.begin.offset &&
+                        local->decl->span.end.offset <= lam.span.end.offset
+                  : std::any_of(lam.params.begin(), lam.params.end(),
+                                [&](const auto& p) { return p.name == id->name; });
+        if (own && redundantLambdaMovesReported_.insert(value).second)
+            ctx_.diagnostics().report(
+                Severity::Error, value->span.begin,
+                common::redundantReturnMarkerMessage(id->name,
+                                                     !lam.isBlockBody));
+    });
+}
+
 void ExprTC::checkIndexerLambdaArgAdmission(const ast::LambdaExpr& lam,
                                             const TypeRef* declared,
                                             std::size_t arityCandidates) {
@@ -24854,6 +24885,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         *inferredReturnCell_ = true;
                 });
             }
+            checkRedundantMoveOnLambdaReturns(
+                *lam, lamTargetRetOwned, ascribedRet ? ascribedRet : lamTargetRet);
             ctx_.setExprType(lam, lamTy);
         }
     } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&e)) {

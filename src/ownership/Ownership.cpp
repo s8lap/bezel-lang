@@ -5391,81 +5391,19 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
     }
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
         if (rs->value) {
-            // §28.3 K3.13 (marker economy) / K3.2 (return under an owned or
-            // mint-announcing return type): `return move x;` is rejected as
-            // redundant — the `return` keyword / declared return type already
-            // announces the ownership transfer (the [consume table](#sec-consume-table)
-            // K3.2 row, Spelling column = "none"). Per K3.13 the marker is admitted
-            // at the marker-required consuming positions and only at those.
-            //
-            // Bounded to LOCAL or PARAMETER sources. A field move
-            // `return move _f;` is NOT redundant even under an owned return —
-            // the field's slot needs the explicit marker to drive the K9.2
-            // restoration tracking, and the §28.8.1 terminal-move /
-            // not-reassigned diagnostic that owns those cases must continue to
-            // fire (`s28_8_1_0002`, etc.).
-            if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(rs->value.get())) {
-                if (ue->op == "move" &&
-                    (returnOwned_ ||
-                     // fix #4647 (§28.3 K3.13/K3.2, v0.315): also flag the
-                     // redundant marker when the return type is mint-announcing
-                     // (OwningTask always; Task in a non-async body). The
-                     // declared return type already announces the transfer in
-                     // these positions too.
-                     (returnType_ &&
-                      returnType_->kind == ast::TypeKind::Named &&
-                      returnType_->name &&
-                      !returnType_->name->parts.empty() &&
-                      common::isTaskFamilyHead(
-                          returnType_->name->parts.front()) &&
-                      // fix #11548 (§2.7 rule 1, v0.377): a return type that
-                      // names a TYPE PARAMETER is not the task — the
-                      // parameter does not announce a task-frame transfer, so
-                      // the `move` marker is not redundant there.
-                      !returnTypeIsTypeParameter() &&
-                      !isAsync_))) {
-                    // fix #5144 / §17.8 (v0.309): `return move x!;` is the SAME
-                    // redundant marker as `return move x;` — the `!` is
-                    // transparent to the marker (§17.8). The pre-fix check
-                    // matched only a bare `IdentifierExpr` operand, so
-                    // `return move x!` slipped through with `checkOwnedReturn
-                    // DirectBorrow`'s own PostfixBang arm carrying the accept
-                    // for the bare `return x!` form. After the #5144 peel in
-                    // the borrow classifier, `return move x!` is the only
-                    // marker-required-position form that needs the redundant
-                    // marker reported — peel a single `!` to the underlying
-                    // identifier for the binding name. // per §17.8, §28.3
-                    const ast::IdentifierExpr* id = nullptr;
-                    if (auto* idInner =
-                            dynamic_cast<const ast::IdentifierExpr*>(
-                                ue->operand.get())) {
-                        id = idInner;
-                    } else if (auto* pb =
-                                   dynamic_cast<const ast::PostfixBangExpr*>(
-                                       ue->operand.get())) {
-                        id = dynamic_cast<const ast::IdentifierExpr*>(
-                            pb->operand.get());
-                    }
-                    if (id) {
-                        auto* sym = ctx_.exprSymbol(*id);
-                        bool sourceIsLocalOrParam =
-                            sym && (dynamic_cast<sema::LocalSymbol*>(sym) ||
-                                    dynamic_cast<sema::ParameterSymbol*>(sym));
-                        if (sourceIsLocalOrParam && !isArrowBody_) {
-                            report(
-                                Severity::Error, ue->span.begin,
-                                std::string("the `move` marker is redundant "
-                                            "on a `return` operand — the owned "
-                                            "return type already announces the "
-                                            "ownership transfer; write "
-                                            "`return ") +
-                                    std::string(id->name) +
-                                    "` without `move` (§28.3 K3.13 marker "
-                                    "economy; K3.2 return; §17.8 v0.309)");
-                        }
-                    }
-                }
-            }
+            // §38.1, v0.387: `return move x;`, and an expression body
+            // `=> move x`, over a local or a parameter is an error where the
+            // return type announces the transfer: there is one spelling per
+            // site. Taking a value out of a field (`move _f`) is not affected.
+            if (returnOwned_ ||
+                (returnType_ && !returnTypeIsTypeParameter() &&
+                 common::returnTypeAnnouncesTransfer(
+                     ctx_.resolvedType(*returnType_), isAsync_)))
+                if (const ast::IdentifierExpr* id =
+                        common::redundantlyMovedReturnOperand(*rs->value, ctx_))
+                    report(Severity::Error, rs->value->span.begin,
+                           common::redundantReturnMarkerMessage(id->name,
+                                                                isArrowBody_));
             // fix #5949 follow-up (§30.5 kind 1, v0.338): publish to codegen
             // whether a `Task<Object>` body's operand is OWNED here. Read
             // BEFORE handleReturn discharges the binding; assigned (not OR-ed)

@@ -124,26 +124,13 @@ BEZEL_TEST(redundant_marker_mint_announcing_return_4647,
 }
 
 // ---------------------------------------------------------------------------
-// ACCEPT: an `async` method returning OwningTask<T> is EXEMPT from the
-// redundant-marker check as the compiler stands. In an async body the
-// declared `OwningTask<T>` names the RESULT type (§30.5, v0.376), so
-// `return move x;` there is the task's result — the frame owns it
-// (§30.1, v0.376) and the caller's bare return position is not the
-// position K3.2's row speaks of. The `!isAsync_` guard is therefore what
-// the compiler does today.
-//
-// DIVERGENCE, reported as issue material and not settled here: §30.5
-// (v0.376) reads "the announcing `return` type may be one that wraps
-// `owned T` (such as `OwningTask<T>` — in whose `async` body `return c;`
-// of a named owned binding is K3.2's marker-free consume, and `return move
-// c;` the redundant marker of §38.1)", and K3.2's row lists the async
-// body's result operand among the marker-free positions. On that reading
-// this row's program is REFUSED and the row flips. This lane is tests-only
-// and does not change the compiler's verdict; the row keeps pinning what
-// the compiler does, and the gap is filed for the coordinator.
+// REJECT: in an `async` body the return type announces the transfer of its
+// RESULT. §30.5 (v0.387): "In an `async` body of that type, `return c;` of a
+// named owned binding is K3.2's marker-free consume, and `return move c;` is
+// the redundant marker of §38.1." Accepted until #11621.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(redundant_marker_mint_announcing_return_4647,
-           async_return_move_through_owning_task_accepted_spec_28_3_K3_2) {
+           async_return_move_through_owning_task_rejected_spec_38_1) {
     auto r = parseAndCheckOwnership(
         "module M; class Res end Res; class C "
         "  public static async method Make(): OwningTask<Res> "
@@ -151,7 +138,9 @@ BEZEL_TEST(redundant_marker_mint_announcing_return_4647,
         "    return move x; "
         "  end Make; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(errorSays(
+        r, "the `move` marker is redundant on a `return` operand"));
+    BEZEL_EXPECT_EQ(errorCount(r), 1);
 }
 
 // ---------------------------------------------------------------------------

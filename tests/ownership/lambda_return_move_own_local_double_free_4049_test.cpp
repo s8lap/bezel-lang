@@ -44,6 +44,11 @@
 // repro and asserts the FINAL `Res.live == 0`. ASan is on (`runAotChecked`)
 // so a real double-free aborts before the assertion is reached.
 //
+// #11621 (§38.1, v0.387): under a declared `owned` return `return move x;` is
+// the redundant-marker error. The first two rows keep the marker, at a lambda
+// whose return is inferred; the call-argument and returned-lambda rows have an
+// `owned` slot and return `x` bare.
+//
 // per §28.3, §28.8, v0.294
 
 #include <string>
@@ -95,7 +100,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "  public static method Main(): int "
         "    var i := 0; "
         "    while i < 500 do "
-        "      var mk: () -> owned Res := lambda() => do "
+        "      const mk := lambda() => do "
         "        var x := new Res(9); "
         "        return move x; "
         "      end; "
@@ -122,7 +127,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "    var i := 0; "
         "    while i < 500 do "
         "      var mk: () -> owned Res := lambda() => do "
-        "        var inner: () -> owned Res := lambda() => do "
+        "        const inner := lambda() => do "
         "          var y := new Res(7); "
         "          return move y; "
         "        end; "
@@ -160,7 +165,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "    while i < 500 do "
         "      total := total + Sink(lambda() => do "
         "        var x := new Res(9); "
-        "        return move x; "
+        "        return x; "
         "      end); "
         "      i := i + 1; "
         "    end; "
@@ -185,7 +190,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "  public static method Factory(): () -> owned Res "
         "    return lambda() => do "
         "      var x := new Res(9); "
-        "      return move x; "
+        "      return x; "
         "    end; "
         "  end Factory; "
         "  public static method Main(): int "
