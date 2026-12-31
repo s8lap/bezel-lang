@@ -389,13 +389,15 @@ void Emitter::collectSuspendLocals(
                     // this it took the i32 default — but a class/string/wide
                     // element (a ptr, or a value struct) overflows the i32 frame
                     // slot into the adjacent outerTask field on spill → SIGSEGV.
-                    // Derive the element type from the iterable's element
-                    // (genericArgs[0]), exactly as the for-loop lowering does
-                    // (LlvmBackend_Stmts.cpp). Range loops keep the i32 default
-                    // (a RangeExpr iterable has no genericArgs).
-                    if (auto* it = ctx_.exprType(*fs->iterable))
-                        if (!it->genericArgs.empty() && it->genericArgs[0])
-                            ty = lowerTypeRef(it->genericArgs[0]);
+                    // Derive it from the iterable's element, as sema does. A
+                    // range that has no type keeps the i32 default.
+                    const sema::TypeRef* element = nullptr;
+                    if (!dynamic_cast<const ast::RangeExpr*>(fs->iterable.get()))
+                        element = forVarType(fs);
+                    else if (auto* range = ctx_.exprType(*fs->iterable);
+                             range && !range->genericArgs.empty())
+                        element = range->genericArgs[0];
+                    if (element) ty = lowerTypeRef(element);
                 }
                 // §27.5 / §30 (#808 exposure): a captured loop variable is
                 // cell-boxed too — its frame field must be ptr-typed (see the

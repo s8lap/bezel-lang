@@ -12110,6 +12110,21 @@ void Emitter::registerForLoopSpillSlots(
     if (!containsYield(fs.body) && !containsAwait(fs.body)) return;
     for (llvm::AllocaInst* s : slots)
         if (s) keepSlotInFrame(s);
+    // Per §29.7 the `finally` bodies of an abandoned iterator run in `Dispose`,
+    // which reads the loop variable from its frame field. A captured variable has
+    // a second field, for the value; the first is for the cell of the pass.
+    auto variable = locals_.find(&fs);
+    const auto& valueFields =
+        smLocalPreBoxField_.count(&fs) ? smLocalPreBoxField_ : smLocalFields_;
+    auto field = valueFields.find(&fs);
+    if (smKind_ == SuspendKind::Await || variable == locals_.end() ||
+        field == valueFields.end() ||
+        std::find(slots.begin(), slots.end(), variable->second) == slots.end())
+        return;
+    const llvm::DataLayout& layout = module_->getDataLayout();
+    if (layout.getTypeAllocSize(variable->second->getAllocatedType()) ==
+        layout.getTypeAllocSize(smStateStruct_->getElementType(field->second)))
+        mapSuspendLocalSlot(&fs, variable->second);
 }
 
 bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
@@ -12460,6 +12475,8 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
     llvm::Type* arrSlotTy = litArrTy;
     llvm::Value* arrAddr =
         litArrAddr ? litArrAddr : lvalueAddr(*fs.iterable, arrSlotTy);
+    // The array itself where this loop made it.
+    llvm::AllocaInst* valueSlot = litArrAddr;
     llvm::AllocaInst* sourceTemp = nullptr;
     const sema::TypeRef* sourceTempTy = nullptr;
     // If the iterable is an expression (e.g. a method call returning [N]T),
@@ -12483,7 +12500,7 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
         if (!at) return false;
         llvm::AllocaInst* tmp = entryAlloca(at);
         builder_.CreateStore(v, tmp);
-        arrAddr = tmp;
+        arrAddr = valueSlot = tmp;
         arrSlotTy = at;
         // #9543 (§37.8, §15.1, v0.375): the value arrived with a reference
         // per slot (`holdsStringSlots`); the temporary holds them for the
@@ -12521,6 +12538,7 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
     // Element value slot — what the body sees as `x`.
     auto* varSlot = entryAlloca(elemTy);
     locals_[&fs] = varSlot;
+    registerForLoopSpillSlots(fs, {idxSlot, varSlot, valueSlot});
 
     auto* condBB = llvm::BasicBlock::Create(llvm_, "far.cond", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "far.body", currentFn_);
