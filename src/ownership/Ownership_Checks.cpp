@@ -25434,13 +25434,29 @@ void MethodOwnership::noteBorrowFlow(sema::Symbol* s, std::uint32_t at) {
         if (taker != s) borrowFlows_[s][taker].push_back(at);
 }
 
+static bool holdsLoopJump(const ast::Stmt& s) {
+    bool jumps = false;
+    forEachNestedStmt(s, [&](const ast::Stmt& part) {
+        jumps = jumps || dynamic_cast<const ast::BreakStmt*>(&part) ||
+                dynamic_cast<const ast::ContinueStmt*>(&part);
+    });
+    return jumps;
+}
+
 bool MethodOwnership::throwSkips(const LoopBodyScan& loop, std::uint32_t site) const {
     const TryBody* around = nullptr;
-    for (const TryBody& body : tryBodies_)
-        if (body.holds(loop.begin) && (!around || body.begin > around->begin))
-            around = &body;
-    return around && around->holds(site) &&
-           std::none_of(loopBodySpans_.begin(), loopBodySpans_.end(),
+    for (std::uint32_t inner = UINT32_MAX;; inner = around->begin) {
+        around = nullptr;
+        for (const TryBody& body : tryBodies_)
+            if (body.holds(loop.begin) && body.begin < inner &&
+                (!around || body.begin > around->begin))
+                around = &body;
+        if (!around) return true;  // it leaves the body
+        if (around->holds(site)) break;
+        // The statement's own end may touch the start of the next one.
+        if (!around->caughtLeaves || site < around->whole) return false;
+    }
+    return std::none_of(loopBodySpans_.begin(), loopBodySpans_.end(),
                         [&](const LoopBodyScan& outer) {
                             return outer.begin < around->begin && around->begin <= outer.end;
                         });
@@ -26049,6 +26065,7 @@ void MethodOwnership::collectBorrowUsesOfArm(
     arm.end = body.back()->span.end.offset;
     arm.unreachedUntil = armsEnd;
     arm.rebinds = std::move(borrowArms_.back().rebinds);
+    arm.reboundInTry = std::move(borrowArms_.back().reboundInTry);
     borrowArms_.pop_back();
     for (const auto& s : body)
         if (s)
@@ -26373,7 +26390,15 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
             borrowTries_.push_back({ts->body.front()->span.begin.offset,
                                     ts->body.back()->span.end.offset, borrowUseCondDepth_, {}});
         collectBorrowUses(ts->body);
+        TryRebinds onNormalEnd;
         if (!ts->body.empty()) {
+            onNormalEnd = borrowTries_.back().rebinds;
+            const auto leaves = [](const ast::CatchArm& arm) {
+                return arm.body && stmtNeverFallsThrough(*arm.body) && !holdsLoopJump(*arm.body);
+            };
+            borrowTries_.back().caughtLeaves =
+                std::all_of(ts->catches.begin(), ts->catches.end(), leaves);
+            borrowTries_.back().whole = ts->span.end.offset;
             tryBodies_.push_back(std::move(borrowTries_.back()));
             borrowTries_.pop_back();
         }
@@ -26385,11 +26410,34 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
             // ordinary operand read and was never walked (only the arm body
             // was), so a borrow stored by the guard went unseen.
             if (arm.guard) recordBorrowUseExpr(*arm.guard);
-            if (arm.body) collectBorrowUsesStmt(*arm.body);
+            if (!arm.body) continue;
+            borrowTries_.push_back({0, 0, borrowUseCondDepth_, {}});
+            collectBorrowUsesStmt(*arm.body);
+            const TryRebinds ofArm = std::move(borrowTries_.back().rebinds);
+            borrowTries_.pop_back();
+            // Only what every way past the statement assigns is assigned by it.
+            const bool jumps = holdsLoopJump(*arm.body);
+            if (jumps || !stmtNeverFallsThrough(*arm.body))
+                std::erase_if(onNormalEnd, [&](const auto& of) {
+                    return jumps || !ofArm.count(of.first);
+                });
         }
         if (ts->hasFinally) --borrowUseTryDepth_;
+        borrowTries_.push_back({0, 0, borrowUseCondDepth_, {}});
         collectBorrowUses(ts->finallyBody);
+        const TryRebinds onEveryEnd = std::move(borrowTries_.back().rebinds);
+        borrowTries_.pop_back();
         --borrowUseCondDepth_;
+        // An exception that no `catch` here takes leaves the code that this nesting holds.
+        for (const auto& [holder, rebinds] : onEveryEnd)
+            for (const BorrowRebind& rebind : rebinds) noteBorrowRebindOf(holder, rebind);
+        std::uint32_t end = ts->body.empty() ? 0 : ts->body.back()->span.end.offset;
+        for (const auto& arm : ts->catches)
+            if (arm.body) end = std::max(end, arm.body->span.end.offset);
+        if (!ts->finallyBody.empty())
+            end = std::max(end, ts->finallyBody.back()->span.end.offset);
+        for (const auto& [holder, rebinds] : onNormalEnd)
+            noteBorrowRebindOf(holder, {rebinds.back().begin, end, /*joined=*/true});
         return;
     }
     // issue #9678: statement kinds with no operand are benign; any other kind
@@ -27479,10 +27527,13 @@ void MethodOwnership::noteBorrowRebind(const ast::IdentifierExpr& target,
 
 void MethodOwnership::noteBorrowRebindOf(const sema::Symbol* holder,
                                          BorrowRebind rebind) {
-    // Not under a `try`, whose `catch` may run before the assignment.
-    if (!borrowArms_.empty() && borrowUseTryDepth_ == 0 &&
-        borrowUseCondDepth_ == borrowArms_.back().depth)
-        borrowArms_.back().rebinds[holder].push_back(rebind);
+    // Under a `try`, whose `catch` may run before the assignment, only the arms' join.
+    if (!borrowArms_.empty() && borrowUseCondDepth_ == borrowArms_.back().depth) {
+        if (borrowUseTryDepth_ == 0)
+            borrowArms_.back().rebinds[holder].push_back(rebind);
+        else
+            borrowArms_.back().reboundInTry.insert(holder);
+    }
     if (!borrowTries_.empty() && borrowUseCondDepth_ == borrowTries_.back().depth)
         borrowTries_.back().rebinds[holder].push_back(rebind);
     if (!loopScanStack_.empty()) {
@@ -27508,12 +27559,13 @@ void MethodOwnership::noteRebindsOfEveryArm(
         scanned.push_back(&*arm);
     }
     if (scanned.empty()) return;
-    std::vector<const sema::Symbol*> everywhere;
-    for (const auto& [holder, rebinds] : scanned.front()->rebinds)
-        if (std::all_of(scanned.begin(), scanned.end(), [&, h = holder](const ArmLeft* arm) {
-                return arm->rebinds.count(h);
-            }))
-            everywhere.push_back(holder);
+    std::unordered_set<const sema::Symbol*> everywhere = scanned.front()->reboundInTry;
+    for (const auto& [holder, rebinds] : scanned.front()->rebinds) everywhere.insert(holder);
+    std::erase_if(everywhere, [&](const sema::Symbol* holder) {
+        return std::any_of(scanned.begin(), scanned.end(), [&](const ArmLeft* arm) {
+            return !arm->rebinds.count(holder) && !arm->reboundInTry.count(holder);
+        });
+    });
     // The statement's own end may touch the start of the next one.
     std::uint32_t end = 0;
     for (const ArmLeft* arm : scanned) end = std::max(end, arm->end);

@@ -2141,6 +2141,8 @@ private:
         std::uint32_t leftLoop = UINT32_MAX;
         // The assignments that every path through the arm reaches.
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+        // The same under a `try` around the arm: an exception may skip them.
+        std::unordered_set<const sema::Symbol*> reboundInTry;
         bool leaves = false;  // the arm holds a `break`, `continue` or `return`
     };
     std::vector<ArmLeft> armsLeft_;
@@ -2152,6 +2154,7 @@ private:
     struct ArmScan {
         unsigned depth;
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+        std::unordered_set<const sema::Symbol*> reboundInTry;
     };
     std::vector<ArmScan> borrowArms_;  // the arms being scanned, innermost last
     // The body of a `try`, with the assignments that stand directly in it: what follows
@@ -2161,12 +2164,16 @@ private:
         std::uint32_t end = 0;
         unsigned depth = 0;
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+        // No `catch` of the `try`, which ends at `whole`, comes to the code after it.
+        bool caughtLeaves = false;
+        std::uint32_t whole = 0;
         bool holds(std::uint32_t at) const { return at >= begin && at <= end; }
     };
+    using TryRebinds = std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>>;
     std::vector<TryBody> tryBodies_;
     std::vector<TryBody> borrowTries_;  // the ones being scanned, innermost last
-    // Whether an exception that leaves the loop skips the code at `site`: both stand in the
-    // body of one `try` that no loop repeats.
+    // Whether an exception that leaves the loop skips the code at `site`: no `try` around
+    // the loop catches it and goes on there, and no loop comes back to it.
     bool throwSkips(const LoopBodyScan& loop, std::uint32_t site) const;
     std::vector<std::uint32_t> borrowJumps_;  // every `break` and `continue`
     // Every expression that may throw, `return` and `yield return`: each may leave a

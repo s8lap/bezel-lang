@@ -252,3 +252,28 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, indexed_store_freezes_nothing_spe
                    "cannot consume `page` here"),
         std::string{});
 }
+
+// §39.2, "some path": every way out of the `try` clears the local.
+BEZEL_TEST(frame_local_holds_its_sources_5698, local_cleared_around_a_try_spec_39_2) {
+    const auto over = [](const std::string& body, const std::string& handler) {
+        return program("var items := new OwningArray<R>(); items.Add(new R(1)); var cur: R? := "
+                       "null; try " + body + " catch Exception => " + handler + " end try; items "
+                       ":= new OwningArray<R>(); Console.WriteLine(cur?.N ?? -1);",
+                       "public class T public static method Up(b: bool) if b then throw new "
+                       "Exception(\"x\"); end; end Up; end T;");
+    };
+    const std::string walk = "for var x in items do cur := x; T.Up(c); end; cur := null;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"body and handler", over(walk, "cur := null;"), "-1\n"},
+                   {"handler that leaves",
+                    over("for var x in items do cur := x; end; cur := null;", "throw;"), "-1\n"}}),
+        std::string{});
+    BEZEL_EXPECT_EQ(
+        notRefused({{"handler that clears nothing", over(walk, "Console.WriteLine(1);")},
+                    {"body that clears nothing",
+                     over("for var x in items do cur := x; end;", "cur := null;")},
+                    {"handler that clears on one arm",
+                     over(walk, "do if items.Count > 1 then cur := null; end; end;")}},
+                   "cannot consume `items` here"),
+        std::string{});
+}

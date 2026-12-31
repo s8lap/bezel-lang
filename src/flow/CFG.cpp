@@ -397,7 +397,10 @@ private:
                                     cfg_.exit(), /*exitsAllFrames=*/true, 0));
             return nullptr;
         }
-        if (dynamic_cast<const ast::ThrowStmt*>(&s)) {
+        // A `catch` arm spells it as an expression: `catch E => throw;` (§31.2).
+        const auto* const thrown = dynamic_cast<const ast::ExpressionStmt*>(&s);
+        if (dynamic_cast<const ast::ThrowStmt*>(&s) ||
+            (thrown && dynamic_cast<const ast::ThrowExpr*>(thrown->expr.get()))) {
             // F2: throws route to the nearest enclosing catch dispatcher,
             // falling through to the function exit when no try frame is
             // active. The transfer is an exception (unwinding) edge — tag
