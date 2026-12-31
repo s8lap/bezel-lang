@@ -4532,6 +4532,10 @@ private:
     void collectLambdaIdentifiers(
         const ast::LambdaExpr& lam,
         std::vector<const ast::IdentifierExpr*>& out) const;
+    // The names in `lam` that a function value is only copied from, into a local of the
+    // body that nothing reads.
+    std::unordered_set<const ast::IdentifierExpr*> copiedOnlyIn(
+        const ast::LambdaExpr& lam) const;
     // `invokeLoc` is the invocation being checked (a note under the §28.2
     // error names it; a default location names none).
     void checkTransitiveCapturesDisposed(

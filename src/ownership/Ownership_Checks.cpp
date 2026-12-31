@@ -7351,6 +7351,54 @@ void MethodOwnership::collectLambdaIdentifiers(
     }
 }
 
+std::unordered_set<const ast::IdentifierExpr*> MethodOwnership::copiedOnlyIn(
+    const ast::LambdaExpr& lam) const {
+    struct Copy {
+        const sema::Symbol* local;
+        std::vector<const ast::IdentifierExpr*> names;
+    };
+    std::vector<Copy> copies;
+    for (const auto& s : lam.stmts) {
+        if (!s) continue;
+        forEachNestedStmt(*s, [&](const ast::Stmt& part) {
+            const auto* const variable = dynamic_cast<const ast::LocalDecl*>(&part);
+            const auto* const constant = dynamic_cast<const ast::LocalConstDecl*>(&part);
+            const ast::Expr* const value = variable   ? variable->initializer.get()
+                                           : constant ? constant->value.get()
+                                                      : nullptr;
+            const sema::TypeRef* const type = value ? ctx_.exprType(*value) : nullptr;
+            const sema::Symbol* const local = value ? findLocalSymbol(part) : nullptr;
+            if (!local || !type || type->kind != sema::TypeRef::Kind::Function ||
+                !(dynamic_cast<const ast::IdentifierExpr*>(value) ||
+                  dynamic_cast<const ast::LambdaExpr*>(value)))
+                return;
+            copies.push_back({local, {}});
+            collectIdentifiersIn(*value, copies.back().names);
+        });
+    }
+    std::unordered_set<const ast::IdentifierExpr*> copied;
+    if (copies.empty()) return copied;
+    std::vector<const ast::IdentifierExpr*> all;
+    auto noStmt = [](const ast::Stmt&) {};
+    auto onExpr = [&](const ast::Expr& e) {
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) all.push_back(id);
+    };
+    for (const auto& s : lam.stmts)
+        if (s) walkStmtDeep(*s, onExpr, noStmt);
+    // A local that only such a local reads is not read either.
+    for (std::size_t before = SIZE_MAX; before != copies.size();) {
+        before = copies.size();
+        std::erase_if(copies, [&](const Copy& copy) {
+            const bool read = std::any_of(all.begin(), all.end(), [&](const auto* id) {
+                return ctx_.exprSymbol(*id) == copy.local && !copied.count(id);
+            });
+            if (!read) copied.insert(copy.names.begin(), copy.names.end());
+            return !read;
+        });
+    }
+    return copied;
+}
+
 // fix #4399: recursively check whether any capture in the closure chain
 // (including transitive captures of nested closures) is in Disposed state.
 // The `visited` set prevents infinite loops on pathological code.
@@ -7373,7 +7421,11 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
 
     std::vector<const ast::IdentifierExpr*> caps;
     collectLambdaIdentifiers(lam, caps);
+    // A closure is read where it is invoked, or passed to be: "the position alone is not a
+    // use" (§39.3).
+    const std::unordered_set<const ast::IdentifierExpr*> copied = copiedOnlyIn(lam);
     for (const auto* id : caps) {
+        if (copied.count(id)) continue;
         sema::Symbol* capSym = ctx_.exprSymbol(*id);
         if (!capSym) continue;
         auto it = states_.find(capSym);

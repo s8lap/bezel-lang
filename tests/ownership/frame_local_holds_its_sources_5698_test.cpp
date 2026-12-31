@@ -277,3 +277,27 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, local_cleared_around_a_try_spec_3
                    "cannot consume `items` here"),
         std::string{});
 }
+
+// §39.3: a closure is used where it is invoked, or passed to be; at every other position "the
+// position alone is not a use".
+BEZEL_TEST(frame_local_holds_its_sources_5698, closure_copied_after_the_kill_spec_39_3) {
+    const auto over = [](const std::string& body, const std::string& kill = "a.Dispose();") {
+        return program("var a := new R(1); var g := lambda(): int => a.N; " + kill +
+                       " Console.WriteLine((lambda(): int => do " + body + " end)());");
+    };
+    const std::string cond = "if c then a.Dispose(); end;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"copied", over("var z := g; return 2;"), "2\n"},
+                   {"copied twice", over("var z := g; const w := z; return 2;"), "2\n"},
+                   {"disposed on one branch", over("var z := g; return 2;", cond), "2\n"}}),
+        std::string{});
+    BEZEL_EXPECT_EQ(
+        notRefused({{"invoked", over("var z := g; return z();")},
+                    {"invoked through a second copy", over("var z := g; var w := z; return w();")},
+                    {"invoked in an interpolation",
+                     over("var z := g; return $\"{z()}\".Length;")},
+                    {"invoked by a range", over("var z := g; for var i in 0..<z() do return 3; "
+                                                "end; return 2;")}},
+                   "closure captures `a` which was disposed before this invocation"),
+        std::string{});
+}
