@@ -369,6 +369,7 @@ private:
                 init = lc->value.get();
             const ast::Expr* core = peelBang(init);
             if (!core) return;
+            if (explicitFieldDispose(init, path)) found = true;
             auto* fs =
                 dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*core));
             if (fs && ownsItsValue(*fs, *core)) found = true;
@@ -738,7 +739,7 @@ private:
 
     void declare(const ast::Node& decl, std::string_view name,
                  const ast::Expr* init, bool isUsing, State& st) {
-        bool inert = evalExpr(init, st);
+        bool inert = evalDisposal(init, st) || evalExpr(init, st);
         // A `using` declaration owns (or pins) its value and disposes it at
         // scope end; an inline-array-typed binding may be a move-only value.
         if (isUsing) inert = false;
