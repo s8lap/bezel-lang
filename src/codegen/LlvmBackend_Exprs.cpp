@@ -869,6 +869,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         else
             v = declareMemberFnRead(e, v);
     }
+    receiveAggregateResult(e, v);  // fix #6288 (§37.8, v0.387)
     // #9543 step F1: the function value an operand's own lowering left in
     // the result register, read before this expression's own declaration
     // replaces it: the value a `?.` join met, or this expression's very

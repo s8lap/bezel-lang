@@ -7658,6 +7658,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // stdlib §5), just before the scope's disposals — the ReturnStmt
         // arm's hold.
         K8BoundaryHold k8LamHold(*this, lam.exprBody.get());
+        ResultReadClaims passedOn(aggregateResultHeld_);  // fix #6288
+        if (returnedAggregateTy())
+            claimAggregateResult(passedOn, lam.exprBody.get());
         if (!v)
             v = (retTy->isVoidTy() || !exprBodyValueReturnsOwned)
                     ? lowerExpr(*lam.exprBody)
@@ -7884,11 +7887,14 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // retain reads (a use-after-free). §28.3.11 defers the
                 // disposal to "after every use of it within that expression
                 // has completed", and the retain IS such a use.
+                // fix #6288 (§37.8, v0.387): as a `return` does.
+                const AggregateHold returned = holdReturnedAggregate(v);
                 flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
                 emitDisposals(disposeStack_.back());
                 // A disposal pass can leave the block terminated (it branches
                 // on a null slot); the `ret` belongs on the live edge only —
                 // the same guard `lowerScopedBlock`'s caller uses.
+                passReturnedAggregate(returned);
                 if (!terminatorOrNull(builder_.GetInsertBlock()))
                     builder_.CreateRet(v);
             } else {

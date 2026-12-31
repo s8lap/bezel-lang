@@ -8211,6 +8211,8 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         // after the return slot's reference is taken (the mints below), not
         // when the body's lowerExpr returns — the ReturnStmt arm's hold.
         K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
+        ResultReadClaims passedOn(aggregateResultHeld_);  // fix #6288
+        if (returnedAggregateTy()) claimAggregateResult(passedOn, ci.exprBody);
         requestOwningReturn(ci.exprBody);
         if (!v)
             v = (fn->getReturnType()->isVoidTy() || borrowReturnFns_.count(fn))
@@ -8456,11 +8458,14 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // ReturnStmt arm's call (LlvmBackend_Stmts.cpp).
             if (!diverged_)
                 retainReturnedSlotsIdenticalToStringParams(ci.exprBody, v);
+            // fix #6288 (§37.8, v0.387): as a `return` does.
+            const AggregateHold returned = holdReturnedAggregate(v);
             flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             while (disposeStack_.size() > arrowBodyScopeDepth) {
                 emitDisposals(disposeStack_.back());
                 disposeStack_.pop_back();
             }
+            passReturnedAggregate(returned);
             terminated = emitReturn(fn, v);
         }
     } else if (ci.bodyKind == ast::MethodBodyKind::Block) {

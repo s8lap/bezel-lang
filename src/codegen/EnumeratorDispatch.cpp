@@ -271,6 +271,7 @@ llvm::Value* EnumeratorDispatch::emitCurrent(llvm::Value* members,
             held);
         refs_.emitReleaseValue(previous, RcKind::String, nullptr, {});
     }
+    if (element.settle) element.settle(current);
     return current;
 }
 

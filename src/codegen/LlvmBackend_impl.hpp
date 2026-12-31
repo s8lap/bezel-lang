@@ -3399,6 +3399,11 @@ private:
         // of `recordStringFields`'s `clsRef` — it carries the substitution a
         // bare-type-parameter component needs resolved at release time.
         bool recordClosureFields = false;
+        // fix #6288 (§37.8, §9.7, v0.387): `slot` holds a copy of a record
+        // value of type `clsRef`, and one reference of its own to each string
+        // in it (`holdAggregateStrings`). The release gives them back.
+        bool heldAggregate = false;
+        LeafOp heldAggregateEnd = LeafOp::Release;  // or Keep (for a temporary)
         // fix #2425 / §9.8 / §28.3 / §28.9 / §35.4 v0.235: an ALREADY-
         // POPULATED deserialize component/payload slot (#2398 disposal
         // scope, LlvmBackend_Serialization.cpp) whose declared type is a
@@ -22936,8 +22941,59 @@ private:
         // retained iff it is a function value
         // (deferDynFnvalCastCalleeRetainToK8); released the same way.
         bool objectFnvalRelease = false;
+        // fix #6288: the type of the record value whose strings the slot holds
+        // for the full expression (`receiveAggregateResult`).
+        const sema::TypeRef* heldAggregate = nullptr;
+        LeafOp heldAggregateEnd = LeafOp::Release;
     };
     std::vector<K8RecvTemp> k8RecvTemps_;
+
+    // fix #6288 (§37.8, §9.7, v0.387): WHO HOLDS THE STRINGS OF A RECORD
+    // VALUE. A record value is a bit copy, so a string in it lives as long as
+    // some holder counts it. A local variable is a holder: it takes a
+    // reference to each string of the value it is given and gives it back at
+    // its scope end (`holdLocalAggregate`, `rebindLocalAggregate`). A function
+    // that returns a record value holds its strings while its locals end and
+    // passes them to the result (`holdReturnedAggregate`,
+    // `passReturnedAggregate`); a string that nobody else holds is then
+    // floating (`bz_string_pass_to_result`). The caller is a local that takes
+    // the value, a `return` that passes it on, an expression that only reads
+    // it (it holds the strings to its own end), or any other one: the value may
+    // go to a place that does not count, so a string that has no holder by the
+    // end of the full expression stays alive (`receiveAggregateResult`).
+    //
+    // The record type of `ty`, under the active substitution, when a value of
+    // it can hold a string and lowers to `llTy`; null otherwise.
+    const sema::TypeRef* stringAggregateTy(const sema::TypeRef* ty,
+                                           llvm::Type* llTy);
+    void emitAggregateStrings(llvm::Value* addr, const sema::TypeRef* ty,
+                              LeafOp op);
+    // A slot with a copy of `v` that holds its strings.
+    llvm::AllocaInst* holdAggregateStrings(llvm::Value* v,
+                                           const sema::TypeRef* ty);
+    // The record type the current function returns by value (an async function:
+    // completes its task with), as above.
+    const sema::TypeRef* returnedAggregateTy();
+    AggregateHold holdReturnedAggregate(llvm::Value* v);
+    void passReturnedAggregate(const AggregateHold& held);
+    void receiveAggregateResult(const ast::Expr& e, llvm::Value* v);
+    // The value `v` of type `ty`, the result of a function that this compiler
+    // calls for a library operation, goes to a place that does not count.
+    void settleAggregateResult(llvm::Value* v, const sema::TypeRef* ty);
+    // The variable `decl` counts the strings of its value: from its birth
+    // (`holdLocalAggregate`, `v` null for a variable without a value) to its
+    // scope end, over every assignment (`rebindLocalAggregate`).
+    bool localCanHoldAggregate(const ast::Node* decl);
+    void holdLocalAggregate(const ast::Node* decl, const sema::TypeRef* ty,
+                            llvm::Value* v);
+    AggregateHold* aggregateHoldOf(const ast::Expr& target);
+    void rebindLocalAggregate(AggregateHold& hold, llvm::Value* v);
+    // The expressions whose value goes to a holder that takes its own
+    // references, claimed while they are lowered; `e` and the operands of a
+    // conditional, `??` or `!` that yield its value.
+    void claimAggregateResult(ResultReadClaims& claims, const ast::Expr* e);
+    std::set<const ast::Expr*> aggregateResultHeld_;
+    std::unordered_map<const ast::Node*, AggregateHold> aggregateHolds_;
 
     // fix #7841 (§26.7, §28.3 K8.1, §28.9, v0.355): the receiver of a user
     // `extension string` call whose receiver expression is a `string` +1
@@ -26961,7 +27017,8 @@ private:
     llvm::Function* buildLinqTrampoline(int kind, llvm::Type* elemTy,
                                         llvm::Type* outTy,
                                         const sema::TypeSymbol* elemRec = nullptr,
-                                        const sema::TypeRef* elemRef = nullptr);
+                                        const sema::TypeRef* elemRef = nullptr,
+                                        const sema::TypeRef* outRef = nullptr);
 
     // stdlib §5 SelectMany: a flatten-selector trampoline `void*(closure, elem)`.
     // Calls the closure `(env, elem) -> ptr` (the inner collection) and wraps the
@@ -26994,7 +27051,8 @@ private:
     // left element (`aTy`) and right element (`bTy`), calls the closure
     // `(env, a, b) -> outTy`, and stores the result through `out`.
     llvm::Function* buildZipTrampoline(llvm::Type* aTy, llvm::Type* bTy,
-                                       llvm::Type* outTy);
+                                       llvm::Type* outTy,
+                                       const sema::TypeRef* outRef);
 
     // stdlib §5 Set-like: hash trampoline `uint64_t(const void* key)` for the
     // Union/Intersect/Except membership dict. Reuses buildValueHashTrampoline

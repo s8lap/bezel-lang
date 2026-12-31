@@ -43,6 +43,18 @@ public:
     void emitStringReleaseAfterCall(llvm::Value* s, llvm::Value* holders,
                                     llvm::Value* before, bool resultOwns);
 
+    // The strings of a returned record value (fix #6288, §37.8, v0.387; see the
+    // functions in bezel_runtime.h). `emitStringHold` gives the string that is
+    // held, which is null for a dead one.
+    llvm::Value* emitStringHold(llvm::Value* s);
+    void emitStringPassToResult(llvm::Value* s) {
+        emitCall("bz_string_pass_to_result", s);
+    }
+    void emitStringKeepInResult(llvm::Value* s) {
+        emitCall("bz_string_keep_in_result", s);
+    }
+    void emitStringSettle(llvm::Value* s) { emitCall("bz_string_settle", s); }
+
     // `c` is the closure cell. The last release also disposes its environment.
     void emitClosureRetain(llvm::Value* c) { emitCall("bz_closure_retain", c); }
     void emitClosureRelease(llvm::Value* c) { emitCall("bz_closure_release", c); }

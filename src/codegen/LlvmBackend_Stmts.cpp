@@ -780,6 +780,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     }
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         // fix #9851: the store is inside the assignment's full expression.
+        // fix #6288 (§37.8, v0.387): a record variable that counts the strings
+        // of its value; it takes those of the new one after the store.
+        AggregateHold* aggregateHold = aggregateHoldOf(*as->target);
+        ResultReadClaims takenByLocal(aggregateResultHeld_);
+        if (aggregateHold && (as->op == ":=" || as->op == "??="))
+            claimAggregateResult(takenByLocal, as->value.get());
         K8BoundaryHold k8Hold(*this, as->value.get());
         // #9543 (§37.8, §23.3, v0.375): a written setter reads its `value`
         // like a by-value parameter (see `holdsStringSlots`).
@@ -2577,6 +2583,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // The field took the variable of an owning `for` on this path.
                 if (as->rhsOwnedAtStore && !localSlot(*as->target))
                     nullTransferredOwnedLocalSlot(as->value.get());
+                if (aggregateHold) rebindLocalAggregate(*aggregateHold, rhs);
                 // fix #8595 (§8.6 / §28.9): the §8.6 BOX the `??=` just
                 // stored is the SLOT's own +1 (§28.9: "boxed values are
                 // runtime-managed"), and the scope-end release that frees it
@@ -3631,6 +3638,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     }
                     llvm::StoreInst* si = builder_.CreateStore(rhs, addr);
                     recordAdoptShadowStore(*as->target, rhs);   // fix #10265
+                    if (aggregateHold) rebindLocalAggregate(*aggregateHold, rhs);
                     // fix #10506 (§9 / §9.7 / §28.9, v0.361): the copy's own
                     // references. The retain comes FIRST and the release of
                     // the displaced components SECOND, so the slot never dips
@@ -4897,6 +4905,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     smKind_ == SuspendKind::Await && smStateStruct_ &&
                     asyncResumeFn_ && currentFn_ == asyncResumeFn_ &&
                     !asyncResultTy_;
+                // fix #6288 (§37.8, v0.387): the result keeps its strings; see
+                // `holdReturnedAggregate` below.
+                ResultReadClaims passedOn(aggregateResultHeld_);
+                if (returnedAggregateTy())
+                    claimAggregateResult(passedOn, rs->value.get());
                 requestOwningReturn(rs->value.get());
                 v = (asyncUnitReturn ||
                      borrowReturnFns_.count(
@@ -5686,6 +5699,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // before the finally freed an enclosing `using var` before a finally
             // that touched it, a use-after-dispose.
             if (!finallyStack_.empty()) {
+                // fix #6288: held until the last `finally` body has run.
+                holdReturnedAggregate(v);
                 flushHeldK8RecvTemps();  // fix #9864: the operand's boundary
                 auto& fr = finallyStack_.back();
                 // fix #3129 / §30.5 Pattern A kind 2: deferral on the routed-
@@ -5946,6 +5961,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             }
             // fix #6052: `v` already holds the result; see asyncKind1LocalSlot.
             // No enclosing finally: dispose all live scopes, then complete.
+            // fix #6288 (§37.8, §9.7, v0.387): as the sync return below does.
+            const AggregateHold returned = holdReturnedAggregate(v);
             flushHeldK8RecvTemps();  // fix #9864: the operand's boundary
             if (asyncKind1LocalSlot) {
                 llvm::AllocaInst* savedEdgeSlot = asyncReturnEdgeSlot_;
@@ -5958,6 +5975,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             } else {
                 emitAllDisposals();
             }
+            passReturnedAggregate(returned);
             unwindTarget_ = savedResultRefUnwind;
             // fix #3129 / §30.5 Pattern A: hoist the §30.5 kind 1 / kind 2 decision
             // out of the *no enclosing finally* branch into a helper called from
@@ -7015,6 +7033,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         laneEEmitReturnTake(rs, v);
         // fix #9864: the operand's K8 boundary — after every mint above (the
         // return slot's reference), before this edge's cleanups.
+        // fix #6288 (§37.8, §9.7, v0.387): the returned record value holds its
+        // strings while the operand's temporaries, the locals and a `finally`
+        // body end, and passes them to the result last.
+        const AggregateHold returned = holdReturnedAggregate(v);
         flushHeldK8RecvTemps();
         if (!finallyStack_.empty()) {
             auto& fr = finallyStack_.back();
@@ -7027,6 +7049,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         }
         // No enclosing finally: dispose all live scopes, then ret.
         emitAllDisposals();
+        passReturnedAggregate(returned);
         // fix #1607 / §28.3/§28.4 (#3459: `return;` exits a destructor early):
         // an early `return;` inside a user destructor body is a second
         // reachable exit from emitDisposerCore's bz_exc park (see
@@ -10092,6 +10115,9 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             emitDisposalsInRange(0, bodyScopeIdx);
             llvm::Value* rv = (retValSlot && retTy && !retTy->isVoidTy())
                 ? builder_.CreateLoad(retTy, retValSlot) : nullptr;
+            if (rv)  // fix #6288: every route here held the value
+                passReturnedAggregate(
+                    {retValSlot, returnedAggregateTy(), currentFn_});
             emitReturn(currentFn_, rv);
         }
 
@@ -10322,6 +10348,9 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 if (myChainedAsyncRet || !objectReclaimThunk_ ||
                     asyncPatternAResultDisposer_ != objectReclaimThunk_)
                     emitAsyncPatternAResultDecision(myChainedAsyncRet, myBorrowedAsyncRet);
+                if (rv)  // fix #6288: every route here held the value
+                    passReturnedAggregate(
+                        {asyncRetSlot, returnedAggregateTy(), currentFn_});
                 emitAsyncComplete(rv);
                 builder_.CreateRetVoid();
             }

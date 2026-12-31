@@ -406,6 +406,10 @@ static const int64_t BZ_STRING_RC_OFFSET = 24;
 // so a constant LLVM global is never decremented toward free(). A live heap
 // string starts at 1 and could never reach this by retaining (2^63 retains).
 static const int64_t BZ_STRING_RC_SENTINEL = 0x7FFFFFFFFFFFFFFFLL;
+// The count of a string that a returned record value holds and nobody counts
+// (`bz_string_pass_to_result`, bezel_runtime.h): one reference, which belongs
+// to the first holder that takes one.
+static const int64_t BZ_STRING_RC_FLOATING = 0x4000000000000001LL;
 
 // fix #8592 (§28.9 / §28.11, v0.357): the string TOMBSTONES (see
 // bezel_runtime_refcounting.cpp). `bz_string_deaths_tracked` is nonzero once a

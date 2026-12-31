@@ -2149,7 +2149,8 @@ bool Emitter::reportSortedElementNeedsCompareTo(const sema::TypeRef* recvTy,
 llvm::Function* Emitter::buildLinqTrampoline(int kind, llvm::Type* elemTy,
                                              llvm::Type* outTy,
                                              const sema::TypeSymbol* elemRec,
-                                             const sema::TypeRef* elemRef) {
+                                             const sema::TypeRef* elemRef,
+                                             const sema::TypeRef* outRef) {
     // Build a fresh internal function (each LINQ-operator site gets its own;
     // they are tiny and the closure type is baked into the IR).
     llvm::FunctionType* fty = nullptr;
@@ -2304,6 +2305,7 @@ llvm::Function* Emitter::buildLinqTrampoline(int kind, llvm::Type* elemTy,
         // Selector: call returns outTy; store it through the out pointer.
         auto* clTy = llvm::FunctionType::get(outTy, {ptrTy(), elemTy}, false);
         llvm::Value* mapped = builder_.CreateCall(clTy, fnPtr, {envPtr, elem}, "cl.ret");
+        settleAggregateResult(mapped, outRef);  // fix #6288
         builder_.CreateStore(mapped, fn->getArg(2));
         builder_.CreateRetVoid();
     } else if (kind == 0) {
@@ -2594,7 +2596,8 @@ llvm::Function* Emitter::buildLinqHashTrampoline(llvm::Type* elemTy,
 // Loads the left (aTy) and right (bTy) elements, calls the closure
 // `(env, a, b) -> outTy`, and stores the projected result through `out`.
 llvm::Function* Emitter::buildZipTrampoline(llvm::Type* aTy, llvm::Type* bTy,
-                                            llvm::Type* outTy) {
+                                            llvm::Type* outTy,
+                                            const sema::TypeRef* outRef) {
     auto* fty = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                         {ptrTy(), ptrTy(), ptrTy(), ptrTy()}, false);
     auto* fn = llvm::Function::Create(fty, llvm::Function::InternalLinkage,
@@ -2612,6 +2615,7 @@ llvm::Function* Emitter::buildZipTrampoline(llvm::Type* aTy, llvm::Type* bTy,
     llvm::Value* envPtr = builder_.CreateLoad(ptrTy(), envSlot, "zip.env");
     auto* clTy = llvm::FunctionType::get(outTy, {ptrTy(), aTy, bTy}, false);
     llvm::Value* r = builder_.CreateCall(clTy, fnPtr, {envPtr, a, b}, "zip.r");
+    settleAggregateResult(r, outRef);  // fix #6288
     builder_.CreateStore(r, fn->getArg(3));
     builder_.CreateRetVoid();
     builder_.restoreIP(savedIP);
@@ -2826,7 +2830,8 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         expectedFunctionType_ = saved;
     }
     if (!closure) return nullptr;
-    llvm::Function* keyTramp = buildLinqTrampoline(1, valElemTy, keyElemTy);
+    llvm::Function* keyTramp = buildLinqTrampoline(1, valElemTy, keyElemTy,
+                                                   nullptr, nullptr, keyElemRef);
     // #6532 / #6657: key equality is the key type's value equality (as
     // Distinct's); a float/double key takes the §4.3.1 reflexive compare.
     llvm::Value* keyEq = buildLinqTrampoline(3, keyElemTy, nullptr,
@@ -6245,7 +6250,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         }
         llvm::Value* closure = lowerLinqLambda(call.args[0].value.get(), retSemaType);
         if (!closure) return nullptr;
-        llvm::Function* tramp = buildLinqTrampoline(1, elemTy, outTy);
+        llvm::Function* tramp = buildLinqTrampoline(1, elemTy, outTy, nullptr,
+                                                   nullptr, retSemaType);
         // The slot must hold BOTH the value the selector WRITES (the width of
         // its result type R) and the value the consumer READS (the width of
         // sema's element type U).  For a lambda or a qualified method
@@ -6666,7 +6672,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         const bool keepKeys = orderKeyLambdaCapturesEnvReleasedLocal(arg);
         out.closure = lowerLinqLambda(arg, keyRef);
         if (!out.closure) return OrderKeyResult::NotLowered;
-        out.keysel = buildLinqTrampoline(1, elemTy, keyTy);
+        out.keysel = buildLinqTrampoline(1, elemTy, keyTy, nullptr, nullptr,
+                                         keyRef);
         out.ksz = lazyElemSize(keyTy, module_->getDataLayout());
         out.cmp = cmp;
         // narrow #7213 / #8553: see orderKeyLambdaCapturesEnvReleasedLocal.
@@ -6851,7 +6858,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         llvm::Value* closure = lowerExpr(*call.args[1].value);
         expectedFunctionType_ = savedExp;
         if (!closure) return nullptr;
-        llvm::Function* tramp = buildZipTrampoline(elemTy, bTy, outTy);
+        llvm::Function* tramp = buildZipTrampoline(elemTy, bTy, outTy, retSemaType);
         // The same slot-width rule as `Select`: the slot must hold both the
         // value the combiner WRITES (its result type R) and the value the
         // consumer READS (sema's element type U).  For a bare method-reference

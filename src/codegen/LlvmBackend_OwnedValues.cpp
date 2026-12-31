@@ -2,6 +2,7 @@
 // Belongs here: the isPlusOne... and ...ReturnCall producer predicates, stores into
 // owning fields and locals, and the pins that keep a value alive across a statement.
 
+#include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
@@ -10498,6 +10499,180 @@ bool Emitter::isDynFnvalStorageMember(const sema::Symbol* m) {
 
 bool Emitter::isObjectStringStorageMember(const sema::Symbol* m) {
     return objectStringStorageFields_.count(static_cast<const void*>(m)) != 0;
+}
+
+// ---- fix #6288 (§37.8, §9.7, v0.387): the holders of a record value ----
+
+const sema::TypeRef* Emitter::stringAggregateTy(const sema::TypeRef* ty,
+                                                llvm::Type* llTy) {
+    if (!ty || !llTy || !llTy->isStructTy() || emittingGenericTemplateBody_)
+        return nullptr;
+    const sema::TypeRef* t = types_->substitute(ty, subst_.semaTypes());
+    if (!t || lowerTypeRef(t) != llTy) return nullptr;
+    const ComponentPlan plan = componentPlanOf(t);
+    const bool record =
+        plan.shape == PlanShape::Record || plan.shape == PlanShape::DictEntry;
+    return record && plan.everyString ? t : nullptr;
+}
+
+void Emitter::emitAggregateStrings(llvm::Value* addr, const sema::TypeRef* ty,
+                                   LeafOp op) {
+    emitPlanLeaves(addr, componentPlanOf(ty), RcKind::Aggregate, op,
+                   LeafReach::EveryString);
+}
+
+llvm::AllocaInst* Emitter::holdAggregateStrings(llvm::Value* v,
+                                                const sema::TypeRef* ty) {
+    llvm::AllocaInst* slot = entryAlloca(v->getType());
+    // As `allocCleanupSlot`: a release can be reached without the store.
+    if (!smStateStruct_ || !smSelf_) zeroInitEntrySlot(slot);
+    if (smStateStruct_) keepSlotInFrame(slot);
+    builder_.CreateStore(v, slot);
+    emitAggregateStrings(slot, ty, LeafOp::Retain);
+    return slot;
+}
+
+const sema::TypeRef* Emitter::returnedAggregateTy() {
+    if (!currentFn_) return nullptr;
+    if (asyncResumeFn_ && currentFn_ == asyncResumeFn_)
+        return stringAggregateTy(asyncResultSemaType_, asyncResultTy_);
+    llvm::Type* retTy = currentFn_->getReturnType();
+    if (!retTy->isStructTy()) return nullptr;
+    if (const ast::Type* node = returnReprTypeNode())
+        if (const sema::TypeRef* t =
+                stringAggregateTy(ctx_.resolvedType(*node), retTy))
+            return t;
+    return stringAggregateTy(currentLambdaReturnSemaTy_, retTy);
+}
+
+AggregateHold Emitter::holdReturnedAggregate(llvm::Value* v) {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!v || !bb || terminatorOrNull(bb)) return {};
+    const sema::TypeRef* ty = returnedAggregateTy();
+    if (!ty || v->getType() != lowerTypeRef(ty)) return {};
+    return {holdAggregateStrings(v, ty), ty, currentFn_};
+}
+
+void Emitter::passReturnedAggregate(const AggregateHold& held) {
+    if (!held.slot || !held.type || terminatorOrNull(builder_.GetInsertBlock()))
+        return;
+    // More than one `await` can read the result of a task, so it is counted.
+    emitAggregateStrings(held.slot, held.type,
+                         asyncResumeFn_ && currentFn_ == asyncResumeFn_
+                             ? LeafOp::Keep
+                             : LeafOp::Pass);
+}
+
+void Emitter::claimAggregateResult(ResultReadClaims& claims,
+                                   const ast::Expr* e) {
+    if (!e) return;
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        claimAggregateResult(claims, c->thenValue.get());
+        claimAggregateResult(claims, c->elseValue.get());
+    } else if (auto* b = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+        claimAggregateResult(claims, b->operand.get());
+    } else if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e);
+               b && b->op == "??") {
+        claimAggregateResult(claims, b->left.get());
+        claimAggregateResult(claims, b->right.get());
+    } else {
+        claims.add(e);
+    }
+}
+
+void Emitter::settleAggregateResult(llvm::Value* v, const sema::TypeRef* ty) {
+    if (!v || !ty) return;
+    const sema::TypeRef* t = stringAggregateTy(ty, v->getType());
+    if (!t) return;
+    llvm::Function* savedFn = std::exchange(
+        currentFn_, builder_.GetInsertBlock()->getParent());
+    llvm::AllocaInst* slot = entryAlloca(v->getType());
+    builder_.CreateStore(v, slot);
+    emitAggregateStrings(slot, t, LeafOp::Settle);
+    currentFn_ = savedFn;
+}
+
+void Emitter::receiveAggregateResult(const ast::Expr& e, llvm::Value* v) {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!v || !v->getType()->isStructTy() || !bb || terminatorOrNull(bb))
+        return;
+    // Only a call of a user body gives a floating string. A read of a variable,
+    // a field or an element does not.
+    const sema::Symbol* sym = ctx_.exprSymbol(e);
+    const bool body =
+        dynamic_cast<const ast::CallExpr*>(&e) ||
+        dynamic_cast<const ast::NullCondCallExpr*>(&e) ||
+        dynamic_cast<const ast::NullCondMemberExpr*>(&e) ||
+        dynamic_cast<const sema::PropertySymbol*>(sym) ||
+        ((dynamic_cast<const ast::BinaryExpr*>(&e) ||
+          dynamic_cast<const ast::UnaryExpr*>(&e)) &&
+         sema::userOperatorSymbol(ctx_, &e)) ||
+        (dynamic_cast<const ast::IndexExpr*>(&e) && sym);
+    if (!body || aggregateResultHeld_.count(&e)) return;
+    const sema::TypeRef* ty = stringAggregateTy(ctx_.exprType(e), v->getType());
+    if (!ty) return;
+    if (disposeStack_.empty() || emittingDisposerBody_)
+        return settleAggregateResult(v, ty);
+    // Held to the end of the full expression. A value that is only read is
+    // then given back; one that is passed on may be kept by a place that does
+    // not count, so a string that no place has counted by then stays.
+    llvm::AllocaInst* slot = holdAggregateStrings(v, ty);
+    Disposal d{slot, nullptr};
+    d.heldAggregate = true;
+    d.heldAggregateEnd =
+        k8ResultReadCalls_.count(&e) ? LeafOp::Release : LeafOp::Keep;
+    d.clsRef = ty;
+    disposeStack_.back().push_back(d);
+    K8RecvTemp t{slot, currentFn_};
+    t.heldAggregate = ty;
+    t.heldAggregateEnd = d.heldAggregateEnd;
+    k8RecvTemps_.push_back(t);
+}
+
+bool Emitter::localCanHoldAggregate(const ast::Node* decl) {
+    // A local that is proven the only owner of a fresh value
+    // (`recordStringFields`) gives back the value's own references.
+    return decl && currentFn_ && !disposeStack_.empty() &&
+           !(currentFn_ == recordCallResultReleaseEligibleFn_ &&
+             recordCallResultReleaseEligible_.count(
+                 static_cast<const void*>(decl)));
+}
+
+void Emitter::holdLocalAggregate(const ast::Node* decl, const sema::TypeRef* ty,
+                                 llvm::Value* v) {
+    llvm::Type* llTy = v ? v->getType() : ty ? lowerTypeRef(ty) : nullptr;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!localCanHoldAggregate(decl) || !bb || terminatorOrNull(bb)) return;
+    const sema::TypeRef* t = stringAggregateTy(ty, llTy);
+    if (!t) return;
+    llvm::AllocaInst* slot = holdAggregateStrings(
+        v ? v : llvm::Constant::getNullValue(llTy), t);
+    aggregateHolds_[decl] = AggregateHold{slot, t, currentFn_};
+    Disposal d{slot, nullptr};
+    d.heldAggregate = true;
+    d.clsRef = t;
+    disposeStack_.back().push_back(d);
+}
+
+AggregateHold* Emitter::aggregateHoldOf(const ast::Expr& target) {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target);
+    auto* local = id ? dynamic_cast<const sema::LocalSymbol*>(
+                           ctx_.exprSymbol(*id))
+                     : nullptr;
+    auto it = local ? aggregateHolds_.find(local->decl) : aggregateHolds_.end();
+    return it != aggregateHolds_.end() && it->second.fn == currentFn_
+               ? &it->second
+               : nullptr;
+}
+
+void Emitter::rebindLocalAggregate(AggregateHold& hold, llvm::Value* v) {
+    if (!v || v->getType() != hold.slot->getAllocatedType()) return;
+    // The new value may hold the strings of the old one: take, then give back.
+    llvm::AllocaInst* taken = entryAlloca(v->getType());
+    builder_.CreateStore(v, taken);
+    emitAggregateStrings(taken, hold.type, LeafOp::Retain);
+    emitAggregateStrings(hold.slot, hold.type, LeafOp::Release);
+    builder_.CreateStore(builder_.CreateLoad(v->getType(), taken), hold.slot);
 }
 
 }  // namespace bezel::codegen

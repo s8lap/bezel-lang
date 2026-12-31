@@ -137,16 +137,23 @@ extern "C" void bz_flush_static_owned(void) {
 extern "C" void bz_string_retain(void* s) {
     if (!s) return;
     int64_t* rcp = (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET);
-    if (__atomic_load_n(rcp, __ATOMIC_RELAXED) == BZ_STRING_RC_SENTINEL)
+    const int64_t rc = __atomic_load_n(rcp, __ATOMIC_RELAXED);
+    if (rc == BZ_STRING_RC_SENTINEL)
         return;                                // static/literal — never counted
+    if (rc == BZ_STRING_RC_FLOATING) {         // this holder is the first one
+        __atomic_store_n(rcp, 1, __ATOMIC_RELEASE);
+        return;
+    }
     __atomic_add_fetch(rcp, 1, __ATOMIC_ACQ_REL);
 }
 
 extern "C" void bz_string_release(void* s) {
     if (!s) return;
     int64_t* rcp = (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET);
-    if (__atomic_load_n(rcp, __ATOMIC_RELAXED) == BZ_STRING_RC_SENTINEL)
+    const int64_t rc = __atomic_load_n(rcp, __ATOMIC_RELAXED);
+    if (rc == BZ_STRING_RC_SENTINEL)
         return;                                // static/literal — never freed
+    if (rc == BZ_STRING_RC_FLOATING) __atomic_store_n(rcp, 1, __ATOMIC_RELEASE);
     int64_t new_count = __atomic_sub_fetch(rcp, 1, __ATOMIC_ACQ_REL);
     if (new_count > 0)
         return;
@@ -175,7 +182,45 @@ extern "C" int64_t bz_string_ref_count(void* s) {
     if (!s) return 0;
     const int64_t rc = __atomic_load_n(
         (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET), __ATOMIC_ACQUIRE);
+    if (rc == BZ_STRING_RC_FLOATING) return 1;
     return rc == BZ_STRING_RC_SENTINEL ? 0 : rc;
+}
+
+extern "C" void* bz_string_hold(void* s) {
+    if (__atomic_load_n(&bz_string_deaths_tracked, __ATOMIC_RELAXED))
+        return bz_string_retain_unless_dead(s) ? s : nullptr;
+    bz_string_retain(s);
+    return s;
+}
+
+// fix #6288 (§37.8, §9.7, v0.387): see bezel_runtime.h. A count above one is
+// lowered by compare-and-swap: a holder on another thread may give back its
+// reference between the read and the write.
+static void bz_string_leave_with_result(void* s, int64_t last) {
+    if (!s) return;
+    int64_t* rcp = (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET);
+    int64_t rc = __atomic_load_n(rcp, __ATOMIC_ACQUIRE);
+    if (rc == BZ_STRING_RC_SENTINEL || rc == BZ_STRING_RC_FLOATING) return;
+    while (rc > 1)
+        if (__atomic_compare_exchange_n(rcp, &rc, rc - 1, /*weak=*/false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    if (rc == 1) __atomic_store_n(rcp, last, __ATOMIC_RELEASE);
+}
+
+extern "C" void bz_string_pass_to_result(void* s) {
+    bz_string_leave_with_result(s, BZ_STRING_RC_FLOATING);
+}
+
+extern "C" void bz_string_keep_in_result(void* s) {
+    bz_string_leave_with_result(s, 1);
+}
+
+extern "C" void bz_string_settle(void* s) {
+    if (!s) return;
+    int64_t* rcp = (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET);
+    if (__atomic_load_n(rcp, __ATOMIC_RELAXED) == BZ_STRING_RC_FLOATING)
+        __atomic_store_n(rcp, 1, __ATOMIC_RELEASE);
 }
 
 extern "C" void bz_string_release_after_call(void* s, int64_t holders,
@@ -331,6 +376,10 @@ bool bz_string_retain_unless_dead(void* s) {
     if (bz_tomb_len && bz_tomb_find(s) != SIZE_MAX) return false;
     int64_t rc = __atomic_load_n(rcp, __ATOMIC_ACQUIRE);
     if (rc == BZ_STRING_RC_SENTINEL) return true;   // static/literal
+    if (rc == BZ_STRING_RC_FLOATING) {              // the first holder
+        __atomic_store_n(rcp, 1, __ATOMIC_RELEASE);
+        return true;
+    }
     while (rc > 0) {
         if (__atomic_compare_exchange_n(rcp, &rc, rc + 1, /*weak=*/false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))

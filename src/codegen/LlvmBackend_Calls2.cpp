@@ -31935,6 +31935,8 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // arrow-face hold — the body's unbound temporaries outlive the
         // return-slot mints below and are discharged just before the return.
         K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
+        ResultReadClaims passedOn(aggregateResultHeld_);  // fix #6288
+        if (returnedAggregateTy()) claimAggregateResult(passedOn, ci.exprBody);
         if (!rv) rv = lowerExpr(*ci.exprBody);
         if (rv) markReturnedOwningChoice(ci.exprBody);
         // Mirror emitMethodBody's `=> expr` handling: a diverging expr (e.g.
@@ -32090,6 +32092,8 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
             // ReturnStmt arm's call (LlvmBackend_Stmts.cpp).
             if (!diverged_)
                 retainReturnedSlotsIdenticalToStringParams(ci.exprBody, rv);
+            // fix #6288 (§37.8, v0.387): as a `return` does.
+            const AggregateHold returned = holdReturnedAggregate(rv);
             flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             // The root scope opened above, discharged innermost-first, THEN
             // the return (emitMethodBody's arrow-face order, §28.3).
@@ -32097,6 +32101,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                 emitDisposals(disposeStack_.back());
                 disposeStack_.pop_back();
             }
+            passReturnedAggregate(returned);
             if (!emitReturn(specFn, rv)) emitImplicitReturn(specFn);
         }
     } else {

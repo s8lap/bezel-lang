@@ -24,6 +24,13 @@ llvm::Value* RefCounting::emitStringRefCount(llvm::Value* s) {
                         {s}, "argtmp.refs");
 }
 
+llvm::Value* RefCounting::emitStringHold(llvm::Value* s) {
+    llvm::IRBuilder<>& b = ir_.builder;
+    return b.CreateCall(
+        runtime_.declare("bz_string_hold", b.getPtrTy(), {b.getPtrTy()}), {s},
+        "rec.held");
+}
+
 void RefCounting::emitStringReleaseAfterCall(llvm::Value* s,
                                              llvm::Value* holders,
                                              llvm::Value* before,

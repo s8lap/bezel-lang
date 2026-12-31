@@ -6899,6 +6899,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
+            // fix #6288 (§37.8, v0.387): the accumulator is a holder of a
+            // record value, as a local variable is.
+            AggregateHold accHold;
+            if (const sema::TypeRef* accRec =
+                    stringAggregateTy(ctx_.exprType(call), accTy))
+                accHold = {holdAggregateStrings(
+                               llvm::Constant::getNullValue(accTy), accRec),
+                           accRec, currentFn_};
             auto* condBB = llvm::BasicBlock::Create(llvm_, "agg.c", currentFn_);
             auto* bodyBB = llvm::BasicBlock::Create(llvm_, "agg.b", currentFn_);
             auto* endBB  = llvm::BasicBlock::Create(llvm_, "agg.e", currentFn_);
@@ -6931,12 +6939,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      seedSlot);
             }
+            if (accHold.slot) rebindLocalAggregate(accHold, next);
             builder_.CreateStore(next, accSlot);
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
             if (relCl) refs_->emitClosureRelease(foldCl);  // #422: inline-lambda transient
             llvm::Value* result = builder_.CreateLoad(accTy, accSlot, "agg.r");
+            if (accHold.slot)
+                emitAggregateStrings(accHold.slot, accHold.type, LeafOp::Pass);
             // The accumulator may be one of the snapshot's entries.
             if (snapshotOwnsEntryKeys(ctx_.exprType(call))) keepEntryKey(result);
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
@@ -8760,6 +8771,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // The selector PROJECTS each element to the record `U` —
                     // the value the accumulator holds.
                     llvm::Value* pv = callClosure(closureP, el, recLLTy);
+                    settleAggregateResult(pv, uRef);  // fix #6288
                     // The thunk reads BOTH operands through POINTERS, so the
                     // projected value is spilled to its own slot; the
                     // accumulator already lives in `accSlot`.
@@ -17081,6 +17093,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                                   false);
             llvm::Value* produced =
                 builder_.CreateCall(facTy, fnPtr, {envPtr, k}, "goa.fac");
+            settleAggregateResult(produced, valTy);  // fix #6288
             llvm::Value* encoded = encodeValue(produced);
             if (keyTy) {
                 auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),

@@ -60,6 +60,9 @@ public:
     struct Element {
         llvm::Type* type = nullptr;
         bool isString = false;
+        // fix #6288: called with the value of `Current`, before a place that
+        // does not count its strings takes it (`settleAggregateResult`).
+        std::function<void(llvm::Value*)> settle;
     };
 
     // The `GetEnumerator` of a source: a function, or without one the slot of

@@ -1481,6 +1481,9 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
     // (see the note above); an ITERATOR body still is.
     if (smStateStruct_ && smKind_ != SuspendKind::Await) return;
     if (!currentFn_ || !builder_.GetInsertBlock()) return;
+    // fix #6288 (§37.8, v0.387): a returned record or entry holds its strings
+    // itself, whatever it was read from (`holdReturnedAggregate`).
+    if (returnedAggregateTy()) return;
 
     // The receiver of the copy-out, the value that holds it at run time, the
     // element's type and its size.
@@ -19638,6 +19641,9 @@ std::optional<UserEnumerable> Emitter::userEnumerable(
             element->kind == sema::TypeRef::Kind::Primitive &&
             element->primitive == sema::PrimitiveType::String;
         if (!asked.element.type) return std::nullopt;
+        asked.element.settle = [this, element](llvm::Value* v) {
+            settleAggregateResult(v, element);
+        };
         return asked;
     }
     // Otherwise only an instance of a class is a source here: the consumers
@@ -19671,6 +19677,9 @@ std::optional<UserEnumerable> Emitter::userEnumerable(
         out.element.type = unitStorageTy(lowerTypeRef(t));
         out.element.isString = t->kind == sema::TypeRef::Kind::Primitive &&
                                t->primitive == sema::PrimitiveType::String;
+        out.element.settle = [this, t](llvm::Value* v) {
+            settleAggregateResult(v, t);
+        };
     };
     if (!ret->declaration) {
         if (ret->genericArgs.size() != 1 || !ret->genericArgs[0])

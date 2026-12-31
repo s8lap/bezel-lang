@@ -1728,6 +1728,21 @@ void bz_string_release(void* s);
 // If the callee took fewer references than that (the rise of the count), the
 // caller's reference passes to the result; otherwise it is released.
 int64_t bz_string_ref_count(void* s);
+// fix #6288 (§37.8, §9.7, v0.387): the strings of a record value that a
+// function returns. The function holds one reference to each while its locals
+// end, and gives it up last. `bz_string_pass_to_result` gives it up: when it
+// was the only one, the string is left FLOATING, alive and held by nobody. The
+// next `bz_string_retain` makes its caller the one holder, and a
+// `bz_string_release` frees it. `bz_string_settle` is for a receiver that keeps
+// the value and does not count it: a floating string becomes one with a count
+// of one. `bz_string_keep_in_result` is a pass and a settle in one.
+// `bz_string_hold` is the retain of a copy of a record value: it returns `s`, or
+// null for a string that is known to be freed already (a stale copy that is not
+// read, see `bz_string_retain_unless_dead`), which the copy then does not hold.
+void* bz_string_hold(void* s);
+void bz_string_pass_to_result(void* s);
+void bz_string_keep_in_result(void* s);
+void bz_string_settle(void* s);
 // `resultOwns` is 0 when nobody releases the strings of the result: then the
 // reference passes only when it was the only one before the call (a string that
 // somebody else holds is that holder's to keep alive).

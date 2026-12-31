@@ -3667,10 +3667,13 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             // expression that threw already diverted control to `faultBB` and
             // left the block terminated; emitting a Store into a terminated
             // block is invalid IR).
+            // fix #6288 (§37.8, v0.387): as a `return` does.
+            const AggregateHold returned = holdReturnedAggregate(v);
             if (chainedReturn && !terminatorOrNull(builder_.GetInsertBlock()))
                 deferChainedAsyncReturnSource(lam.exprBody.get());
             if (!terminatorOrNull(builder_.GetInsertBlock()))
                 emitDisposals(disposeStack_.back());
+            passReturnedAggregate(returned);
             if (!terminatorOrNull(builder_.GetInsertBlock())) {
                 // fix #3960 (§30.5 kind 1/2, v0.295): attach the kind-1 per-T
                 // result disposer (or the kind-2 chained slot) to the outer

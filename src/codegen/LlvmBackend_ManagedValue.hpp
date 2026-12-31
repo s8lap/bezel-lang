@@ -252,8 +252,14 @@ enum class SlotWrite : std::uint8_t { Init, Assign };
 // The operations on the managed leaves of an aggregate (design note 2.7, step
 // P0.3): the COPY retains every leaf; the RELEASE releases every leaf and
 // stores null into its slot. COUNT (fix #8101) changes nothing: it counts the
-// string leaves that are a given string (`LeafCount`).
-enum class LeafOp : std::uint8_t { Retain, Release, Count };
+// string leaves that are a given string (`LeafCount`). PASS, KEEP and SETTLE
+// (fix #6288, §37.8, v0.387) act on string leaves only: the function that
+// returns the aggregate gives up its reference to each (PASS leaves a string
+// with no other holder floating, KEEP leaves it counted), and SETTLE is for a
+// receiver that does not count what it keeps (see bezel_runtime.h).
+enum class LeafOp : std::uint8_t {
+    Retain, Release, Count, Pass, Keep, Settle
+};
 
 // What `LeafOp::Count` looks for, and the i64 slot it adds one to for each leaf
 // that is that string (the same reference, not equal text).
@@ -291,7 +297,11 @@ struct ResultReadClaims {
 //    `closureReach`), what every scope-end release and its copy visit today.
 //  * NullableStringSlots: Positions, and the slots of a `[N]string?` at the
 //    walked address itself (fix #10221). Release only.
-enum class LeafReach : std::uint8_t { Positions, NullableStringSlots };
+//  * EveryString: with the kind Aggregate, the `string` leaves only, wherever
+//    they are (`ComponentPlan::everyString`, fix #6288).
+enum class LeafReach : std::uint8_t {
+    Positions, NullableStringSlots, EveryString
+};
 
 // What a component plan describes: a type with no components, a record (its
 // storage members), a choice (each case's payload, selected by the active
@@ -369,6 +379,16 @@ struct ComponentPlan {
     bool closureReach = false;
     bool anyLeaf = false;
     bool everyLeaf = false;
+    bool everyString = false;                // `everyLeaf`, `string` leaves only
+};
+
+// A variable's own references to the strings of the record value it holds
+// (fix #6288, §37.8, v0.387): `slot` has the value that the references were
+// taken for, of type `type`, and is released where the variable's scope ends.
+struct AggregateHold {
+    llvm::AllocaInst* slot = nullptr;
+    const sema::TypeRef* type = nullptr;
+    llvm::Function* fn = nullptr;  // the function whose body has the variable
 };
 
 }  // namespace bezel::codegen

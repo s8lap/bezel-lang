@@ -808,6 +808,17 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     if (declType && init)
         supplyCoalesceCollectionLiteralTarget(ctx_, init,
                                                ctx_.resolvedType(*declType));
+    // fix #6288 (§37.8, v0.387): the local takes its own references to the
+    // strings of a record value; see `holdLocalAggregate` below.
+    const sema::TypeRef* aggregateTy =
+        !localCanHoldAggregate(declNode) ? nullptr
+        : declType                       ? ctx_.resolvedType(*declType)
+        : init                           ? ctx_.exprType(*init)
+                                         : nullptr;
+    if (aggregateTy)
+        aggregateTy = stringAggregateTy(aggregateTy, lowerTypeRef(aggregateTy));
+    ResultReadClaims takenByLocal(aggregateResultHeld_);
+    if (aggregateTy) claimAggregateResult(takenByLocal, init);
     llvm::Value* v =
         storedGroupBy
             ? lowerGroupByMaterialize(*static_cast<const ast::CallExpr*>(init),
@@ -2977,6 +2988,9 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         d.dictEntryValueReleaseNullable = dictEntryLocalIsNullable(init);
         disposeStack_.back().push_back(d);
     }
+    // fix #6288 (§37.8, §9.7, v0.387): a local that holds a record value
+    // counts the strings in it, for as long as it lives.
+    if (aggregateTy) holdLocalAggregate(declNode, aggregateTy, v);
     // fix #1747 / §28.9 / §9.7 / §28.3: if this plain `var` RECORD local was
     // bound from a record-returning CALL (`var p := Mk()`) and proven
     // NON-escaping by the conservative escape walk

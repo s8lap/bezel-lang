@@ -6199,6 +6199,8 @@ ComponentPlan Emitter::buildComponentPlan(
         const ComponentPlan* whole = c.whole();
         if (managed || (c.nested && c.nested->anyLeaf)) p.anyLeaf = true;
         if (managed || (whole && whole->everyLeaf)) p.everyLeaf = true;
+        if (c.leaf == RcKind::String || (whole && whole->everyString))
+            p.everyString = true;
     };
     switch (p.shape) {
     case PlanShape::Scalar:
@@ -6323,6 +6325,8 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
     if (!addr || (k != RcKind::String && k != RcKind::Closure && !every))
         return;
     if (every && !p.everyLeaf) return;
+    const bool strings = reach == LeafReach::EveryString;
+    if (strings && !p.everyString) return;
     const bool retain = op == LeafOp::Retain;
     if (every && p.type && p.type->nullable &&
         p.shape != PlanShape::InlineArray) {
@@ -6344,7 +6348,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         valuePlan.type = &valueTy;
         emitPlanLeaves(
             builder_.CreateStructGEP(carrier, addr, 1, "every.value.addr"),
-            valuePlan, k, op, LeafReach::Positions, count);
+            valuePlan, k, op, reach, count);
         builder_.CreateBr(joinBB);
         builder_.SetInsertPoint(joinBB);
         return;
@@ -6353,6 +6357,22 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
     // loads, releases and nulls it.
     auto leaf = [&](llvm::Value* leafAddr, RcKind kind, const sema::TypeRef* t,
                     const std::string& valName) {
+        if (strings && kind != RcKind::String) return;
+        if (op == LeafOp::Pass || op == LeafOp::Keep || op == LeafOp::Settle) {
+            if (kind != RcKind::String) return;
+            llvm::Value* s = builder_.CreateLoad(ptrTy(), leafAddr, valName);
+            if (op == LeafOp::Pass) refs_->emitStringPassToResult(s);
+            else if (op == LeafOp::Keep) refs_->emitStringKeepInResult(s);
+            else refs_->emitStringSettle(s);
+            return;
+        }
+        if (strings && retain) {
+            builder_.CreateStore(
+                refs_->emitStringHold(
+                    builder_.CreateLoad(ptrTy(), leafAddr, valName)),
+                leafAddr);
+            return;
+        }
         if (op == LeafOp::Count) {
             if (kind != RcKind::String) return;
             llvm::Value* same = builder_.CreateICmpEQ(
@@ -6377,7 +6397,8 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         if (c.leaf == RcKind::String || c.leaf == RcKind::Closure)
             leaf(slotAddr, c.leaf, c.type, "every.val");
         else if (const ComponentPlan* whole = c.whole())
-            emitPlanLeaves(slotAddr, *whole, k, op, LeafReach::Positions, count);
+            emitPlanLeaves(slotAddr, *whole, k, op,
+                           strings ? reach : LeafReach::Positions, count);
     };
     switch (p.shape) {
     case PlanShape::Scalar:
@@ -13521,6 +13542,14 @@ void Emitter::flushK8RecvTemps() {
                                  t.slot);
             continue;
         }
+        if (t.heldAggregate) {  // fix #6288: `receiveAggregateResult`
+            emitAggregateStrings(t.slot, t.heldAggregate, t.heldAggregateEnd);
+            // The entry of the unwind edge then finds nothing.
+            builder_.CreateStore(
+                llvm::Constant::getNullValue(t.slot->getAllocatedType()),
+                t.slot);
+            continue;
+        }
         // fix-forward #9061 (§28.9, v0.359): a dynamic fnval field's
         // occupant retained for the full expression
         // (deferDynFnvalCastCalleeRetainToK8). Released and nulled; the
@@ -14458,6 +14487,10 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // given exit goes one way only, so it is released exactly once.
         if (it->recordClosureFields) {
             emitRecordClosureFieldReleases(it->slot, it->clsRef);
+            continue;
+        }
+        if (it->heldAggregate) {  // fix #6288: see the field
+            emitAggregateStrings(it->slot, it->clsRef, it->heldAggregateEnd);
             continue;
         }
         // fix #2425 / §9.8 / §28.3/§28.9 / §35.4: the choice-side counterpart
