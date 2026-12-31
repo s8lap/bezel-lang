@@ -25787,11 +25787,8 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
                 // / span local retires its old carried source and installs the
                 // new producer's source at this offset, so a later use of the
                 // local keeps the NEW source live rather than the stale one.
-                // Only at depth 0, where the rebind is unconditional and
-                // definitely retires the old view; a conditional rebind might
-                // not execute, so the old source stays live on the not-taken
-                // paths (windows left open — sound over-rejection).
-                if (borrowUseCondDepth_ == 0 && as->value)
+                // A rebind that may not run changes nothing here.
+                if (as->value)
                     if (sema::Symbol* lsym = ctx_.exprSymbol(*tid)) {
                         recollectRecordBorrowSourceOnReassign(
                             lsym, *as->value, tid->span.begin.offset);
@@ -25829,6 +25826,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // §28.3 (v0.186, #1726): record the carried source of a borrow-bearing-
         // record / span local so the consume-site freeze can see it as a live
         // local borrow of that source.
+        borrowDeclDepth_[findLocalSymbol(*ld)] = borrowUseCondDepth_;
         collectRecordBorrowSource(*ld);
         // §28.3 (v0.194, #1801): DISJOINT sibling — a bare-type-parameter call
         // result carries the union borrow of the call's receiver + T-reaching
@@ -27027,9 +27025,13 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
     //       `s := cond ? a : b;`, #1739/#1740 gap #2) — KEEP the old windows
     //       open (sound over-rejection): the new view is untracked and MIGHT
     //       alias the old source, so retiring it could under-reject.
-    auto it = recordBorrowLocalSource_.find(lsym);
-    const bool wasTracked = it != recordBorrowLocalSource_.end();
-
+    //   (e) a producer that carries `s`'s own borrows and others (`s := s
+    //       with(A := y);`): ADD to the set. // per §9.5, v0.387
+    // A rebind deeper than the declaration of `s` may not run, and is left out.
+    const auto declared = borrowDeclDepth_.find(lsym);
+    if (borrowUseCondDepth_ !=
+        (declared == borrowDeclDepth_.end() ? 0 : declared->second))
+        return;
     const sema::TypeRef* rt = ctx_.exprType(producer);
     const auto* const local = dynamic_cast<const sema::LocalSymbol*>(lsym);
     const bool borrowBearing =
@@ -27039,7 +27041,8 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
 
     std::vector<const sema::Symbol*> newSrcs;
     if (borrowBearing)
-        collectRecordBorrowRoots(producer, lsym, newSrcs);
+        collectRecordBorrowRoots(producer, /*self=*/nullptr, newSrcs);
+    const bool carriesOwn = std::erase(newSrcs, lsym) > 0;
 
     if (borrowBearing && newSrcs.empty()) {
         // (c) self-derivation (`s := s.Slice(r)` — root is `self`, no new root)
@@ -27049,10 +27052,10 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
         return;
     }
     // (a)/(b): the old view is retired at R. Close every still-open window.
-    if (wasTracked) {
+    const auto it = recordBorrowLocalSource_.find(lsym);
+    if (!carriesOwn && it != recordBorrowLocalSource_.end())
         for (RecordBorrowSource& e : it->second)
             if (e.until == UINT32_MAX) e.until = reassignOffset;
-    }
     // (a): open the new roots' windows from R. (b) opens nothing.
     if (!newSrcs.empty()) {
         std::vector<RecordBorrowSource>& entries = recordBorrowLocalSource_[lsym];
@@ -27069,14 +27072,15 @@ void MethodOwnership::noteParameterStore(const ast::IdentifierExpr& target,
     if (!parameter || !parameter->modifier.empty() || argHoldsNoBorrow(value))
         return;
     std::vector<const sema::Symbol*> roots;
-    collectRecordBorrowRoots(value, parameter, roots);
+    collectRecordBorrowRoots(value, /*self=*/nullptr, roots);
+    const bool carriesOwn = std::erase(roots, parameter) > 0;
     std::uint32_t from = target.span.begin.offset;
     auto& stores = parameterStoreSources_[parameter];
     // A store on every path ends what the earlier ones left. One in a loop is seen
     // from the loop's start, over the back edge.
     if (!loopScanStack_.empty())
         from = loopScanStack_.front().begin;
-    else if (onEveryPath && borrowUseCondDepth_ == 0)
+    else if (onEveryPath && !carriesOwn && borrowUseCondDepth_ == 0)
         for (RecordBorrowSource& store : stores)
             if (store.until == UINT32_MAX) store.until = from;
     for (const sema::Symbol* root : roots)

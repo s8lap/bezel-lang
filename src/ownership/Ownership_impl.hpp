@@ -2346,12 +2346,13 @@ private:
     // §28.3 (#1741): conditional-nesting depth of the freeze pre-pass walk. The
     // method body and unconditional `do…end` blocks are depth 0; each if / elif
     // / else / while / for / try-catch-finally body adds one. A reassignment's
-    // precise old-source retirement (window close) is applied ONLY at depth 0,
-    // where the rebind is unconditional and definitely retires the old view; a
-    // conditional rebind might not execute, so the old source stays live on the
-    // not-taken paths and the window is left open (sound over-rejection, the
-    // pre-#1741 behavior). // per §28.3
+    // precise old-source retirement (window close) is applied ONLY at the depth
+    // of the local's declaration (`borrowDeclDepth_`; 0 for any other holder),
+    // where the rebind runs on every path that keeps the local; a deeper one
+    // might not, so the old source stays live on the not-taken paths and the
+    // window is left open.
     unsigned borrowUseCondDepth_ = 0;
+    std::unordered_map<const sema::Symbol*, unsigned> borrowDeclDepth_;
     // §28.3 / §28.7 (v0.180, #1465): reassigned owned locals whose drop-on-
     // overwrite codegen implements (disposeDisplacedOwnedClassLocal — plain owned
     // class/interface locals; collections/wrappers/tasks excluded). For these the
@@ -5367,8 +5368,8 @@ private:
     // span local `s` when it is REASSIGNED (`s := <producer>;`) at source offset
     // `reassignOffset`. The old source windows are closed at that offset and the
     // new producer's source windows opened from it, so a later use of `s` keeps
-    // the NEW source live, not the stale one. Called only at depth 0 (an
-    // unconditional rebind). // per §28.3
+    // the NEW source live, not the stale one. A rebind that reads `s` itself adds
+    // the new windows and closes none. // per §9.5, v0.387
     void recollectRecordBorrowSourceOnReassign(const sema::Symbol* lsym,
                                                const ast::Expr& producer,
                                                std::uint32_t reassignOffset);
