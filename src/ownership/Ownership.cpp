@@ -9799,20 +9799,42 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
     // or mint-announcing result is a fresh value of its own (rows 1-3), which
     // the binding adopts.
     const sema::TypeRef* rt = ctx_.exprType(*p);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
-        !isBorrowableType(rt))
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return nullptr;
+    // A collection of the standard library is read from another as any class
+    // instance is (§36.4). A lazy query and an enumerator are frames (§39.4).
+    if (rt->declaration ? !isBorrowableType(rt)
+                        : !common::isBorrowBearingBuiltinClassRef(rt) ||
+                              rt->headName().ends_with("Enumerator") ||
+                              isDeferredActivationCallResult(*p))
         return nullptr;
     const ast::Expr* recv = nullptr;
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(p)) {
         if (producerState(*call) == OwnershipState::Owned) return nullptr;
+        std::string_view name;
         if (const auto* ma =
-                dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get()))
+                dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
             recv = ma->target.get();
-        else if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(
-                     call->callee.get()))
+            name = ma->member;
+        } else if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                       call->callee.get())) {
             recv = nm->target.get();
-    } else if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(p)) {
+            name = nm->member;
+        }
+        // `producerState` does not know every `owned` return of the standard library.
+        if (!rt->declaration && !common::calleeMethodDecl(*call, ctx_) &&
+            !isElementReadMember(name))
+            return nullptr;
+    } else if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(p);
+               ix && !isRangeSlice(*ix)) {
         recv = ix->target.get();
+        // `Cube()[0][0]`: a row of a row of the temporary.
+        while (const auto* row =
+                   dynamic_cast<const ast::IndexExpr*>(peelTopCastBang(recv))) {
+            const sema::TypeRef* const type = ctx_.exprType(*row);
+            if (!common::isBorrowBearingBuiltinClassRef(type) || isRangeSlice(*row))
+                break;
+            recv = row->target.get();
+        }
     }
     // A field or property read lends from the object it is read off, so
     // `new Box().Item` borrows from the box (#7402). Reading a record copies.
@@ -9823,6 +9845,13 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
         recv = member = from;
     }
     if (!recv) return nullptr;
+    // The `Keys` and `Values` of a dictionary are views of it.
+    if (const auto* view =
+            dynamic_cast<const ast::MemberAccessExpr*>(peelTopCastBang(recv));
+        view && view->target && (view->member == "Keys" || view->member == "Values"))
+        if (const sema::TypeRef* const type = ctx_.exprType(*view->target);
+            type && !type->declaration && common::isBorrowBearingBuiltinClassRef(type))
+            recv = view->target.get();
     // The receiver: the §28.3.11 unbound owned temporary. A static call's
     // target is a type name, never a producer, so only instance and
     // extension receivers reach here. A deferred-activation frame (`s.

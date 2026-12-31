@@ -384,6 +384,20 @@ inline std::size_t boundParamIndex(const std::vector<ast::CallArgument>& args,
     return params.size();
 }
 
+// §15.6: `arr[a..b]` copies the elements into a new array.
+inline bool isRangeSlice(const ast::IndexExpr& read) {
+    return read.indices.size() == 1 && read.indices[0].value &&
+           dynamic_cast<const ast::RangeExpr*>(read.indices[0].value.get());
+}
+
+// The members of the standard library that return an element of their receiver.
+inline bool isElementReadMember(std::string_view name) {
+    static constexpr std::string_view kNames[] = {
+        "First", "FirstOrNull", "Last", "LastOrNull", "Single", "SingleOrNull",
+        "ElementAt", "ElementAtOrNull", "Min", "Max", "Peek", "Pop", "Dequeue"};
+    return std::find(std::begin(kNames), std::end(kNames), name) != std::end(kNames);
+}
+
 // §28.3 K3.4 (#747 R42 / fix #3949 / fix #3971): is `e` a TOP-LEVEL consuming
 // form — the shape a read-checking walker must NOT run the broad `checkRead`
 // over, because a more specific move / await-consume check owns the diagnostic
@@ -1740,16 +1754,23 @@ public:
     const ast::Expr* builtinMemberReceiver(const ast::Expr& e) const;
     // Is `e` an owned built-in collection that no name holds?
     bool isUnboundOwnedCollection(const ast::Expr& e);
-    // The sequence whose elements `e` yields unchanged: `xs` for
-    // `xs.Where(p).ToArray()`, and `e` itself for anything else.
-    const ast::Expr& elementsPassedOnFrom(const ast::Expr& e) const;
-    // Are the elements read from `e` borrows of what such a collection owns?
+    // Are the elements read from `e` borrows of what a temporary collection owns, or
+    // may own (§41.1)?
     bool lendsElementsOfTemporary(const ast::Expr& e);
+    bool mayBeLiteralNode(const sema::TypeRef* type);
+    // `node`: what is read may be a node of a literal. `throughElement`: it is read
+    // through an element of the collection.
+    bool readsFromTemporary(const ast::Expr& e, bool node, bool throughElement);
+    bool armReadsFromTemporary(const ast::Expr& value, bool node, bool throughElement);
+    bool isOwnedSourceOf(const sema::TypeRef* collection, bool node, bool throughElement);
     // Does the value of `e` outlive such a collection that it depends on: a lazy
     // query over it, or a copy of borrows from it (§39.4, §41.1)? A query holds the
     // collection that it is called on, so that one asks whether the value leaves the
     // body. The message, or null.
     const char* holdsTemporaryCollection(const ast::Expr& e, bool leavesBody);
+    const char* armHoldsTemporaryCollection(const ast::Expr& e, bool leavesBody);
+    // The same for an argument that an `owned` parameter takes.
+    void refuseHeldTemporaryArgument(const ast::Expr& argument);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
     bool exprIsTemporary(const ast::Expr& e) const;

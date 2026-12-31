@@ -3855,6 +3855,12 @@ s15_4_7803	pass
 s15_4_7804	pass	
 s15_4_7805	pass	
 s15_4_7806	pass	
+s15_4_7990	pass	
+s15_4_7991	pass	
+s15_4_7992	pass	
+s15_4_7993	pass	
+s15_4_7998	pass	
+s15_4_7999	pass	
 s15_4_9004	pass	
 s15_4_9005	pass	
 s15_4_9006	pass	
@@ -11442,6 +11448,9 @@ s39_4_0002	pass
 s39_4_0003	pass	
 s39_4_6401	pass	
 s39_4_6402	pass	
+s39_4_7972	pass	
+s39_4_7982	pass	
+s39_4_8020	pass	
 s40_1_6301	pass	
 s40_1_6302	pass	
 s40_1_6303	pass	
@@ -11451,6 +11460,18 @@ s41_1_6402	pass
 s41_1_6403	pass	
 s41_1_6404	pass	
 s41_1_6405	pass	
+s41_1_7990	pass	
+s41_1_7991	pass	
+s41_1_7994	pass	
+s41_1_7995	pass	
+s41_1_7996	pass	
+s41_1_7997	pass	
+s41_1_7999	pass	
+s41_1_8000	pass	
+s41_1_8001	pass	
+s41_1_8002	pass	
+s41_1_8003	pass	
+s41_1_8004	pass	
 l1_0001	fail	divergence
 l1_0002	pass	
 l1_0003	pass	
