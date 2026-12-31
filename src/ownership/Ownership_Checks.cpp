@@ -4843,6 +4843,15 @@ bool MethodOwnership::collectHeldBorrowsOfLocalRead(
         std::vector<LocalOwnership::HeldBorrow>& out) {
     sema::Symbol* src = ctx_.exprSymbol(id);
     if (!src) return false;
+    // A plain parameter that is never assigned borrows one value, which the caller owns.
+    if (const auto* const parameter = dynamic_cast<const sema::ParameterSymbol*>(src);
+        parameter && parameter->modifier.empty() && isBorrowableType(ctx_.exprType(id)) &&
+        !scopedAssignedSyms_.count(src) && !heldBorrowOpaqueSyms_.count(src)) {
+        if (std::none_of(out.begin(), out.end(),
+                         [&](const auto& held) { return held.source == src; }))
+            out.push_back({src});
+        return true;
+    }
     auto it = states_.find(src);
     if (it == states_.end()) return false;
     const LocalOwnership& so = it->second;
@@ -14859,8 +14868,16 @@ bool MethodOwnership::anyCarriedSourceLiveAt(
         const Item cur = work.back();
         work.pop_back();
         std::vector<Item> sources;
-        // `var k := c;` holds what `c` lends (§36.3).
         const auto alias = states_.find(const_cast<sema::Symbol*>(cur.sym));
+        // The dataflow knows what the value that the holder has here borrows, over every
+        // assignment that reaches it (§39.1, *Provenance* clause 6).
+        if (cur.sym == holder && atOffset != kWholeBody && alias != states_.end() &&
+            alias->second.heldBorrowsNamed) {
+            for (const LocalOwnership::HeldBorrow& held : alias->second.heldBorrows)
+                if (fn(held.source)) return true;
+            return false;
+        }
+        // `var k := c;` holds what `c` lends (§36.3).
         if (alias != states_.end() &&
             alias->second.state == OwnershipState::Borrowed &&
             alias->second.source && alias->second.source->sym &&

@@ -301,3 +301,27 @@ BEZEL_TEST(frame_local_holds_its_sources_5698, closure_copied_after_the_kill_spe
                    "closure captures `a` which was disposed before this invocation"),
         std::string{});
 }
+
+// §39.1: a binding no lambda captures "contributes the assignments that reach the read".
+BEZEL_TEST(frame_local_holds_its_sources_5698, record_read_before_a_reassignment_spec_39_1) {
+    const auto over = [](const std::string& body) {
+        return program("using var k := new R(1); Console.WriteLine(M.Mk(k, c).V!.N);",
+                       "public record W(V: R?); public class M public static method Mk(p: R, c: "
+                       "bool): W var o := new R(9); var q := p; " + body + " end Mk; end M;");
+    };
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"reassigned after",
+                    over("var w := new W(q); q := o; Console.WriteLine(q.N); return w;"),
+                    "9\n1\n"},
+                   {"reassigned on the other arm",
+                    over("var w := new W(p); if c then w := new W(q); else q := o; end; return "
+                         "w;"),
+                    "1\n"}}),
+        std::string{});
+    BEZEL_EXPECT_EQ(
+        notRefused({{"reassigned before", over("q := o; var w := new W(q); return w;")},
+                    {"reassigned before on one arm",
+                     over("if c then q := o; end; var w := new W(q); return w;")}},
+                   "`o`"),
+        std::string{});
+}
