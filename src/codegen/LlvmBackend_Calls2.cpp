@@ -9367,46 +9367,7 @@ llvm::Value* Emitter::explicitDisposeOwnedReceiverSlot(
             // still holds — a double-free this per-occurrence flag avoids by
             // construction, since only the call site(s) the dataflow proved
             // Owned are stamped.
-            //
-            // EXCEPTION (measured regression, destructor_field_move_runtime_
-            // 763): `var taken := move this._inner;` / `var taken := move
-            // _inner;` INSIDE A DESTRUCTOR BODY is `states_`-Owned exactly
-            // like any other owned local, so the check above alone stamps
-            // this call too — but LlvmBackend_Exprs2.cpp's move-lowering
-            // (#383/#763 design) DELIBERATELY leaves the field slot NON-null
-            // in this one case: "the SOLE disposal site is the owned-field
-            // auto-dispose pass (emitOwnedFieldDisposals) ... nulling the
-            // field here would make that pass skip the still-owned object —
-            // a LEAK." So `taken` and the field are the SAME live pointer,
-            // and the field's OWN auto-dispose cascade — which does NOT
-            // know this call reclaimed anything — is the intended sole
-            // reclaimer. Trusting the flag here freed the block via
-            // `taken.Dispose()` and again via the field cascade: a measured
-            // heap-use-after-free in `Outer$DisposeCore`. Excluded by
-            // checking for the EXACT shape the null-suppression site
-            // guards, so every other reassigned-borrow shape (including a
-            // plain local reassignment inside a destructor unrelated to a
-            // field) is unaffected. // per §28.3, §28.6, §28.8.1, #763
-            bool isDestructorFieldMoveInit = false;
-            if (emittingDisposerBody_ && ld->initializer) {
-                if (auto* mv = dynamic_cast<const ast::UnaryExpr*>(
-                        ld->initializer.get());
-                    mv && mv->op == "move" && mv->operand) {
-                    sema::FieldSymbol* fs = nullptr;
-                    if (dynamic_cast<const ast::IdentifierExpr*>(
-                            mv->operand.get()) ||
-                        dynamic_cast<const ast::MemberAccessExpr*>(
-                            mv->operand.get()))
-                        fs = dynamic_cast<sema::FieldSymbol*>(
-                            ctx_.exprSymbol(*mv->operand));
-                    if (fs && (isOwnedReferenceField(fs) ||
-                               isOwnedIteratorInterfaceField(fs) ||
-                               ownedCollectionFieldType(fs) != nullptr))
-                        isDestructorFieldMoveInit = true;
-                }
-            }
-            if (id->disposeReclaimsReassignedBorrow &&
-                !isDestructorFieldMoveInit)
+            if (id->disposeReclaimsReassignedBorrow)
                 return lvalueAddr(receiver, slotTy);
             // §28.11 / #889: a local that RECEIVED a moved-out owned element via
             // `out owned` (e.g. `s.TryPop(out owned item)`) is the sole owner of
@@ -11921,12 +11882,24 @@ llvm::Value* emitTextReaderReadToEnd(llvm::IRBuilder<>& builder,
 // THE `!` PEEL. A postfix `!` (§17.8) is "purely a type-system assertion …
 // classifies nothing", so `C.Make()()!` hands off exactly what `C.Make()()`
 // hands off. #9082's local-binding test peeled it for the same reason.
-const ast::CallExpr* Emitter::chainCallResultNode(const ast::Expr* e) {
-    if (!e) return nullptr;
-    const ast::Expr* core = e;
-    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core))
-        if (pb->operand) core = pb->operand.get();
-    return dynamic_cast<const ast::CallExpr*>(core);
+//
+// THE ATOM. `(var w := 1; C.Make()())` classifies as its body does (§17.15), so it
+// hands off what its body hands off.
+static const ast::Expr* peelBangAndAtom(const ast::Expr* e) {
+    for (;;) {
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e);
+            pb && pb->operand)
+            e = pb->operand.get();
+        else if (auto* atom = dynamic_cast<const ast::BindExpr*>(e);
+                 atom && atom->body)
+            e = atom->body.get();
+        else
+            return e;
+    }
+}
+
+static const ast::CallExpr* chainCallResultNode(const ast::Expr* e) {
+    return dynamic_cast<const ast::CallExpr*>(peelBangAndAtom(e));
 }
 
 // fix #9138 (§28.3.11 *Unbound owned temporaries*, v0.359): lower `e` with
@@ -11956,16 +11929,32 @@ const ast::CallExpr* Emitter::chainCallResultNode(const ast::Expr* e) {
 // initializer is. Without this the chain-call arm registered a disposal of its
 // own for the value AND the destination disposed it (a double dispose, which
 // the dominance ICE of issue #9270 had been hiding).
-void Emitter::collectConditionalArmChainCalls(
-    const ast::Expr* e, std::vector<const ast::CallExpr*>& out) {
+//
+// `ChainCallTaker::UsingLocal`, §37.6 (v0.387): a `using var` that disposes its
+// value disposes it whichever expression gave it, so it takes each of them: under a
+// cast (§17.4) and in the left operand of `??` too. The walk is the one that says
+// what `e` gives, `common::forEachValueLeaf`.
+// `ChainCallTaker::DroppedLocal`: a plain local takes the left operand of `??` too,
+// and nothing under a cast, which the ownership pass holds as a borrow there:
+// `var x: Object? := C.Make()() as Object; x := new Q();` drops the second value at
+// the scope's end, and the call keeps the first.
+static void collectConditionalArmChainCalls(
+    const ast::Expr* e, const sema::SemaContext& ctx, ChainCallTaker taker,
+    std::vector<const ast::CallExpr*>& out) {
     if (!e) return;
-    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
-        if (pb->operand) e = pb->operand.get();
+    if (taker == ChainCallTaker::UsingLocal) {
+        common::forEachValueLeaf(e, ctx, [&out](const ast::Expr& leaf) {
+            if (auto* const call = dynamic_cast<const ast::CallExpr*>(&leaf))
+                out.push_back(call);
+        });
+        return;
+    }
+    e = peelBangAndAtom(e);
     auto visitArm = [&](const ast::Expr* arm) {
         if (const ast::CallExpr* cc = chainCallResultNode(arm))
             out.push_back(cc);
         else
-            collectConditionalArmChainCalls(arm, out);
+            collectConditionalArmChainCalls(arm, ctx, taker, out);
     };
     if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e)) {
         visitArm(ce->thenValue.get());
@@ -11986,18 +11975,21 @@ void Emitter::collectConditionalArmChainCalls(
         return;
     }
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e))
-        if (be->op == "??") visitArm(be->right.get());
+        if (be->op == "??") {
+            if (taker == ChainCallTaker::DroppedLocal) visitArm(be->left.get());
+            visitArm(be->right.get());
+        }
 }
 
 llvm::Value* Emitter::lowerChainCallHandedOff(const ast::Expr* e,
-                                              bool handArmsOff) {
+                                              ChainCallTaker taker) {
     if (!e) return nullptr;
     const ast::CallExpr* saved = chainCallResultHandedOff_;
     std::vector<const ast::CallExpr*> savedArms;
     savedArms.swap(chainCallArmsHandedOff_);
     chainCallResultHandedOff_ = chainCallResultNode(e);
-    if (handArmsOff)
-        collectConditionalArmChainCalls(e, chainCallArmsHandedOff_);
+    if (taker != ChainCallTaker::Binding)
+        collectConditionalArmChainCalls(e, ctx_, taker, chainCallArmsHandedOff_);
     llvm::Value* v = lowerExpr(*e);
     chainCallResultHandedOff_ = saved;
     chainCallArmsHandedOff_.swap(savedArms);
@@ -31490,6 +31482,10 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     bool savedAsyncBorrowedReturn = asyncBorrowedReturn_;
     asyncChainedReturn_ = false;
     asyncBorrowedReturn_ = false;
+    // §37.5: this is an ordinary body, also when its first call stands in a
+    // destructor body: it disposes its own locals and `owned` parameters.
+    const bool savedEmittingDisposerBody = emittingDisposerBody_;
+    emittingDisposerBody_ = false;
     // fix #4173 (§28.3 / §30.1, v0.298): pendingOwnedParams_ / pendingArgsDisposal_
     // are the same #2731-item-3 ROOT-SCOPE REGISTRATION channels NestedBodyScope
     // already saves/clears/restores by name for the OTHER nested-emission venues
@@ -32206,6 +32202,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // single restore here covers every exit.
     asyncChainedReturn_ = savedAsyncChainedReturn;
     asyncBorrowedReturn_ = savedAsyncBorrowedReturn;
+    emittingDisposerBody_ = savedEmittingDisposerBody;
     // fix #4173: restore the root-scope registration channels the save/reset
     // above set aside — see the comment there. Same single-exit-path argument
     // #4157 makes just above (the only earlier `return`, the cache-hit

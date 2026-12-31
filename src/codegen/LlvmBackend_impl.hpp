@@ -236,6 +236,102 @@ inline const ast::Expr* peelForInSourceBang(const ast::Expr* e) {
     return e;
 }
 
+// What takes the value of an expression that `Emitter::lowerChainCallHandedOff`
+// lowers, and with it which chain calls inside the expression it takes (§37.6).
+// `Binding`: a local that does not dispose its value at its scope's end takes the
+// chain call that the expression is (`!` and an atom peeled), and no arm.
+// `Destination`: a return, a discard, an assignment or an argument also takes the
+// chain calls in the arms of a conditional or of a `case`, and in the right operand
+// of a `??`. A local that disposes its value (`Emitter::localDisposesItsValue`)
+// takes the calls whose value is its own. `UsingLocal`: a `using var` takes every
+// call that can give the value, under a cast too. `DroppedLocal`: a plain local
+// takes them from both operands of a `??`, and none under a cast: the ownership
+// pass holds a plain local over a cast as a borrow of the operand (§17.4), and what
+// the scope's end drops there is a value that was assigned later.
+enum class ChainCallTaker { Binding, Destination, DroppedLocal, UsingLocal };
+
+// Is `t` a §31.4 built-in exception type? The type of an imported member carries the
+// name without a node, which `headName` reads too.
+inline bool isBuiltinExceptionHead(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
+           common::isBuiltinExceptionName(t->headName());
+}
+
+// §38.4: is `arg` a `move` of a field, which leaves the field empty? A `move` of a
+// local is not one: the local's own slot carries the obligation. The bare name of a
+// field of the enclosing instance is a field form too.
+inline bool isTakenField(const ast::Expr* arg, const sema::SemaContext& ctx) {
+    auto* const take = dynamic_cast<const ast::UnaryExpr*>(peelForInSourceBang(arg));
+    if (!take || take->op != "move") return false;
+    const ast::Expr* const place = peelForInSourceBang(take->operand.get());
+    return dynamic_cast<const ast::MemberAccessExpr*>(place) ||
+           (dynamic_cast<const ast::IdentifierExpr*>(place) &&
+            dynamic_cast<sema::FieldSymbol*>(ctx.exprSymbol(*place)));
+}
+
+// The built-in types without a declaration that `buildCollectionTempDisposal` releases
+// through the collection runtime or as a §6.7 handle.
+inline bool hasCollectionOrSharedRelease(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Named || t->declaration) return false;
+    const std::string_view head = t->headName();
+    return common::isPlainBuiltinCollectionHead(head) ||
+           common::isOwningCollectionHead(head) || head == "IList" ||
+           head == "IReadOnlyList" || head == "IOwningList" || head == "ICollection" ||
+           head == "IReadOnlyCollection" || head == "IOwningCollection" ||
+           head == "Shared";
+}
+
+// The ownership pass holds a plain local as a borrow when its initializer takes a
+// field of a bare type parameter's type (`var y := (move b.V)!`, `V: T?`) or of a
+// built-in exception type. Nothing
+// disposes such a local, so the field keeps the value: this is the field to read.
+// §38.4 (v0.387) makes the local an owner; until the pass does, no slot may lose
+// the value. Null for every other initializer.
+inline const ast::Expr* fieldTakenAsBorrow(const ast::Expr* init,
+                                           const sema::SemaContext& ctx) {
+    auto* const take = dynamic_cast<const ast::UnaryExpr*>(peelForInSourceBang(init));
+    if (!take || take->op != "move" || !take->operand) return nullptr;
+    const ast::Expr* const place = peelForInSourceBang(take->operand.get());
+    const sema::TypeRef* const ty = ctx.exprType(*place);
+    return ty && (ty->isResolvedTypeParam() || isBuiltinExceptionHead(ty)) &&
+                   dynamic_cast<sema::FieldSymbol*>(ctx.exprSymbol(*place))
+               ? place
+               : nullptr;
+}
+
+// Does `e` hand over a named local under a cast or as the body of an atom? No
+// sentence admits these spellings: §38.4 takes a `move x` whole or as an arm, and
+// §17.15 (v0.390) has no `move x` body. The local named there keeps its own
+// disposal on an exception edge, so what is bound to `e` stays a borrow of it.
+inline bool movesLocalUnderWrapper(const ast::Expr* e, const sema::SemaContext& ctx,
+                                   bool wrapped = false) {
+    for (e = peelForInSourceBang(e); e; e = peelForInSourceBang(e)) {
+        if (auto* const cast = dynamic_cast<const ast::TypeTestExpr*>(e);
+            cast && cast->op == "as")
+            e = cast->operand.get();
+        else if (auto* const atom = dynamic_cast<const ast::BindExpr*>(e))
+            e = atom->body.get();
+        else
+            break;
+        wrapped = true;
+    }
+    if (auto* const c = dynamic_cast<const ast::ConditionalExpr*>(e))
+        return movesLocalUnderWrapper(c->thenValue.get(), ctx) ||
+               movesLocalUnderWrapper(c->elseValue.get(), ctx);
+    if (auto* const c = dynamic_cast<const ast::CaseExpr*>(e))
+        return std::any_of(c->arms.begin(), c->arms.end(), [&](const ast::CaseArm& arm) {
+            return arm.bodyKind == ast::CaseArmBodyKind::Expression &&
+                   movesLocalUnderWrapper(arm.exprBody.get(), ctx);
+        });
+    if (auto* const join = dynamic_cast<const ast::BinaryExpr*>(e); join && join->op == "??")
+        return movesLocalUnderWrapper(join->left.get(), ctx) ||
+               movesLocalUnderWrapper(join->right.get(), ctx);
+    auto* const take = dynamic_cast<const ast::UnaryExpr*>(e);
+    return wrapped && take && take->op == "move" && !isTakenField(take, ctx) &&
+           dynamic_cast<const ast::IdentifierExpr*>(
+               peelForInSourceBang(take->operand.get()));
+}
+
 // fix #2717 / §23.4 / §28.9 (v0.240): can an indexer whose ELEMENT type is `t`
 // yield a value that IS the `string` index argument passed to it?
 //
@@ -4307,23 +4403,15 @@ private:
     // fix #9270: is `call` the chain call a destination handed off — the node
     // itself, or one in an arm of a handed-off conditional expression?
     bool isChainCallResultHandedOff(const ast::CallExpr* call) const;
-    // fix #9270 / #9340: the chain calls in the ARMS of the conditional
-    // expression `e`, in the arms of an expression-position `case`, or in the
-    // right operand of a `??` (a postfix `!` peeled, nested ones followed).
-    static void collectConditionalArmChainCalls(
-        const ast::Expr* e, std::vector<const ast::CallExpr*>& out);
-    // fix #9138 (§28.3.11, v0.359): the chain call `e` produces, or null when
-    // `e` is not the chain-call shape — a call whose CALLEE is a call. A
-    // postfix `!` (§17.8: "purely a type-system assertion … classifies
-    // nothing") is peeled, exactly as #9082's local-binding test peeled it.
-    static const ast::CallExpr* chainCallResultNode(const ast::Expr* e);
     // fix #9138 (§28.3.11, v0.359): lower `e` with its chain-call result
     // HANDED OFF to the enclosing destination (the local binding, the return
     // slot, the discard, the owning location), so the CG60 arm registers no
     // §28.3.11 disposal of its own for it. `e` that is not a chain call is
     // lowered unchanged.
-    llvm::Value* lowerChainCallHandedOff(const ast::Expr* e,
-                                         bool handArmsOff = true);
+    // Which calls inside `e` are handed off with it is `taker`'s
+    // (`ChainCallTaker`).
+    llvm::Value* lowerChainCallHandedOff(
+        const ast::Expr* e, ChainCallTaker taker = ChainCallTaker::Destination);
     // fix #9138 (§28.3.11, §28.3, v0.359): does a call through the FUNCTION
     // type `fnTy` hand its caller an OWNED result? The same test the CG60 arm
     // applies to the chain call's callee (`funcReturnOwned`, or a Task-family /
@@ -20144,6 +20232,18 @@ private:
     // answer is computed here, in the codegen, from the SAME facts the
     // disposal registration reads.
     bool usingVarRhsIsStoredTaskPropertyBorrow(const ast::LocalDecl* ld) const;
+    // §37.4 (v0.387), *`using var` initialized from a borrow*: does `ld` hold a
+    // borrow, so that its scope's end disposes nothing? A join whose arms take a
+    // field or mint is none (§36.4), nor an atom whose body is none (§17.15),
+    // whatever the ownership pass holds it as.
+    bool usingVarPinsBorrow(const ast::LocalDecl* ld);
+    // Does the end of `ld`'s scope dispose what `ld` holds
+    // (`registerUsingDisposal`)? The one answer for the local and for the chain
+    // calls in its initializer (§37.6): where it is yes, those whose value is
+    // the local's are handed to it (`ChainCallTaker::UsingLocal`,
+    // `DroppedLocal`), and where it is no, each chain call keeps its own
+    // disposal.
+    bool localDisposesItsValue(const ast::LocalDecl* ld);
     // fix #7305 / §28.10 (v0.344): `allowUsingVar` admits the `using var`
     // SPELLING of a value-like choice local — §28.10 says of it that "the only
     // effect is the reassignability restriction", so the `using var` spelling

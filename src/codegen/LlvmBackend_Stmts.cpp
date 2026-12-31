@@ -500,8 +500,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // reference (see lowerLocalDeclHoldingRecordStrings).
             {
                 K8BoundaryHold k8Hold(*this, ld->initializer.get());
-                lowerLocalDeclHoldingRecordStrings(ld, ld->initializer.get(),
-                                                   ld->type.get(), ld->isUsing);
+                const ast::Expr* const lent =
+                    ld->isUsing ? nullptr
+                                : fieldTakenAsBorrow(ld->initializer.get(), ctx_);
+                lowerLocalDeclHoldingRecordStrings(
+                    ld, lent ? lent : ld->initializer.get(), ld->type.get(),
+                    ld->isUsing);
             }
             deferredRecvScopeBoundInit_ = savedScopeBoundInit;
         }
@@ -787,6 +791,20 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         if (aggregateHold && (as->op == ":=" || as->op == "??="))
             claimAggregateResult(takenByLocal, as->value.get());
         K8BoundaryHold k8Hold(*this, as->value.get());
+        // `x := move h.F;` leaves a plain local a borrow as its initializer does.
+        CtorArgPins lentField(*this);
+        auto* const localRead = dynamic_cast<const ast::IdentifierExpr*>(as->target.get());
+        auto* const local = localRead ? dynamic_cast<const sema::LocalSymbol*>(
+                                            ctx_.exprSymbol(*localRead))
+                                      : nullptr;
+        auto* const localDecl =
+            local ? dynamic_cast<const ast::LocalDecl*>(local->decl) : nullptr;
+        if (localDecl && !localDecl->isUsing && !localDecl->autoDropAtScopeEnd)
+            if (const ast::Expr* const lent = fieldTakenAsBorrow(as->value.get(), ctx_))
+                if (llvm::Value* const read = lowerExpr(*lent)) {
+                    pinExprValue(as->value.get(), read);
+                    lentField.pins.push_back(as->value.get());
+                }
         // #9543 (§37.8, §23.3, v0.375): a written setter reads its `value`
         // like a by-value parameter (see `holdsStringSlots`).
         LentArrayOperand lentSetterValue(
@@ -7458,6 +7476,111 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
         // #9543 (§37.8, §17.13, v0.375): a discard only reads its operand; an
         // inline array of strings gives its references back.
+        // §17.13, §38.4 (v0.387): the discard owns what `move` took out of the field.
+        const auto isIteratorFrame = [](const sema::TypeRef* t) {
+            return !t->declaration &&
+                   common::isSyncIterFormatEnumerableHead(builtinTypeName(t));
+        };
+        const auto isReleasedBuiltin = [&](const sema::TypeRef* t) {
+            return hasCollectionOrSharedRelease(t) || isBuiltinExceptionHead(t) ||
+                   isIteratorFrame(t) ||
+                   vtablelessBuiltinReleaseIsKnown(builtinTypeName(t));
+        };
+        const auto isOwningChoice = [&](const sema::TypeRef* t) {
+            return t->declaration && t->declaration->kind == ast::TypeDeclKind::Choice &&
+                   common::classifyChoiceType(t, ctx_) ==
+                       common::ChoiceClassification::Owning;
+        };
+        // `move` leaves an owning choice in its field in a destructor body, where the
+        // disposal after the body releases it, and in a field of a type parameter's
+        // type.
+        const auto leavesChoiceInField = [&](const ast::Expr& take) {
+            const ast::Expr* const place = peelForInSourceBang(
+                static_cast<const ast::UnaryExpr*>(peelForInSourceBang(&take))
+                    ->operand.get());
+            auto* const field = dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*place));
+            return emittingDisposerBody_ || !field || !owningChoiceFieldType(field);
+        };
+        const auto disposeTaken = [&](llvm::Value* v, const sema::TypeRef* t) {
+            if (!v || diverged_) return;
+            if (isOwningChoice(t)) {
+                if (v->getType() != lowerTypeRef(t)) return;
+                llvm::AllocaInst* const held = entryAlloca(v->getType());
+                builder_.CreateStore(v, held);
+                emitOwningChoiceLocationDisposal(held, t);
+                return;
+            }
+            llvm::AllocaInst* const slot = allocCleanupSlot();
+            builder_.CreateStore(v, slot);
+            Disposal d{slot, nullptr};
+            if (isIteratorFrame(t))
+                d.iterEnumOrClassDispose = true;
+            else
+                d = buildCollectionTempDisposal(slot, t);
+            emitDisposals({d});
+        };
+        if (const sema::TypeRef* const taken =
+                isTakenField(ds->value.get(), ctx_)
+                    ? resolveTypeParamRef(ctx_.exprType(*ds->value)) : nullptr;
+            taken && (isReleasedBuiltin(taken) ||
+                      (isOwningChoice(taken) && !leavesChoiceInField(*ds->value)))) {
+            disposeTaken(lowerExpr(*ds->value), taken);
+            return diverged_;
+        }
+        if (const ast::Expr* const lent = fieldTakenAsBorrow(ds->value.get(), ctx_)) {
+            lowerExpr(*lent);
+            return diverged_;
+        }
+        // The same with the `move` in a join, in an atom or under a cast. One release
+        // serves each value that the operand can give, and none of them may have
+        // another owner: a field taken, a `new` or a call. The pass has flagged the
+        // discards that the arms below dispose.
+        const auto wrappedTakeReleasedAs = [&]() -> const sema::TypeRef* {
+            if (!ds->value || ds->discardOutOwnedVar || ds->disposeOwnedValue ||
+                ds->disposeOwnedBuilderValue || ds->disposeOwnedCollectionValue ||
+                ds->disposeInlineOwnedArray)
+                return nullptr;
+            const auto isObject = [](const sema::TypeRef* t) {
+                return isBuiltinExceptionHead(t) ||
+                       (t->declaration && !t->declaration->isValueBuiltin &&
+                        (t->declaration->kind == ast::TypeDeclKind::Class ||
+                         t->declaration->kind == ast::TypeDeclKind::Interface));
+            };
+            // A collection interface names the release of every collection below it.
+            const sema::TypeRef* as = resolveTypeParamRef(ctx_.exprType(*ds->value));
+            const bool asCollection = hasCollectionOrSharedRelease(as);
+            if (!asCollection && !(as && isOwningChoice(as))) as = nullptr;
+            bool takes = false;
+            const bool oneRelease = common::everyValueLeaf(
+                ds->value.get(), ctx_, [&](const ast::Expr& leaf) {
+                    const bool taken = isTakenField(&leaf, ctx_);
+                    takes = takes || taken;
+                    const sema::TypeRef* const t =
+                        resolveTypeParamRef(ctx_.exprType(leaf));
+                    if (!t || t->kind != sema::TypeRef::Kind::Named ||
+                        !(taken || unboundOwningChoiceTemp(&leaf, t) ||
+                          ((dynamic_cast<const ast::NewExpr*>(&leaf) ||
+                            dynamic_cast<const ast::CallExpr*>(&leaf)) &&
+                           common::producesFreshOwnedValue(leaf, ctx_))))
+                        return false;
+                    if (!as) as = t;
+                    if (isOwningChoice(t))
+                        return as->declaration == t->declaration &&
+                               !(taken && leavesChoiceInField(leaf));
+                    return isObject(t) ? isObject(as)
+                           : asCollection
+                               ? hasCollectionOrSharedRelease(t)
+                               : isReleasedBuiltin(t) &&
+                                     builtinTypeName(t) == builtinTypeName(as);
+                });
+            return takes && oneRelease ? as : nullptr;
+        };
+        if (const sema::TypeRef* const released = wrappedTakeReleasedAs()) {
+            disposeTaken(
+                lowerChainCallHandedOff(ds->value.get(), ChainCallTaker::UsingLocal),
+                released);
+            return diverged_;
+        }
         LentArrayOperand lentOperand(*this, ds->value.get());
         ResultReadClaims droppedResult(k8ResultReadCalls_);  // fix #8101: as above
         droppedResult.add(dynamic_cast<const ast::CallExpr*>(ds->value.get()));

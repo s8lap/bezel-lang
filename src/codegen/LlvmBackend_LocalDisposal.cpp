@@ -778,6 +778,9 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // MUST flip to `true` in the same change, or the value is disposed TWICE.
     // (The `??` right operand and the expression-`case` arms of #9340 follow
     // the same flag.)
+    // §37.6 (v0.387): a local that disposes its value at its scope's end
+    // (`localDisposesItsValue`) takes the chain calls that value comes from: a
+    // `using var` each of them, a plain local those that stand under no cast.
     // F5 #4694 (stdlib §5 "`GroupBy` semantics", §29.11, v0.360): a GroupBy
     // call bound to a local is STORED as a deferred node (lazy until its first
     // enumeration); every other initializer lowers as before.
@@ -819,6 +822,11 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         aggregateTy = stringAggregateTy(aggregateTy, lowerTypeRef(aggregateTy));
     ResultReadClaims takenByLocal(aggregateResultHeld_);
     if (aggregateTy) claimAggregateResult(takenByLocal, init);
+    // LOCALDECL-ONLY: a §21.1 `const` is never `using` and never auto-dropped.
+    const auto* const usingLocal = dynamic_cast<const ast::LocalDecl*>(declNode);
+    const bool armsOwnedByLocal = usingLocal &&
+                                  usingLocal->initializer.get() == init &&
+                                  localDisposesItsValue(usingLocal);
     llvm::Value* v =
         storedGroupBy
             ? lowerGroupByMaterialize(*static_cast<const ast::CallExpr*>(init),
@@ -826,7 +834,11 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                                       /*scopeOwned=*/!storedGroupBy->type &&
                                           storedGroupByScopeOwned_.count(
                                               storedGroupBy))
-            : lowerChainCallHandedOff(init, /*handArmsOff=*/false);
+            : lowerChainCallHandedOff(init, !armsOwnedByLocal
+                                                ? ChainCallTaker::Binding
+                                                : usingLocal->isUsing
+                                                      ? ChainCallTaker::UsingLocal
+                                                      : ChainCallTaker::DroppedLocal);
     // #9543 step F1: the initializer's value with the handle of the cleanup
     // that parked it, if one did.
     ManagedValue initMv = followManaged(ManagedValue{}, v);
@@ -4745,10 +4757,153 @@ std::string_view Emitter::usingVarBuiltinHeadName(
     return headName;
 }
 
+bool Emitter::usingVarPinsBorrow(const ast::LocalDecl* ld) {
+    bool pinned = ld->usingVarSourceIsBorrow;
+    // fix #7387 / §28.10 (v0.345): the BARE-IDENTIFIER PARAMETER borrow — the
+    // one borrow shape the ownership pass does NOT flag. §28.10's "using var
+    // initialized from a borrow" lists it: "an unmarked read of a borrow-state
+    // named binding (a plain parameter, a borrowing alias or loop variable, a
+    // captured owned binding inside a closure)" — "the `using var` does **not**
+    // assume a disposal obligation (derives: K2 — no obligation can be assumed
+    // from a borrow): at scope end, no `Dispose()` is called, because the value
+    // is not owned by this scope".
+    //
+    // The ownership pass's `usingVarSourceIsBorrow` flag does NOT cover it:
+    // its bare-id arm recognizes a tracked local (#1285/#2071) and an `owned`
+    // parameter (#3253) — a PLAIN parameter is neither, so the flag stayed
+    // clear and every disposal arm below registered a scope-end disposal for a
+    // BORROW. MEASURED on this tree (bezelc --sanitize=address, ASan):
+    //
+    //   public static method Take(src: IAsyncDisposable)
+    //     using var x := src;              <- the callee DISPOSES the borrow
+    //   ...
+    //   Take(src); src.Dispose();          <- the caller reads freed memory
+    //
+    //   ==1600653==ERROR: AddressSanitizer: heap-use-after-free, READ of size 8
+    //     freed by thread T0 here: #1 bz$Probe.Program$Take   <- the CALLEE
+    //     previously allocated by:          #1 bz$async$Probe.Program$Main$Resume
+    //
+    // The DECLARED-type spelling disposes it too (`using var x: Res := src;`),
+    // because `classOfLocal` reads the class off the DECLARED type and never
+    // reaches its own bare-identifier parameter test — the ASYMMETRY the issue
+    // reports ("the class-typed one is clean, the interface-typed one is not")
+    // is an artifact of the INFERRED spelling, not of the type: with a declared
+    // type BOTH shapes dispose the borrow.
+    //
+    // WHY THIS IS A CLASSIFICATION FIX AND NOT "DO NOT DISPOSE ANYTHING". The
+    // test is the OWNERSHIP CLASSIFICATION of the SOURCE (§28.3's K1): an
+    // `owned` parameter is an OWNED transfer and its `using var` twin still
+    // disposes (the ownership pass's own #3253 pin keeps that shape exactly as
+    // it was — this test declines it, so the flag alone decides it, and the
+    // flag says BORROW for that shape too, so the parameter's own §28.3 K3.14
+    // auto-drop remains the single disposer). A `ref` or `out` parameter is a
+    // borrow. Only the plain (non-`owned`) parameter is the borrow shape this
+    // adds, and the CALLER keeps the disposal obligation (§28.3).
+    // A value or string parameter lends nothing: an `Object` local that starts
+    // with its box owns the instance a later store leaves in it (fix #7075,
+    // §36.3 *Adoption*, v0.390).
+    if (!pinned && usingVarRhsIsPlainParameterBorrow(ld) &&
+        !(ld->autoDropAtScopeEnd && ownedClassLocalSlotIsObjectTyped(ld) &&
+          adoptedObjectSafeStoreSource(ld->initializer.get())))
+        pinned = true;
+    // fix #6194 / §30.11 / §28.10 (v0.345): a `using var` (or `await using
+    // var`) over a STORED-TASK SOURCE's `Task` property is a §28.10
+    // BORROW-PIN. §30.11: "The **source owns the task object** its `Task`
+    // property exposes. A read of the property is a **borrow** of the task ...
+    // there is no first-read ownership transfer ... the source's disposal is
+    // the task's single disposal." The binding therefore assumes NO
+    // obligation: at scope end nothing is disposed of the task — the SOURCE
+    // disposes it, exactly once, when it is itself disposed.
+    //
+    // MEASURED on this tree's base (c5e8992d), AOT, ASan:
+    //
+    //   using var tcs := new TaskCompletionSource<int>();
+    //   using var t  := tcs.Task;      -> rc=124 (HANG, 20 s limit)
+    //   using var tcs := new TaskCompletionSource<int>();
+    //   var      t  := tcs.Task;      -> rc=77  (correct)
+    //
+    // The mechanism, measured with a debugger: the `using var` over the
+    // property read registered a `d.task` scope-end disposal (the plain-`var`
+    // twin does not — `taskLocalInitializerIsBorrowSource` reads a member
+    // access as a storage READ, so the plain twin owns no frame). That
+    // disposal fire-and-forgot the TCS's INNER task at scope end, freeing it;
+    // the TCS's own scope-end release then read the SAME inner task again
+    // (`bz_tcs_task` → `bz_task_is_error`) — a use-after-free, which under
+    // ASan is a SEGV when the task is still pending and a HANG (a lock on a
+    // destroyed mutex) when the task was already complete. The `await using`
+    // spelling hangs the same way.
+    //
+    // §30.11 names the canonical spelling `return await tcs.Task;`, which
+    // works today; this is the BOUND spelling of the same borrow.
+    if (!pinned && usingVarRhsIsStoredTaskPropertyBorrow(ld)) pinned = true;
+    // §36.4, §38.4 (v0.387): a join whose arms take a field or mint owns its value,
+    // and an atom classifies as its body does (§17.15). The ownership pass holds
+    // as a borrow a join of a built-in exception type or with a cast in an arm, and
+    // an atom whose body takes such a field or is a cast.
+    //
+    // Not where the local's type is a reference and an arm gives a value. Sema types
+    // `(case c of 0 => E, _ => null)` as `Object?` also where `E` is a choice: the
+    // slot then holds the choice itself, and no disposal goes by that type.
+    const auto isPointer = [this](const sema::TypeRef* t) {
+        llvm::Type* const lowered = t ? lowerTypeRef(resolveTypeParamRef(t)) : nullptr;
+        return lowered && lowered->isPointerTy();
+    };
+    const auto referenceOverValue = [&] {
+        if (!isPointer(ld->type ? ctx_.resolvedType(*ld->type)
+                                : ctx_.exprType(*ld->initializer)))
+            return false;
+        return !common::everyValueLeaf(
+            ld->initializer.get(), ctx_, [&](const ast::Expr& leaf) {
+                return isPointer(ctx_.exprType(leaf));
+            });
+    };
+    if (pinned &&
+        (dynamic_cast<const ast::ConditionalExpr*>(ld->initializer.get()) ||
+         dynamic_cast<const ast::CaseExpr*>(ld->initializer.get()) ||
+         dynamic_cast<const ast::BinaryExpr*>(ld->initializer.get()) ||
+         dynamic_cast<const ast::BindExpr*>(ld->initializer.get())) &&
+        common::producesFreshOwnedValue(*ld->initializer, ctx_) &&
+        !movesLocalUnderWrapper(ld->initializer.get(), ctx_) && !referenceOverValue())
+        pinned = false;
+    return pinned;
+}
+
+bool Emitter::localDisposesItsValue(const ast::LocalDecl* ld) {
+    return ld->initializer && (ld->isUsing || ld->autoDropAtScopeEnd) &&
+           !usingVarPinsBorrow(ld) &&
+           !(ld->isUsing && movesLocalUnderWrapper(ld->initializer.get(), ctx_));
+}
+
 void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     if (disposeStack_.empty()) return;
     auto it = locals_.find(ld);
     if (it == locals_.end()) return;
+
+    // §14.1: in the body of an instantiation, a local whose initializer hands a
+    // `T` over is disposed as a local of the argument's type. The arms below ask
+    // the initializer for a built-in head, so it has the argument's type while
+    // they run. An initializer that lends its value (§36.5) keeps the erased one.
+    struct AtArgumentType {
+        sema::SemaContext& ctx;
+        const ast::Expr* init;
+        sema::TypeRef* erased;
+        ~AtArgumentType() {
+            if (erased) ctx.setExprType(init, erased);
+        }
+    } atArgument{ctx_, ld->initializer.get(), nullptr};
+    if (sema::TypeRef* own =
+            ld->initializer && common::producesFreshOwnedValue(*ld->initializer, ctx_)
+                ? ctx_.exprType(*ld->initializer)
+                : nullptr) {
+        const sema::TypeRef* argument =
+            common::representationOf(own, &subst_.semaTypes());
+        if (argument != own && argument->kind == sema::TypeRef::Kind::Named &&
+            !argument->declaration) {
+            atArgument.erased = own;
+            ctx_.setExprType(ld->initializer.get(),
+                             const_cast<sema::TypeRef*>(argument));
+        }
+    }
 
     // fix #3483 / #7328 / #5653 / #3516 / #3515 / #7338 / #3482 (§28.12,
     // v0.345): THE ANCHOR's two CODEGEN pieces, extracted as local lambdas so
@@ -5046,89 +5201,11 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     // dynamicDispose arm, or for a CallExpr init back to `ownsSource = isCall`,
     // and DISPOSING A BORROW. #2769 / #2779 are immune because their gates are
     // syntactic and lowering-invariant; this one is not. Keep it local.
-    bool pinned = ld->usingVarSourceIsBorrow;
-    // fix #7387 / §28.10 (v0.345): the BARE-IDENTIFIER PARAMETER borrow — the
-    // one borrow shape the ownership pass does NOT flag. §28.10's "using var
-    // initialized from a borrow" lists it: "an unmarked read of a borrow-state
-    // named binding (a plain parameter, a borrowing alias or loop variable, a
-    // captured owned binding inside a closure)" — "the `using var` does **not**
-    // assume a disposal obligation (derives: K2 — no obligation can be assumed
-    // from a borrow): at scope end, no `Dispose()` is called, because the value
-    // is not owned by this scope".
-    //
-    // The ownership pass's `usingVarSourceIsBorrow` flag does NOT cover it:
-    // its bare-id arm recognizes a tracked local (#1285/#2071) and an `owned`
-    // parameter (#3253) — a PLAIN parameter is neither, so the flag stayed
-    // clear and every disposal arm below registered a scope-end disposal for a
-    // BORROW. MEASURED on this tree (bezelc --sanitize=address, ASan):
-    //
-    //   public static method Take(src: IAsyncDisposable)
-    //     using var x := src;              <- the callee DISPOSES the borrow
-    //   ...
-    //   Take(src); src.Dispose();          <- the caller reads freed memory
-    //
-    //   ==1600653==ERROR: AddressSanitizer: heap-use-after-free, READ of size 8
-    //     freed by thread T0 here: #1 bz$Probe.Program$Take   <- the CALLEE
-    //     previously allocated by:          #1 bz$async$Probe.Program$Main$Resume
-    //
-    // The DECLARED-type spelling disposes it too (`using var x: Res := src;`),
-    // because `classOfLocal` reads the class off the DECLARED type and never
-    // reaches its own bare-identifier parameter test — the ASYMMETRY the issue
-    // reports ("the class-typed one is clean, the interface-typed one is not")
-    // is an artifact of the INFERRED spelling, not of the type: with a declared
-    // type BOTH shapes dispose the borrow.
-    //
-    // WHY THIS IS A CLASSIFICATION FIX AND NOT "DO NOT DISPOSE ANYTHING". The
-    // test is the OWNERSHIP CLASSIFICATION of the SOURCE (§28.3's K1): an
-    // `owned` parameter is an OWNED transfer and its `using var` twin still
-    // disposes (the ownership pass's own #3253 pin keeps that shape exactly as
-    // it was — this test declines it, so the flag alone decides it, and the
-    // flag says BORROW for that shape too, so the parameter's own §28.3 K3.14
-    // auto-drop remains the single disposer). A `ref` or `out` parameter is a
-    // borrow. Only the plain (non-`owned`) parameter is the borrow shape this
-    // adds, and the CALLER keeps the disposal obligation (§28.3).
-    //
+    bool pinned = usingVarPinsBorrow(ld);
     // The ORDER matters: the #3418 lift below must still see this pin, because
     // that lift is what keeps a §29.2-minted ITERATOR-FORMAT wrapper frame
     // disposable — the frame is a FRESH allocation this declaration alone
     // holds, and the borrow pin is about the SOURCE, not about the frame.
-    // A value or string parameter lends nothing: an `Object` local that starts
-    // with its box owns the instance a later store leaves in it (fix #7075,
-    // §36.3 *Adoption*, v0.390).
-    if (!pinned && usingVarRhsIsPlainParameterBorrow(ld) &&
-        !(ld->autoDropAtScopeEnd && ownedClassLocalSlotIsObjectTyped(ld) &&
-          adoptedObjectSafeStoreSource(ld->initializer.get())))
-        pinned = true;
-    // fix #6194 / §30.11 / §28.10 (v0.345): a `using var` (or `await using
-    // var`) over a STORED-TASK SOURCE's `Task` property is a §28.10
-    // BORROW-PIN. §30.11: "The **source owns the task object** its `Task`
-    // property exposes. A read of the property is a **borrow** of the task ...
-    // there is no first-read ownership transfer ... the source's disposal is
-    // the task's single disposal." The binding therefore assumes NO
-    // obligation: at scope end nothing is disposed of the task — the SOURCE
-    // disposes it, exactly once, when it is itself disposed.
-    //
-    // MEASURED on this tree's base (c5e8992d), AOT, ASan:
-    //
-    //   using var tcs := new TaskCompletionSource<int>();
-    //   using var t  := tcs.Task;      -> rc=124 (HANG, 20 s limit)
-    //   using var tcs := new TaskCompletionSource<int>();
-    //   var      t  := tcs.Task;      -> rc=77  (correct)
-    //
-    // The mechanism, measured with a debugger: the `using var` over the
-    // property read registered a `d.task` scope-end disposal (the plain-`var`
-    // twin does not — `taskLocalInitializerIsBorrowSource` reads a member
-    // access as a storage READ, so the plain twin owns no frame). That
-    // disposal fire-and-forgot the TCS's INNER task at scope end, freeing it;
-    // the TCS's own scope-end release then read the SAME inner task again
-    // (`bz_tcs_task` → `bz_task_is_error`) — a use-after-free, which under
-    // ASan is a SEGV when the task is still pending and a HANG (a lock on a
-    // destroyed mutex) when the task was already complete. The `await using`
-    // spelling hangs the same way.
-    //
-    // §30.11 names the canonical spelling `return await tcs.Task;`, which
-    // works today; this is the BOUND spelling of the same borrow.
-    if (!pinned && usingVarRhsIsStoredTaskPropertyBorrow(ld)) pinned = true;
     if (pinned && iterFormatWrappedDecls_.count(ld)) pinned = false;
     if (pinned) return;
 
@@ -5989,7 +6066,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             // free via the array-shaped disposal with the disposer determined
             // by element policy (#2630). Mirrors listInterfaceTypeOfLocal.
             else if (const sema::TypeRef* liTy = listInterfaceTypeOfLocal(ld)) {
-                bool ifaceIsOwning = isOwningListInterfaceName(liTy);
+                bool ifaceIsOwning = builtinTypeName(liTy) == "IOwningList";
                 const sema::TypeRef* liEl =
                     (!liTy->genericArgs.empty()) ? liTy->genericArgs[0] : nullptr;
                 ElementPolicy cp = elementPolicyFor(liEl, ifaceIsOwning);
@@ -6741,10 +6818,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     {
         bool isShared = false;
         auto isSharedTypeName = [](const sema::TypeRef* rt) {
-            return rt && rt->kind == sema::TypeRef::Kind::Named &&
-                   !rt->declaration && rt->astNode && rt->astNode->name &&
-                   !rt->astNode->name->parts.empty() &&
-                   rt->headName() == "Shared";
+            return builtinTypeName(rt) == "Shared";
         };
         if (ld->type)
             isShared = isSharedTypeName(ctx_.resolvedType(*ld->type));
@@ -6878,12 +6952,10 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     // type name, OR inferred initializer exprType name (the generic-factory
     // shape `using var e := MakeSource<T>();`).
     {
+        // An imported field's type carries the name without a node (§38.4).
         auto isEvSrcName = [](const sema::TypeRef* rt) {
-            return rt && rt->kind == sema::TypeRef::Kind::Named &&
-                   !rt->declaration && rt->astNode && rt->astNode->name &&
-                   !rt->astNode->name->parts.empty() &&
-                   (rt->headName() == "EventSource" ||
-                    rt->headName() == "AsyncEventSource");
+            const std::string_view head = builtinTypeName(rt);
+            return head == "EventSource" || head == "AsyncEventSource";
         };
         bool isES = false;
         if (ld->type) isES = isEvSrcName(ctx_.resolvedType(*ld->type));
@@ -7079,7 +7151,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     // LAST-resort fallback only for the static head that genuinely cannot
     // tell the two backings apart.
     if (const sema::TypeRef* liTy = listInterfaceTypeOfLocal(ld)) {
-        bool ifaceIsOwning = isOwningListInterfaceName(liTy);
+        bool ifaceIsOwning = builtinTypeName(liTy) == "IOwningList";
         const sema::TypeRef* liEl =
             (!liTy->genericArgs.empty()) ? liTy->genericArgs[0] : nullptr;
         ElementPolicy cp = elementPolicyFor(liEl, ifaceIsOwning);
@@ -7526,9 +7598,14 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
     }
     // #383 / §28.8.1: `using var u := move x.f;` — the using var now owns the
     // moved-out class object and discharges it at scope end (dynamically; the
-    // concrete class is the field's runtime type). Skipped inside a destructor
-    // body to avoid double-freeing the same field (see emittingDisposerBody_).
-    if (usingVarIsMovedClassObject(ld)) {
+    // concrete class is the field's runtime type).
+    // Both arms that read the slot as an object pointer ask the slot too: an
+    // inferred type may be a reference where the slot holds a value.
+    const auto cell = cellVars_.find(it->second);
+    const bool slotIsPointer =
+        (cell != cellVars_.end() ? cell->second : it->second->getAllocatedType())
+            ->isPointerTy();
+    if (slotIsPointer && usingVarIsMovedClassObject(ld)) {
         Disposal d{it->second, nullptr};
         d.dynamicDispose = true;
         disposeStack_.back().push_back(d);
@@ -7662,7 +7739,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
         if (ld->type) objTy = ctx_.resolvedType(*ld->type);
         if (!objTy && ld->initializer)
             objTy = ctx_.exprType(*ld->initializer);
-        if (objTy && objTy->kind == sema::TypeRef::Kind::Primitive &&
+        if (slotIsPointer && objTy && objTy->kind == sema::TypeRef::Kind::Primitive &&
             objTy->primitive == sema::PrimitiveType::Object) {
             Disposal d{it->second, nullptr};
             d.objectReclaim = true;
@@ -7886,6 +7963,8 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
     // this class-vtable dispatch. The affine AUTO-DROP variant (no explicit
     // discharge, ld->autoDropAtScopeEnd) is unaffected — it routes through the
     // TYPE-keyed registerUsingDisposal and was already leak-free. // per §28.11
+    // A local that the ownership pass holds as a borrow leaves the value in the field.
+    if (fieldTakenAsBorrow(ld->initializer.get(), ctx_)) return nullptr;
     if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(ld->initializer.get())) {
         if (ue->op == "move" && ue->operand &&
             dynamic_cast<const ast::IndexExpr*>(ue->operand.get())) {
@@ -8932,6 +9011,12 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     // object's own vtable, exactly as it does for an interface-typed slot), so
     // no further plumbing of the resolved type is needed here.
     const sema::TypeRef* rt = parameterTypeOf(*ps);
+    // §14.1: `owned v: T` at a built-in argument is disposed as a parameter of
+    // that type is.
+    if (const sema::TypeRef* argument = resolveTypeParamRef(rt);
+        argument && argument->kind == sema::TypeRef::Kind::Named &&
+        !argument->declaration)
+        rt = argument;
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, §35.4, v0.359): a
     // MOVE-ONLY (owning-classified choice) PARAMETER is a LIVE owning binding
     // in the callee, and the callee owns the value.
@@ -10301,18 +10386,24 @@ bool Emitter::usingVarOwnsBuiltinException(const ast::LocalDecl* ld) {
     if (ld->initializer &&
         isBuiltinExceptionTypeRef(ctx_.exprType(*ld->initializer)))
         return true;
+    // §38.4 (v0.387): an imported field's type carries the name alone. `move` empties
+    // that field too, so the local is the only owner of the value.
+    if (ld->initializer && common::producesFreshOwnedValue(*ld->initializer, ctx_) &&
+        isBuiltinExceptionHead(ctx_.exprType(*ld->initializer)))
+        return true;
     return false;
 }
 
 
 bool Emitter::usingVarIsMovedClassObject(const ast::LocalDecl* ld) {
     // #383 / §28.8.1: `using var u := move <expr>` — the moved value is owned
-    // and discharged at scope end. Inside a destructor body the field's
-    // auto-dispose pass would also dispose it (codegen has no moved-from
-    // tracking), so suppress there.
-    if (emittingDisposerBody_) return false;
-    auto* un = dynamic_cast<const ast::UnaryExpr*>(ld->initializer.get());
-    if (!un || un->op != "move") return false;
+    // and discharged at scope end, in a destructor body too: the field is empty
+    // there as well (§38.4, v0.387).
+    // §36.4: `(move h.F)!` and a join whose arms move or mint hand over an owned
+    // value as `move h.F` does.
+    if (!common::producesFreshOwnedValue(*ld->initializer, ctx_) ||
+        movesLocalUnderWrapper(ld->initializer.get(), ctx_))
+        return false;
     // The moved value's type is the field/slot element type; require a
     // class/interface object (records and value types free their own storage
     // and never reach the dynamic-dispose path).
@@ -10414,8 +10505,15 @@ const sema::TypeRef* Emitter::listInterfaceTypeOfLocal(const ast::LocalDecl* ld)
             if (isListInterfaceName(rt)) return rt;
     }
     if (ld->initializer) {
-        if (auto* rt = ctx_.exprType(*ld->initializer))
+        if (auto* rt = ctx_.exprType(*ld->initializer)) {
             if (isListInterfaceName(rt)) return rt;
+            // §38.4 (v0.387): what `move` took out of an imported field, whose
+            // type carries the name without a node.
+            const std::string_view head = builtinTypeName(rt);
+            if ((head == "IList" || head == "IReadOnlyList" || head == "IOwningList") &&
+                common::producesFreshOwnedValue(*ld->initializer, ctx_))
+                return rt;
+        }
     }
     return nullptr;
 }
@@ -12112,6 +12210,15 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
          collTy->declaration->kind == ast::TypeDeclKind::Interface)) {
         Disposal d{alloca, collTy->declaration};
         d.dynamicDispose = true;  // emit vtable slot-2 dispatch (any class)
+        return d;
+    }
+    if (vtablelessBuiltinReleaseIsKnown(builtinTypeName(collTy)) ||
+        isBuiltinExceptionHead(collTy) || builtinTypeName(collTy) == "Shared") {
+        Disposal d{alloca, nullptr};
+        d.dynamicDispose = isBuiltinExceptionHead(collTy);
+        d.sharedHandle = builtinTypeName(collTy) == "Shared";
+        if (!d.dynamicDispose && !d.sharedHandle)
+            d.vtablelessBuiltin = std::string(builtinTypeName(collTy));
         return d;
     }
     // fix #5328 item 4 (§15.4 / §28.3, v0.313): the previous `isOwning`

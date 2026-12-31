@@ -1216,39 +1216,28 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
         const ast::Expr* moveSrc = un.operand.get();
         while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(moveSrc))
             moveSrc = pb->operand.get();
-        // fix #7977 (§28.8.1, v0.357): the bare take over an `owned` field of
-        // ANY iterator-format head stores `null` — "`move x.f` at a nullable
-        // field stores `null`", and "a later read reads `null`". The
-        // field-slot nulling arms below gate on isOwnedIteratorInterfaceField,
-        // which is the owned-field DISPOSAL predicate and covers only the
-        // heads that predicate admits (isVtableBackedIteratorFrameType: the
-        // sync enumerables and the async enumerators). The other four heads —
-        // `IEnumerator<T>`, `IOwningEnumerator<T>`, `IAsyncEnumerable<T>`,
-        // `IOwningAsyncEnumerable<T>` — kept the moved-out frame in the field,
-        // so a second take (`var p := move h.En; var q := move h.En;`, or a
-        // lambda `=> move h.En` invoked twice) yielded the SAME frame to two
-        // owners: a heap-use-after-free at the second Dispose. Vacating is
-        // owed whatever the disposal predicate says, so it is read from the
-        // shared head classifiers here and the disposal predicate is NOT
-        // widened (its two missing heads are #7422's, a separate cascade).
-        auto isOwnedIterFormatFrameField =
-            [&](const sema::FieldSymbol* f) -> bool {
+        // §38.4 (v0.387): "`move x.f` stores `null`", whatever the declared type
+        // of the `owned` field is. So the question is the field's modifier, and
+        // not whether its holder's disposal knows the type: that predicate leaves
+        // out the types with an own release arm (`Exception`, `Random`,
+        // `StringBuilder`, `Shared<T>`, an event source: the holder released the
+        // taken object again) and the ones with none (a task, a channel, four of
+        // the iterator heads: a second take yielded the same object twice).
+        // The type is read at the operand, where a generic holder's `owned V: T`
+        // has its argument. A `string` or a function there is counted, not taken
+        // over, and a value is copied; the store below asks for a pointer slot.
+        auto takeEmptiesPointerField = [&](const sema::FieldSymbol* f) -> bool {
             if (!f) return false;
-            if (isOwnedIteratorInterfaceField(f)) return true;
-            const sema::TypeRef* rt = nullptr;
-            if (f->posParam) {
-                rt = capturedOwnedPrimaryParamType(f);
-            } else {
-                if (!hasOwnedModifier(f)) return false;
-                rt = declaredFieldTypeRef(f);  // local or imported
-            }
-            if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
-                rt->declaration)
+            if (isOwnedReferenceField(f) || ownedCollectionFieldType(f))
+                return true;
+            if (f->posParam ? !capturedOwnedPrimaryParamType(f)
+                            : !hasOwnedModifier(f))
                 return false;
-            if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
-            std::string_view n = builtinTypeName(rt);
-            return !n.empty() && (common::isIterFormatEnumerableHead(n) ||
-                                  common::isIterFormatEnumeratorHead(n));
+            const sema::TypeRef* rt = resolveTypeParamRef(ctx_.exprType(*moveSrc));
+            return rt && rt->kind == sema::TypeRef::Kind::Named &&
+                   (!rt->declaration ||
+                    rt->declaration->kind == ast::TypeDeclKind::Class ||
+                    rt->declaration->kind == ast::TypeDeclKind::Interface);
         };
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(moveSrc)) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
@@ -1475,23 +1464,10 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                 // are null-safe, so nulling here makes both the drop-on-overwrite
                 // and any later disposal skip the moved-out collection cleanly.
                 //
-                // §28.8.1, #899: NOT inside a destructor body
-                // (emittingDisposerBody_). The same reasoning as for the qualified
-                // `move this._f` form (see the MemberAccessExpr branch below, fixed
-                // in #897/#898): inside a destructor the SOLE disposal site for an
-                // owned field is the auto-dispose pass (emitOwnedFieldDisposals),
-                // which null-guards the load before disposing. Nulling the field
-                // slot here (before that pass runs) makes it skip the still-owned
-                // object → a LEAK. The using-var scope-end disposal is also
-                // suppressed in a destructor body (emitDispose checks
-                // emittingDisposerBody_), so no disposal site remains → leak.
-                // Guard the null-store on !emittingDisposerBody_, mirroring the
-                // qualified-form fix, so inside a destructor the field is left
-                // non-null and the auto-dispose pass disposes it exactly once.
-                if ((isOwnedReferenceField(fs) ||
-                     isOwnedIterFormatFrameField(fs) ||  // #7977
-                     ownedCollectionFieldType(fs) != nullptr) &&
-                    !emittingDisposerBody_) {
+                // §38.4 (v0.387): "a destructor body takes its own object's fields
+                // under it as any other body does", so the cascade after the body
+                // meets `null` and the taker disposes the value.
+                if (takeEmptiesPointerField(fs)) {
                     llvm::Type* fty = nullptr;
                     if (llvm::Value* addr = implicitFieldAddr(*id, fty)) {
                         if (fty && fty->isPointerTy())
@@ -1595,22 +1571,12 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
             // guarded (emitOwnedFieldDisposals), so nulling here makes it skip
             // the already-transferred object instead of double-freeing it.
             //
-            // NOT inside a destructor body (emittingDisposerBody_): per the
-            // #383/#763 design, a `move this._f` in a destructor does NOT get its
-            // own scope-end disposal — emitDispose suppresses it — and the
-            // SOLE disposal site is the owned-field auto-dispose pass
-            // (emitOwnedFieldDisposals), which loads the field and disposes it.
-            // Nulling the field here would make that pass skip the still-owned
-            // object → a LEAK (destructor_field_move_runtime_763). The Part A
-            // sema check already rejects a double-move in a destructor (so the
-            // UAF this null guards against cannot occur there), so skipping the
-            // null in the disposer body is both necessary and sound. This gate
-            // is common to both the `this` and non-`this` receiver arms below.
+            // Inside a destructor body too (§38.4, v0.387), except for the two
+            // move-only value kinds: no local of such a body disposes one, so the
+            // field keeps the value there and the cascade disposes it.
             if (auto* fs = dynamic_cast<sema::FieldSymbol*>(
                     ctx_.exprSymbol(*ma));
-                fs && (isOwnedReferenceField(fs) ||
-                       isOwnedIterFormatFrameField(fs) ||  // #7977
-                       ownedCollectionFieldType(fs) != nullptr ||
+                fs && (takeEmptiesPointerField(fs) ||
                        // fix #5652 (§15.1.1 / §15.3, v0.328): the QUALIFIED
                        // twin of the bare-form arm added below, and the form
                        // the three s15_1_1_000x conformance cases use
@@ -1631,113 +1597,39 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                        // zero-store) and its full soundness argument are in the
                        // bare-form arm above, which this mirrors.
                        owningChoiceFieldType(fs) != nullptr) &&
-                fs->parent && !emittingDisposerBody_) {
-                auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
-                    ma->target.get());
-                // A NON-`this` receiver is nulled only when it is an OWNED place
-                // with a stable, side-effect-free slot: an identifier resolving
-                // to a local / using-var / `owned` param. fieldAddr re-lowers the
-                // receiver to re-locate the field slot — an idempotent pointer
-                // load for such an identifier. A receiver denoting a temporary
-                // (`getBox().f`) has no stable slot and re-lowering would re-run
-                // its side effects, so it is NOT handled here (a separate case,
-                // #2002 deferred). Ownership is guaranteed by sema: a borrowed
-                // receiver's owned field cannot be moved out at all (rejected
-                // before codegen — #1999), so any `move recv.f` reaching here is
-                // on a receiver this scope owns.
-                bool nonThisStableOwned = false;
-                if (tid && tid->name != "this") {
-                    sema::Symbol* rsym = ctx_.exprSymbol(*tid);
-                    nonThisStableOwned =
-                        dynamic_cast<sema::LocalSymbol*>(rsym) != nullptr ||
-                        dynamic_cast<sema::ParameterSymbol*>(rsym) != nullptr;
+                fs->parent &&
+                (!emittingDisposerBody_ || takeEmptiesPointerField(fs))) {
+                // The receiver may be any object expression, a borrowed parameter,
+                // a call result, an element or another field included (§38.4,
+                // v0.387), and it is evaluated once. So the vacated slot is the
+                // one the value was read from, and not a second lowering of the
+                // receiver: `move s.K.F` and `move s.Next().F` name no slot that
+                // a re-lowered identifier could find.
+                llvm::Type* fty = nullptr;
+                llvm::Value* addr = nullptr;
+                llvm::Value* read = v;
+                // `!` on a nullable choice takes the payload out of the read.
+                if (auto* ex = llvm::dyn_cast<llvm::ExtractValueInst>(read))
+                    read = ex->getAggregateOperand();
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(read);
+                    load && llvm::isa<llvm::GetElementPtrInst>(
+                                load->getPointerOperand())) {
+                    addr = load->getPointerOperand();
+                    fty = load->getType();
                 }
-                if (tid && tid->name == "this" && currentThis_) {
-                    // §28.8.1: the `this._field` fast-path. Compute the slot via
-                    // currentThis_ + the field index — the same lightweight
-                    // StructGEP implicitFieldAddr uses for the bare form — NOT
-                    // fieldAddr, whose re-lowering of the `this` receiver and
-                    // generic-substitution side effects produced malformed IR
-                    // for the canonical destructor `using var u := move
-                    // this._inner;` case (it re-emitted the receiver after the
-                    // field value `v` had already been read).
-                    auto idxIt = fieldIndex_.find(fs);
-                    if (idxIt != fieldIndex_.end()) {
-                        llvm::StructType* st = classStruct(fs->parent);
-                        // fix #5652 (§15.1.1 / §15.3, v0.328): an owning inline
-                        // array's struct member is an `[N x ptr]`, so the
-                        // `isPointerTy()` test cannot fire for it. Vacate
-                        // every slot — the multi-slot twin of the store below,
-                        // which stays as the fall-through for every other kind.
-                        if (st && owningInlineArrayFieldType(fs)) {
-                            llvm::Value* addr = builder_.CreateStructGEP(
-                                st, currentThis_, idxIt->second);
-                            nullMovedFieldStorage(
-                                addr, st->getElementType(idxIt->second));
-                        } else if (st && owningChoiceFieldType(fs)) {
-                            // fix #5652 (§15.3 / §9.4 / §28.8.1, v0.334): an
-                            // owning choice is a tagged STRUCT member, so the
-                            // `isPointerTy()` test below cannot fire for it.
-                            // Zero the whole struct — the encoding the source
-                            // LOCAL's `markOwningChoiceMovedFromCore` already
-                            // uses, argued in the bare-form arm above.
-                            llvm::Value* addr = builder_.CreateStructGEP(
-                                st, currentThis_, idxIt->second);
-                            builder_.CreateStore(
-                                llvm::Constant::getNullValue(
-                                    st->getElementType(idxIt->second)),
-                                addr);
-                        } else if (st && st->getElementType(idxIt->second)
-                                      ->isPointerTy()) {
-                            llvm::Value* addr = builder_.CreateStructGEP(
-                                st, currentThis_, idxIt->second);
-                            builder_.CreateStore(
-                                llvm::ConstantPointerNull::get(ptrTy()), addr);
-                        }
-                    }
-                } else if (nonThisStableOwned) {
-                    // #2002 / §28.7 / §28.8/§28.8.1 (v0.197): the QUALIFIED move
-                    // out of a NON-`this` owned receiver's field. Before this,
-                    // ONLY `this`-field moves nulled their slot, so even the
-                    // otherwise-sound "build then take then restore" form —
-                    // `var t := move box.f!; box.f := null; C.Sink(move t!)` —
-                    // double-freed: `box.f` kept the moved-out pointer, so the
-                    // §28.7 drop-on-overwrite `box.f := null` disposed the value
-                    // `t` already owns (and a scope-end disposal of `box` would
-                    // do the same). Null the source field slot so a subsequent
-                    // read / `:= null` / owner disposal sees null and skips.
-                    //
-                    // Use fieldAddr (not a hand-rolled StructGEP on the lowered
-                    // receiver pointer): it installs the receiver's generic
-                    // substitution from ma->target's exprType, so a field of a
-                    // DIFFERENTLY instantiated generic receiver (`Box<int>` vs
-                    // the enclosing method's `T`) GEPs the correct specialized
-                    // layout. A raw StructGEP under the enclosing method's
-                    // (possibly different) substitution could compute a wrong
-                    // byte offset and corrupt memory. Re-lowering the identifier
-                    // receiver inside fieldAddr is an idempotent pointer load.
-                    llvm::Type* fty = nullptr;
-                    if (llvm::Value* addr = fieldAddr(*ma, fty)) {
-                        // fix #5652 (§15.1.1 / §15.3, v0.328): vacate every slot
-                        // of an owning inline-array field; the pointer-typed
-                        // store stays as the fall-through.
-                        if (owningInlineArrayFieldType(fs))
-                            nullMovedFieldStorage(addr, fty);
-                        else if (fty && owningChoiceFieldType(fs))
-                            // fix #5652 (§15.3 / §9.4 / §28.8.1, v0.334): an
-                            // owning choice field is a tagged struct, so the
-                            // `isPointerTy()` fall-through cannot reach it.
-                            // `fieldAddr` already installed the receiver's
-                            // generic substitution, so `fty` is this
-                            // instantiation's own choice layout — the same
-                            // reason the GEP below is not hand-rolled.
-                            builder_.CreateStore(
-                                llvm::Constant::getNullValue(fty), addr);
-                        else if (fty && fty->isPointerTy())
-                            builder_.CreateStore(
-                                llvm::ConstantPointerNull::get(ptrTy()), addr);
-                    }
-                }
+                if (!addr)
+                    ctx_.diagnostics().report(
+                        Severity::Error, un.span.begin,
+                        "internal: codegen cannot find the slot that this "
+                        "`move` takes the field `" + std::string(ma->member) +
+                        "` from");
+                else if (owningInlineArrayFieldType(fs))
+                    // One null for each slot (§15.1.1).
+                    nullMovedFieldStorage(addr, fty);
+                else if (fty->isPointerTy() || owningChoiceFieldType(fs))
+                    // The zeroed form of an owning choice's tagged struct disposes
+                    // nothing (see the bare form above).
+                    builder_.CreateStore(llvm::Constant::getNullValue(fty), addr);
             }
         }
         return v;
