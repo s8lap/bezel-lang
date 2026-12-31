@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.387. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.388. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.387 and `Bezel_Standard_Library.md` v0.387 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.388 and `Bezel_Standard_Library.md` v0.388 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -39,7 +39,7 @@ Read this page first. Every row is a habit that produces broken Bezel.
 | 9 | `namespace` / `using X;` | `module X.Y;` (one per file, first line) / `import X.Y;` | §2.1, §2.2 |
 | 10 | `x => x * 2` | `lambda(x) => x * 2` — the keyword is required; `lambda() => 0` needs the empty parens | §27.3 |
 | 11 | `(int)d`, `d as int` | `int(d)` — casts are call syntax on the type name. `as` yields `T?` and is a type test only | §5.2, §17.4 |
-| 12 | `var xs = [1,2,3];` | A collection literal has no standalone type: `var xs: Array<int> := [1, 2, 3];` or pass it where a parameter supplies the target | §15.4 |
+| 12 | `var xs = [1,2,3];` | A collection literal has no standalone type: `var xs: Array<int> := [1, 2, 3];` or pass it where a parameter supplies the target. A `for` source needs no type: `for var n in [2, 3, 5] do` | §15.4, §29.2 |
 | 13 | `if (x is Dog d)` | `is` does not bind. `var d := x as Dog; if d <> null then …` or a `case` arm `var d: Dog`. Over a value-typed `x`, a test against a reference type or another value type is rejected (section 7.1) | §12.7, §19.3 |
 | 14 | `if (count)` truthiness | Conditions are `bool`. Write `count <> 0` | §4.1 |
 | 15 | `i++` as an expression, `++i` | `++`/`--` are postfix-only statements: `i++;` on its own line, over an integer, floating-point, `decimal` or `char` operand only (§6.6's set — `char++` works). They are not overloadable: declare `operator +(c: Counter, n: int)` and write `c := c + 1;`, or use a named method. Assignments are statements too and produce no value | §17.6, §17.2, §6.6 |
@@ -377,6 +377,7 @@ Lambdas and function types (§27.1, §27.3):
 lambda(x) => x * 2                          // parameter types inferred from the target type
 lambda() => 0                               // empty parens MANDATORY
 lambda(x: int): long => x * 2               // return-type ascription
+lambda(owned x: Item): owned Item => x      // it may say `owned`; without a type, `owned` is inferred here
 lambda(item: Item) => do var n := N(item); return n; end
 async lambda(u: string) => await Fetch(u)
 lambda(_, x) => x                           // `_` ignore; duplicates legal
@@ -704,7 +705,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.387 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.388 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -1891,7 +1892,7 @@ if p is IShape then ... end;                                  // WRONG over a va
 if i is long then ... end;                                    // WRONG over an `int` `i`: a different value type is rejected too — `is` tests the type, not whether the value fits
 ```
 
-> §21.4/A.6: the loop is `for … in … do … end;`. A.7's `PrimarySuffix` admits `.`, `?.`, `[…]`, `(…)`, `?(…)`, `!`, `with(…)` — and no `?[`. §14.5: class/record/interface type arguments are never inferred; §15.4: a collection literal is well-typed only where a target type is supplied. §20: the conditional is a parenthesized atom. §17.6, §17.2: `++`/`--` and assignments are statements. §4.1: conditions are `bool`. §19.3, §27.4: destructuring lives in patterns and lambda parameters. §22.14: pass an `Array<T>` and write the literal at the call site. §9.5: `with` on a class-typed source is the retired object-initializer reading. §15.1.2 / §6.1 / §16.5: a written operand that fixes the fault — a constant index past an inline array's extent, a constant zero right operand of `/` or `mod` (integer or `decimal`, a non-constant dividend changing nothing), an open-ended range literal as a `for` source — is a compile error at the site; a computed index, a non-constant divisor and a range reached through a variable or a call keep their run-time faults. §5.2/§5.4: an explicit conversion whose operand is a compile-time constant the conversion would reject — `uint(-1)`, `byte(300)`, `char(0xD800)`, `int(1e30)`, an enum cast matching no declared constant — is a compile error at the conversion site, never a deferred `OverflowException`; the runtime fault is for non-constant operands, and unreachable code is not exempt. A saturating conversion is unaffected: `float(1e300)` is `Infinity`, constant operand or not.
+> §21.4/A.6: the loop is `for … in … do … end;`. A.7's `PrimarySuffix` admits `.`, `?.`, `[…]`, `(…)`, `?(…)`, `!`, `with(…)` — and no `?[`. §14.5: class/record/interface type arguments are never inferred; §15.4: a collection literal is well-typed only where a target type is supplied, or as the source of a `for` loop (§29.2: the target is `Array<T>` over the common type of the elements, so a fresh object with a destructor is rejected in it). §20: the conditional is a parenthesized atom. §17.6, §17.2: `++`/`--` and assignments are statements. §4.1: conditions are `bool`. §19.3, §27.4: destructuring lives in patterns and lambda parameters. §22.14: pass an `Array<T>` and write the literal at the call site. §9.5: `with` on a class-typed source is the retired object-initializer reading. §15.1.2 / §6.1 / §16.5: a written operand that fixes the fault — a constant index past an inline array's extent, a constant zero right operand of `/` or `mod` (integer or `decimal`, a non-constant dividend changing nothing), an open-ended range literal as a `for` source — is a compile error at the site; a computed index, a non-constant divisor and a range reached through a variable or a call keep their run-time faults. §5.2/§5.4: an explicit conversion whose operand is a compile-time constant the conversion would reject — `uint(-1)`, `byte(300)`, `char(0xD800)`, `int(1e30)`, an enum cast matching no declared constant — is a compile error at the conversion site, never a deferred `OverflowException`; the runtime fault is for non-constant operands, and unreachable code is not exempt. A saturating conversion is unaffected: `float(1e300)` is `Infinity`, constant operand or not.
 
 ```bezel
 for var t in transactions do Process(t); end;
@@ -2135,7 +2136,7 @@ var conns: Array<Connection> := [new Connection("a")];   // ERROR: hard rejectio
 _ := DoTelemetryAsync();                                 // ERROR: a Task may not be discarded
 ```
 
-> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, a `Task`-family or iterable-family call — in `Add`/`Insert`/indexer-set position, as `span.Fill`'s value or `new Array<T>(n, fill)`'s fill (and a fresh `OwningDictionary` key), and a fresh owning collection, or a fresh borrowing one that may own its elements, or a query over either, given to `AddRange`/`UnionWith`, is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
+> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, an `await` of an `OwningTask<T>`, a `Task`-family or iterable-family call — in `Add`/`Insert`/indexer-set position, as `span.Fill`'s value or `new Array<T>(n, fill)`'s fill (and a fresh `OwningDictionary` key), and a fresh owning collection, or a fresh borrowing one that may own its elements, or a query over either, given to `AddRange`/`UnionWith`, is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
 
 ```bezel
 using var t1 := File.WriteAllTextAsync(pathA, report);   // named holders

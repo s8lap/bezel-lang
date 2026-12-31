@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.387 — December 2026**
+**Companion to the Bezel Language Specification, v0.388 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17549,5 +17549,56 @@ Other corrections:
   Newly rejected: nothing. Newly admitted: nothing.
 
   Rule corpus: no change to a case. The coverage matrix is regenerated: some counts change, because it counts phrases and the wording has changed.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.388 changelog (v0.387 → v0.388)
+
+**Fifteen rulings on borrows, disposal, literals and lambdas (2026-12-31).** Most say in one place what two passages decided together, or limit a sentence that reached too far. Four change what a program may write: [#11636](https://github.com/s8lap/bezel-lang/issues/11636), [#11638](https://github.com/s8lap/bezel-lang/issues/11638), [#11640](https://github.com/s8lap/bezel-lang/issues/11640) and [#11630](https://github.com/s8lap/bezel-lang/issues/11630).
+
+Literals and temporaries:
+
+- **§15.4, §29.2: a collection literal may be the source of a loop (ruling; [#11636](https://github.com/s8lap/bezel-lang/issues/11636)).** `for var n in [2, 3, 5] do` has the target `Array<T>`, and `T` is found as the type of an `if` expression is. The literal borrows its elements, so a fresh object with a destructor is rejected in it. Declined: an error, and a loop that owns the fresh objects.
+- **§36.4, §41.1: an element read from an unnamed copy may outlive the copy (ruling; [#11638](https://github.com/s8lap/bezel-lang/issues/11638)).** `var q := xs.ToArray()[0];` and `var q := xs.Where(p).First();` are admitted, unless the temporary may own its elements. The check against the collection is for one that has a name. Declined: refusing them all.
+- **§41.1: an element of a fresh owning collection is read as a borrowing temporary is (ruling; [#11639](https://github.com/s8lap/bezel-lang/issues/11639)).** `using var a := Own()[0].ToArray();` is rejected where the copied elements may be nodes of a literal. Declined: admitting it.
+- **§15.4: a literal argument may borrow from a temporary whatever the call returns (ruling; [#11635](https://github.com/s8lap/bezel-lang/issues/11635)).** A constructor and a call with an `owned` result are included. Declined: refusing a call whose result could keep the element.
+- **§15.4, §9.7, Appendix C.3: an `await` that gives an owned value is a fresh producer (clarification; [#11643](https://github.com/s8lap/bezel-lang/issues/11643)).** `[await Load()]` at an `Array<Item>` is rejected over an `OwningTask<Item>`.
+- **§17.15, K8: a temporary inside a clause of a binding atom lives to the end of the statement (ruling; [#11634](https://github.com/s8lap/bezel-lang/issues/11634)).** `(var i := new Cell().F; i.N)` is admitted. Declined: the end of the atom, and the end of the clause.
+
+Uses after a disposal:
+
+- **§39.3: a disposed field may not be read where every path disposed it (ruling; [#11630](https://github.com/s8lap/bezel-lang/issues/11630)).** `F?.Dispose();` counts, and so do disposals in both arms of an `if`. `F ??= e;` is a read. A lambda body starts without the window. Declined: counting only one dominating disposal without `?.`.
+- **§39.3: the `await` of `F.DisposeAsync()` belongs to the disposal (ruling; [#11632](https://github.com/s8lap/bezel-lang/issues/11632)).** A read of `F` directly after it is rejected. Declined: letting that `await` close the window.
+- **§39.3: a query whose closure captures a disposed variable may be disposed and null-tested (ruling; [#11631](https://github.com/s8lap/bezel-lang/issues/11631)).** Enumerating it, or passing it to a call that may do so, is an error. Declined: counting the disposal as a use.
+
+Transfers and source sets:
+
+- **K5.5, §31.2, §39.2: every statement of a `try` block may raise, for the ownership rules too (ruling; [#11633](https://github.com/s8lap/bezel-lang/issues/11633)).** They read a `try` as flow narrowing does (§7.4). Declined: a list of the statements that can raise.
+- **§9.5: the result of a `with` keeps the sources of the source record (ruling; [#11637](https://github.com/s8lap/bezel-lang/issues/11637)).** They are dropped only where the new values replace every field that can carry a borrow. Deferred: a source set for each field.
+- **§39.2: a function value that is read from a field is no borrow of the object (clarification; [#11641](https://github.com/s8lap/bezel-lang/issues/11641)).** `x.Run(move x)` is admitted, and `f(move x)` over a closure that captures `x` is rejected.
+- **§39.2: a heap collection freezes nothing, a literal included (clarification; [#11642](https://github.com/s8lap/bezel-lang/issues/11642)).** Deferred with [#11623](https://github.com/s8lap/bezel-lang/issues/11623): counting a use of the collection as a use of the borrows it holds.
+
+Lambdas and enumerators:
+
+- **§27.3, §36.2, Appendix A.7: a lambda may infer an `owned` return, and its ascription may say `owned` (ruling; [#11640](https://github.com/s8lap/bezel-lang/issues/11640)).** The inferred return is `owned` where every returned expression gives an owned value. A body that mixes owned values and borrows needs a written type. `=> move x` is then an error, and `=> x` is the form. Declined: never inferring `owned`.
+- **§40.2: a returned enumerator may borrow its collection (ruling; [#11625](https://github.com/s8lap/bezel-lang/issues/11625)).** A return slot whose type announces a frame is no owned erasure, because the caller counts the sources. The type is read before substitution. An `owned` argument that carries sources now counts at such a call, which closes a hole that the section had for `Rows(owned v: View): IEnumerable<int>`. Declined: rejecting every such enumerator, and an exception that reads the substituted type.
+
+**Classification.** Kernel: K5 clause 5 names the paths through a `try`, and K8 says that its initializers are those of declarations. No axiom changes. Body-locality: all rulings are local. The ruling on #11639 closes a dangling read, and the one on #11625 a hole in rules that are not in force yet (§40.2 *Staging*).
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §9.5, §9.7, §15.4, §17.15, §27.3, §29.2, §31.2, §36.2, §36.4, §39.2, §39.3, §40.2, §41.1, Appendix A.7, C.3 and F (K5 and K8). Rationale §3.13, §5.16, §5.24 and §5.28.6. The code-generation reference. Thirteen rows in the decline index, and a note in one more.
+
+**Migration.**
+
+  Newly rejected: a read of a field after `F?.Dispose();`, after disposals in both arms of an `if`, or by `F ??= e;` (assign `null` or the new value first); a copy of an element of a fresh owning collection that is bound, where the elements may be nodes (name the owning collection first); and a lambda without a written type whose body returns an owned value on one path and a borrow on another (write the return type).
+
+  Newly admitted: a sequence literal as the source of a `for` loop; an element of an unnamed borrowing collection that is bound or stored in a record; and `owned` in the return-type ascription of a lambda.
+
+  Decided between two readings of the older text. Rejected: a change of the owner after a `try` that may have left an old borrow in a local (assign after the `try`); a read of `F` after `await F.DisposeAsync();`; a transfer of `x` while the result of `p with (A := z)` is live, where `p` borrows `x`; and `=> move x` in a lambda without a target type. Admitted: a literal argument over a temporary at a call with an owned result, a temporary inside a clause of a binding atom, and the disposal of a query over a disposed variable.
+
+  Implementation, measured on the prerelease `r48-25714df8`: it admits loops over literals and the elements of `xs.ToArray()[0]` and `xs.Where(p).First()`, refuses the element of a collection that a call returns (`s41_1_7983`), and has no `owned` in an ascription (`s27_3_7982`). Of the new rejections it follows only a few: 18 of the 23 new `reject` cases still compile there. It types `[1, 2L]` in a loop by its first element (`s29_2_7983`). In six programs that are legal an object is not disposed: `s9_5_7981`, `s15_4_7982`, `s15_4_7983`, `s17_15_7980`, `s17_15_7981` and `s39_2_7982`. The same holds for an owned lambda result in `s27_3_7980` and `s27_3_7985` ([#11323](https://github.com/s8lap/bezel-lang/issues/11323)).
+
+  Rule corpus: 46 new cases, numbered from 7980 in the sections 9.5, 15.4, 17.15, 27.3, 29.2, 31.2, 39.2, 39.3 and 41.1. No older case changes its verdict. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).
