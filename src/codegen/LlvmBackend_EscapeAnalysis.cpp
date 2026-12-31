@@ -29002,7 +29002,10 @@ bool Emitter::isBorrowingArrayLiteralLocal(const LocalDeclInitView& view) {
     // element and the reclaim block releases each one. The `!nullable` gate
     // was issue #9064 / #8485.
     if (ep.cat == ElementPolicy::Category::RuntimeManaged &&
-        !isStringElementTypeRef(el) && !isFunctionElementTypeRef(el))
+        !isStringElementTypeRef(el) && !isFunctionElementTypeRef(el) &&
+        // #8799: an `Array<T>` at `T = string` or a function type counts its slots
+        // by the substituted type, on both halves.
+        !isStringElementSlotPaired(rt, el) && !isFunctionElementSlotPaired(rt, el))
         return false;
     return true;
 }

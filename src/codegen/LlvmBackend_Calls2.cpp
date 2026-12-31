@@ -31645,6 +31645,9 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     }
 
     if (!emittedStateMachine) {
+    // §37.5 #8799: the reclaim verdicts for borrowing collections are this body's
+    // while it is emitted, and the enclosing body's again afterwards.
+    BorrowingReclaimSetScope borrowingReclaimScope(*this);
     auto* entryBB = llvm::BasicBlock::Create(llvm_, "entry", specFn);
     builder_.SetInsertPoint(entryBB);
     locals_.clear();
@@ -31820,6 +31823,20 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         boxCaptureLocalsFn_ = specFn;
         collectBoxCaptureLocals(*ci.stmts);
         collectDefinitelyEscapingLambdas(*ci.stmts);
+        // §37.5 #8799: as emitFunctionBody does after collectCellFreeEligible, so
+        // that a literal or a `ToArray()` local is freed at its scope's end.
+        collectBorrowingArrayFreeEligible(*ci.stmts,
+                                          /*yieldIsBorrowIterYield=*/false,
+                                          /*lambdaCaptureBorrow=*/true);
+        borrowingArrayFreeEligibleFn_ = specFn;
+        dictMaterializerFreeEligibleFn_ = specFn;
+        groupingFreeEligibleFn_ = specFn;
+        dictEntryKeyReleaseEligibleFn_ = specFn;
+        dictEntryKeyReassignReleaseEligibleFn_ = specFn;
+        dictEntryValueReleaseEligibleFn_ = specFn;
+        setLiteralFreeEligibleFn_ = specFn;
+        dictLiteralFreeEligibleFn_ = specFn;
+        takeCurrentDictFreeEligibleFn_ = specFn;
         // fix #4174 follow-up: the closure twin of the string parameter
         // retain above — see retainAssignedClosureParams' own comment.
         // Paired with the closureReleaseEligibleFn_ = specFn pin just above,
