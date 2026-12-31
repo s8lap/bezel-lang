@@ -39,6 +39,8 @@ for f in files:
     for m in re.finditer(r"\(\s*var (\w+)(?: ?: [^:=;()]+)? := ([^;]{0,160});", t):
         if re.search(r"\b(for|using)\s*$", t[max(0, m.start() - 6):m.start()]):
             continue
+        if re.search(r'R"\w*$', t[max(0, m.start() - 20):m.start()]):
+            continue  # the opening of a C++ raw string, not an atom
         has = True
         init = m[2].strip()
         new = re.match(r"new (\w+)[^(]*\((?:[^()]|\([^()]*\))*\)$", init)
@@ -52,7 +54,7 @@ for f in files:
         found += 1
         before = t[max(0, m.start() - 12):m.start()]
         after = t[end_of_atom(t, m.start()):][:3].lstrip()
-        if re.search(r"(:=|return|;|\n|do|then)\s*$", before) and after.startswith(";"):
+        if re.search(r"(:=|=>|return|;|\n|do|then)\s*$", before) and after.startswith(";"):
             whole += 1
     atoms += has
     if found:
