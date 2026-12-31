@@ -7965,9 +7965,14 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
     // TYPE-keyed registerUsingDisposal and was already leak-free. // per §28.11
     // A local that the ownership pass holds as a borrow leaves the value in the field.
     if (fieldTakenAsBorrow(ld->initializer.get(), ctx_)) return nullptr;
-    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(ld->initializer.get())) {
+    // §38.4 (v0.387) #11126: a local that takes an owned field's value owns it too,
+    // also as `(move h.F)!` or `move h.F!`.
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(
+            peelForInSourceBang(ld->initializer.get()))) {
         if (ue->op == "move" && ue->operand &&
-            dynamic_cast<const ast::IndexExpr*>(ue->operand.get())) {
+            (dynamic_cast<const ast::IndexExpr*>(ue->operand.get()) ||
+             dynamic_cast<const ast::MemberAccessExpr*>(
+                 peelForInSourceBang(ue->operand.get())))) {
             const sema::TypeRef* initTy = ctx_.exprType(*ld->initializer);
             if (isClassOrInterfaceRef(initTy) ||
                 isClassOrInterfaceRef(resolveTypeParamRef(initTy))) {
@@ -8840,7 +8845,6 @@ void Emitter::registerUnwindOwnedLocal(const ast::LocalDecl* ld) {
     // never double-dispose a value that was moved out / disposed / reassigned on
     // the way to the throw.
     if (disposeStack_.empty()) return;
-    if (emittingDisposerBody_) return;   // disposer locals handled by field pass
     // Only register when the ineligible analysis covers the current body — see
     // unwindIneligibleFn_ (skips lambda/thunk bodies whose moves/disposes were
     // not analyzed, to avoid a double-dispose).

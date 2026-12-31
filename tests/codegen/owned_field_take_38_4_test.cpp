@@ -324,6 +324,16 @@ BEZEL_TEST(owned_field_take, spec_38_4_join_of_a_taken_field_and_a_chain_call) {
                 "275 0\n");
 }
 
+// ---- the local that takes the value owns it (#11126)
+
+BEZEL_TEST(owned_field_take, spec_38_3_local_is_discarded_or_assigned) {
+    expectClean(take("    p.F := new Q(2); var x := move p.F; _ := x;\n"
+                     "    p.F := new Q(3); var y := move p.F; y := null;\n"
+                     "    p.F := new Q(4); var z := (move p.F)!; z := new Q(5);\n"
+                     "    return z.N;\n"),
+                "250 0\n");
+}
+
 BEZEL_TEST(owned_field_take, spec_17_13_taken_built_in_value_is_discarded) {
     expectClean(take("    p.E := new ArgumentException($\"a{i}\"); _ := move p.E;\n"
                      "    using var a := new Bx<Array<string>>([$\"b{i}\", \"c\"]);\n"
@@ -382,4 +392,25 @@ BEZEL_TEST(owned_field_take, spec_37_4_captured_using_local_over_a_case_of_a_cho
                      "    return f();\n",
                      kChoice),
                 "67 0\n");
+}
+
+BEZEL_TEST(owned_field_take, spec_38_4_local_takes_through_a_bang) {
+    expectClean(take("    p.F := new Q(2); using var x := (move p.F)!;\n"
+                     "    p.F := new Q(3); var y := (move p.F)!;\n"
+                     "    p.F := new Q(4);\n"
+                     "    using var z := (if i mod 2 = 0 then move p.F else null);\n"
+                     "    return x.N + y.N;\n"),
+                "250 0\n");
+}
+
+BEZEL_TEST(owned_field_take, spec_37_5_exception_leaves_before_the_transfer) {
+    expectClean(take("    p.F := new Q(2);\n"
+                     "    try return Late(p, i);\n"
+                     "    catch e: ArgumentException => return 1; end try;\n",
+                     "  static method Late(p: R, i: int): int\n"
+                     "    var x := (move p.F)!;\n"
+                     "    if i mod 2 = 0 then throw new ArgumentException(\"k\"); end;\n"
+                     "    return Eat(move x);\n"
+                     "  end Late;\n"),
+                "75 0\n");
 }

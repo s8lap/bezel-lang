@@ -383,6 +383,16 @@ void Emitter::emitDisposerCore(const sema::TypeSymbol* ts, llvm::Function* fn) {
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                              emitExcSlot());
         emittingDisposerBody_ = true;
+        // §37.5: a local of this body is disposed on the exception edge as a
+        // method's is. The body may be emitted in the middle of another one, whose
+        // verdicts are put back below.
+        auto outerIneligible = std::move(unwindIneligible_);
+        auto outerAdoptedOk = std::move(adoptedObjectUnwindOk_);
+        auto outerAdoptedBad = std::move(adoptedObjectUnwindBad_);
+        auto outerLoanSlots = std::move(loanSlotLocals_);
+        llvm::Function* const outerIneligibleFn = unwindIneligibleFn_;
+        unwindIneligibleFn_ = fn;
+        collectUnwindIneligible(dd->body);
         // fix #1546 / §28.4 (v0.180 throwing-destructor defined behavior):
         // "Before it propagates, the remaining steps of the generated
         // Dispose() still run: the remaining owned-field disposals ...
@@ -418,6 +428,11 @@ void Emitter::emitDisposerCore(const sema::TypeSymbol* ts, llvm::Function* fn) {
         unwindTarget_ = savedUnwindTarget;
         emittingDisposerBody_ = false;
         disposerEntryExc_ = nullptr;
+        unwindIneligible_ = std::move(outerIneligible);
+        adoptedObjectUnwindOk_ = std::move(outerAdoptedOk);
+        adoptedObjectUnwindBad_ = std::move(outerAdoptedBad);
+        loanSlotLocals_ = std::move(outerLoanSlots);
+        unwindIneligibleFn_ = outerIneligibleFn;
         if (bodyFellThrough) {
             // Normal completion (no throw reached dtorThrewBB on this
             // path): join with any throwing path via the same cleanup
