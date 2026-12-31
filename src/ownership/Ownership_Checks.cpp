@@ -5044,6 +5044,13 @@ bool MethodOwnership::nameHeldSources(
                                       nameHeldSources(*arg.value, holder, out);
                            });
     };
+    // An inline array holds what its elements do (§15.1.2).
+    if (const auto* array = dynamic_cast<const ast::CollectionLiteralExpr*>(read);
+        array && !array->isDict)
+        return std::all_of(array->elements.begin(), array->elements.end(),
+                           [&](const std::unique_ptr<ast::Expr>& element) {
+                               return element && nameHeldSources(*element, holder, out);
+                           });
     // A choice value holds what its payload does (§35.4).
     const auto* const call = dynamic_cast<const ast::CallExpr*>(read);
     if (call && call->callee &&
@@ -14181,18 +14188,23 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         if (isBorrowBearingRecord(rt)) {
             // The record is bounded by every borrow that it contains (§9.7).
             sema::Symbol* source = nullptr;
-            for (const ast::CallArgument& a : ne->args) {
-                if (!a.value) continue;
+            const auto addSource = [&](const auto& self, const ast::Expr* value) -> void {
                 // fix #9764 (§28.3.9, v0.360): a value-typed argument is a copy,
                 // not a borrow of its source.
-                if (argHoldsNoBorrow(*a.value)) continue;
-                const ast::IdentifierExpr* root = identifierRoot(*a.value);
+                if (!value || argHoldsNoBorrow(*value)) return;
+                // An inline array holds what its elements do (§15.1.2).
+                if (const auto* array = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+                    array && !array->isDict) {
+                    for (const auto& element : array->elements) self(self, element.get());
+                    return;
+                }
+                const ast::IdentifierExpr* root = identifierRoot(*value);
                 sema::Symbol* sym = root ? ctx_.exprSymbol(*root) : nullptr;
                 source = shorterLivedSource(
-                    source, isEscapeBoundLocal(sym)
-                                ? sym
-                                : carriedBorrowSourceOfValueExpr(*a.value));
-            }
+                    source, isEscapeBoundLocal(sym) ? sym
+                                                    : carriedBorrowSourceOfValueExpr(*value));
+            };
+            for (const ast::CallArgument& a : ne->args) addSource(addSource, a.value.get());
             if (source) return source;
         }
         // Shape 2b (§31.1 / issue #430) — a CLASS construction (not a record)
@@ -14296,8 +14308,11 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
             // var f := lambda() => b.v;` carries `t` exactly as
             // `lambda() => t.v` does, so the holder's later escape (a return,
             // an outer-local store) is judged against `t`.
-            if (sema::Symbol* root = capturedAliasEscapeBoundSource(sym))
+            if (sema::Symbol* root = capturedAliasEscapeBoundSource(sym)) {
+                // The closure holds every source of a record or a join (§39.1).
+                heldSource(states_.at(sym));
                 return root;
+            }
             // §9.7 (#2144): a captured local of borrow-bearing record /
             // builtin-span type re-borrows every source the record carries
             // (recordBorrowLocalSource_, the #1726/#1966 provenance). The
@@ -32920,6 +32935,13 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
                 temporary |= bindsTemporaryToBorrow(slot, *bound);
                 return;
             }
+        // An inline array is copied into the slot, and is judged by what it carries.
+        if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+            literal && slot->kind == sema::TypeRef::Kind::InlineArray) {
+            for (const auto& element : literal->elements)
+                temporary |= element && bindsTemporaryToBorrow(slot->arrayElement, *element);
+            return;
+        }
         // What a static method lends is a temporary only where an argument is.
         if (forEachLentArgument(*value, [&](const ast::Expr& lent) {
                 temporary |= lendsTemporary(lent);

@@ -202,3 +202,64 @@ end May;
                     "True\n"}}),
         std::string());
 }
+
+// §9.7: a value that holds borrows "is judged by the borrows it carries". An inline array is
+// one, and the slot holds a copy of the literal.
+BEZEL_TEST(record_over_a_temporary_11186, inline_array_literal_is_judged_by_its_borrows_spec_9_7) {
+    const std::string types = R"(end Program;
+public record Two(Xs: [2]Item, K: int);
+public choice Few
+  Some(xs: [2]Item),
+  None;
+end Few;
+)";
+    const auto over = [&](const std::string& body) {
+        std::string text = program(body, "static method Eat(owned x: Item) => x.Dispose();");
+        const std::string end = "end Program;\n";
+        return text.replace(text.rfind(end), end.size(), types);
+    };
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"record", over("var t := new Two([kept, kept], 1); "
+                                   "Console.WriteLine(t.Xs[1].N);"), "7\n"},
+                   {"element", over("var t := new Two([kept, kept], 1); var z := t.Xs[1]; "
+                                    "Console.WriteLine(z.N);"), "7\n"},
+                   {"choice", over("var c := Few.Some([kept, kept]); Console.WriteLine((case c of "
+                                   "Some(var xs) => xs[1].N, None => 0));"), "7\n"}}),
+        std::string());
+    // The record is bounded by each element (§9.7, first bullet), and what is read out of it
+    // has the record's sources.
+    const std::string two = "var s := new Item(); var t := new Two([kept, s], 1); ";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"element moved", over(two + "Eat(move s); Console.WriteLine(t.Xs[1].N);")},
+                    {"element read out",
+                     over(two + "var z := t.Xs[1]; Eat(move s); Console.WriteLine(z.N);")}},
+                   "cannot consume `s` here: the borrow held by"),
+        std::string());
+    BEZEL_EXPECT_EQ(
+        notRefused({{"element that leaves its scope",
+                     over("var z := kept; do var s := new Item(); var t := new Two([s, s], 1); "
+                          "z := t.Xs[1]; end; Console.WriteLine(z.N);")}},
+                   "would outlive its source `s`"),
+        std::string());
+}
+
+// §39.1, *Provenance* clause 1: a closure that captures a record holds "the sources of the
+// borrows it carries", all of them.
+BEZEL_TEST(record_over_a_temporary_11186, closure_holds_each_source_of_a_record_spec_39_1) {
+    const auto over = [](const std::string& made) {
+        std::string text = program("var s := new Item(); var t := " + made +
+                                       "; var f := lambda(): int => t.K; Eat(move s); "
+                                       "Console.WriteLine(f());",
+                                   "static method Eat(owned x: Item) => x.Dispose();");
+        const std::string end = "end Program;\n";
+        return text.replace(text.rfind(end), end.size(),
+                            "end Program;\npublic record Duo(A: Item, B: Item)\n  public "
+                            "property K: int => A.N + B.N;\nend Duo;\npublic record Two(Xs: "
+                            "[2]Item)\n  public property K: int => Xs[0].N + Xs[1].N;\nend Two;\n");
+    };
+    BEZEL_EXPECT_EQ(notRefused({{"second component", over("new Duo(kept, s)")},
+                                {"first component", over("new Duo(s, kept)")},
+                                {"inline array", over("new Two([kept, s])")}},
+                               "cannot consume `s` here: the borrow held by `f` is still live"),
+                    std::string());
+}
