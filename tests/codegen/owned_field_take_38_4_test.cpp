@@ -414,3 +414,35 @@ BEZEL_TEST(owned_field_take, spec_37_5_exception_leaves_before_the_transfer) {
                      "  end Late;\n"),
                 "75 0\n");
 }
+
+// ---- an owned parameter that is returned has left the body (#11358)
+
+// Three ways out: `return a` before the `try`, a throw that the body catches while
+// it holds `a`, and `return a` inside the `try`.
+BEZEL_TEST(owned_field_take, spec_37_5_owned_string_builder_parameter_is_returned) {
+    expectClean(take("    using var c := Same(new StringBuilder(\"abc\"), i);\n"
+                     "    return c.Length;\n",
+                     "  static method Same(owned a: StringBuilder, i: int): owned StringBuilder\n"
+                     "    if i mod 3 = 0 then return a; end;\n"
+                     "    try\n"
+                     "      if i mod 3 = 1 then throw new ArgumentException(\"k\"); end;\n"
+                     "      return a;\n"
+                     "    catch e: ArgumentException => return new StringBuilder(\"xy\"); end try;\n"
+                     "  end Same;\n"),
+                "133 0\n");
+}
+
+BEZEL_TEST(owned_field_take, spec_37_5_one_of_two_owned_parameters_is_returned) {
+    expectClean(take("    using var q := Pick(new Q(1), new Q(2), i);\n"
+                     "    using var e := Pick2(new Exception(\"a\"), new Exception(\"bc\"), i);\n"
+                     "    return q.N + e.Message.Length;\n",
+                     "  static method Pick(owned a: Q, owned b: Q, i: int): owned Q\n"
+                     "    if i mod 2 = 0 then return a; end;\n"
+                     "    return b;\n"
+                     "  end Pick;\n"
+                     "  static method Pick2(owned a: Exception, owned b: Exception, i: int): owned Exception\n"
+                     "    if i mod 2 = 0 then return a; end;\n"
+                     "    return b;\n"
+                     "  end Pick2;\n"),
+                "150 0\n");
+}

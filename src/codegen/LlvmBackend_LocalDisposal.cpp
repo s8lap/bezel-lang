@@ -9702,8 +9702,9 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
         for (const char* name : kVtablelessBuiltinNames) {
             if (bn != name) continue;
             Disposal d{slot, nullptr};
+            // §37.5 #11358: released on every path that leaves the slot full. A
+            // `return` of the parameter skips it (`perPathDisposedSlot`).
             d.vtablelessBuiltin = name;
-            d.releaseOnUnwindOnly = !ps->autoDropAtScopeEnd;
             disposeStack_.front().push_back(d);
             return;
         }

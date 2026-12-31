@@ -1426,12 +1426,9 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                     }
                 }
             } else if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-                       ps && !un.disposedInPlace &&
-                       (ps->dischargedByArmTransfer ||
-                        (ps->autoDropAtScopeEnd && ctx_.exprType(*id) &&
-                         ctx_.exprType(*id)->declaration))) {
+                       ps && !un.disposedInPlace) {
                 // The disposal at the end of the body skips a null slot (§38.4 K7.4).
-                if (llvm::AllocaInst* slotAI = localSlot(*id)) {
+                if (llvm::AllocaInst* slotAI = perPathDisposedSlot(*id)) {
                     llvm::Type* ety = nullptr;
                     llvm::Value* addr = boxedStorage(slotAI, ety);
                     if (ety && ety->isPointerTy())

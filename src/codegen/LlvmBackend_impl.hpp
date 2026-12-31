@@ -332,6 +332,43 @@ inline bool movesLocalUnderWrapper(const ast::Expr* e, const sema::SemaContext& 
                peelForInSourceBang(take->operand.get()));
 }
 
+// §37.5: from here on the owner's disposal of `slot` runs only on an exception edge.
+// The release of a capture cell that `slot` holds is not one.
+template <class Scopes>
+void disposeOnUnwindOnly(Scopes& scopes, const llvm::AllocaInst* slot) {
+    for (auto& scope : scopes)
+        for (auto& d : scope) {
+            if (d.slot != slot || d.boxedCellFree || d.boxedCellFreeDeferred ||
+                d.cellRelease)
+                continue;
+            if (d.dynamicDispose || d.iterEnumDispose || d.iterEnumOrClassDispose)
+                d.unwindOnly = true;
+            else
+                d.releaseOnUnwindOnly = true;
+        }
+}
+
+// The same for one `return` edge, in a scope of its own outside all the others: a
+// destructor of the scopes that this edge disposes may throw, and only the scopes
+// around the throwing one are then unwound. The caller puts `scopes` back.
+template <class Scopes>
+void setAsideReturnedParam(Scopes& scopes, const llvm::AllocaInst* slot,
+                           std::size_t& unwindScopeDepth) {
+    disposeOnUnwindOnly(scopes, slot);
+    typename Scopes::value_type aside;
+    for (auto& scope : scopes)
+        for (std::size_t i = 0; i < scope.size();)
+            if (scope[i].slot == slot &&
+                (scope[i].unwindOnly || scope[i].releaseOnUnwindOnly)) {
+                aside.push_back(scope[i]);
+                scope.erase(scope.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+    scopes.insert(scopes.begin(), std::move(aside));
+    if (unwindScopeDepth > 0) ++unwindScopeDepth;
+}
+
 // fix #2717 / §23.4 / §28.9 (v0.240): can an indexer whose ELEMENT type is `t`
 // yield a value that IS the `string` index argument passed to it?
 //

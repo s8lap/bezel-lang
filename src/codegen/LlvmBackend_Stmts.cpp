@@ -5,6 +5,7 @@
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
+#include "ownership/StmtWalker.hpp"  // forEachNestedStmt: the `return`s of a `try`
 #include "common/AwaitScan.hpp"  // #7867: forEachSyncSubExpr — the returned-frame provenance walk (§28.3)
 #include "sema/EnumerableElem.hpp"  // fix #9934: sema::userEnumerableElemType — the source element's signedness for an annotated for variable
 #include "sema/ForElem.hpp"  // fix #10017: sema::forInElementType — the ONE `for` element-type recognizer, shared with the sema loop-variable typing
@@ -6911,6 +6912,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // this exit like on every other — its `closureRelease` entry is kept
         // below instead of erased.
         bool retKeepsClosureRelease = false;
+        // §37.5 #11358: the `owned` parameter that this `return` hands over. Its
+        // disposal is skipped on this edge alone: another path still owes it, and so
+        // does an exception that a later cleanup of this edge raises.
+        llvm::AllocaInst* leavingParam = nullptr;
         // fix #9712 (§28.9, §27.5, v0.360): the string twin. A `string` local
         // whose release is armed although the body returns it by name is one
         // the eligibility walk admitted ONLY because this return mints the
@@ -6967,7 +6972,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          capturedStringCellOwned(
                              static_cast<const void*>(loc->decl)));
                 }
-                if (llvm::AllocaInst* slot = perPathDisposedSlot(*id)) {
+                if (llvm::AllocaInst* slot = perPathDisposedSlot(*id);
+                    slot && v && v->getType()->isPointerTy() &&
+                    dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+                    leavingParam = slot;
+                } else if (slot) {
                     // The disposal stays registered for the paths after this
                     // `return`, and skips the null slot on this one (§38.4 K7.4).
                     retSlot = slot;
@@ -6978,7 +6987,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     }
                 }
             }
-            markReturnedOwningChoice(rs->value.get());
+            if (!leavingParam) markReturnedOwningChoice(rs->value.get());
         }
         // fix #9718 (§27.5 / §28.9, v0.360): `return r;` of a CLOSURE local a
         // lambda captured (its envdtors release the content, as for any captured
@@ -7085,7 +7094,20 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             return true;
         }
         // No enclosing finally: dispose all live scopes, then ret.
-        emitAllDisposals();
+        if (leavingParam) {
+            const auto armed = disposeStack_;
+            const std::size_t depth = unwindScopeDepth_;
+            // A capture cell is freed with its own scope, so its content stays there.
+            if (cellVars_.count(leavingParam))
+                disposeOnUnwindOnly(disposeStack_, leavingParam);
+            else
+                setAsideReturnedParam(disposeStack_, leavingParam, unwindScopeDepth_);
+            emitAllDisposals();
+            disposeStack_ = armed;
+            unwindScopeDepth_ = depth;
+        } else {
+            emitAllDisposals();
+        }
         passReturnedAggregate(returned);
         // fix #1607 / §28.3/§28.4 (#3459: `return;` exits a destructor early):
         // an early `return;` inside a user destructor body is a second
@@ -10264,6 +10286,51 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             // (>= bodyScopeIdx) this disposes all live scopes in reverse
             // establishment order with the finally interleaved at its
             // establishment point.
+            // §37.5 #11358: the value may be an `owned` parameter of this body. It
+            // then leaves with the return, and only an exception out of the
+            // disposals below still disposes it.
+            std::vector<llvm::AllocaInst*> returnedParams;
+            ownership::forEachNestedStmt(trys, [&](const ast::Stmt& nested) {
+                auto* const ret = dynamic_cast<const ast::ReturnStmt*>(&nested);
+                auto* const id = ret ? dynamic_cast<const ast::IdentifierExpr*>(
+                                           peelForInSourceBang(ret->value.get()))
+                                     : nullptr;
+                if (!id || !retValSlot || !retTy->isPointerTy() ||
+                    !dynamic_cast<const sema::ParameterSymbol*>(ctx_.exprSymbol(*id)))
+                    return;
+                llvm::AllocaInst* const slot = perPathDisposedSlot(*id);
+                if (slot && slot->getAllocatedType()->isPointerTy() &&
+                    std::find(returnedParams.begin(), returnedParams.end(), slot) ==
+                        returnedParams.end())
+                    returnedParams.push_back(slot);
+            });
+            for (llvm::AllocaInst* const param : returnedParams) {
+                auto* leavesBB = llvm::BasicBlock::Create(
+                    llvm_, "finally.ret.param", currentFn_);
+                auto* staysBB = llvm::BasicBlock::Create(
+                    llvm_, "finally.ret.other", currentFn_);
+                llvm::Type* ety = nullptr;
+                llvm::Value* const addr = boxedStorage(param, ety);
+                builder_.CreateCondBr(
+                    builder_.CreateICmpEQ(builder_.CreateLoad(ptrTy(), addr),
+                                          builder_.CreateLoad(ptrTy(), retValSlot)),
+                    leavesBB, staysBB);
+                builder_.SetInsertPoint(leavesBB);
+                const auto armed = disposeStack_;
+                const std::size_t depth = unwindScopeDepth_;
+                std::size_t scopesHere = bodyScopeIdx;
+                if (cellVars_.count(param)) {
+                    disposeOnUnwindOnly(disposeStack_, param);
+                } else {
+                    setAsideReturnedParam(disposeStack_, param, unwindScopeDepth_);
+                    ++scopesHere;
+                }
+                emitDisposalsInRange(0, scopesHere);
+                disposeStack_ = armed;
+                unwindScopeDepth_ = depth;
+                emitReturn(currentFn_, builder_.CreateLoad(retTy, retValSlot));
+                builder_.SetInsertPoint(staysBB);
+            }
             emitDisposalsInRange(0, bodyScopeIdx);
             llvm::Value* rv = (retValSlot && retTy && !retTy->isVoidTy())
                 ? builder_.CreateLoad(retTy, retValSlot) : nullptr;

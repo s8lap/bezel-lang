@@ -8031,9 +8031,21 @@ llvm::AllocaInst* Emitter::localSlot(const ast::Expr& e) {
 llvm::AllocaInst* Emitter::perPathDisposedSlot(const ast::IdentifierExpr& id) {
     sema::Symbol* sym = ctx_.exprSymbol(id);
     bool perPath = false;
-    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym))
-        perPath = ps->dischargedByArmTransfer;
-    else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
+    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+        // §37.5 #11358: the disposal of an auto-dropped parameter runs on every path
+        // too, and so does the one of a built-in without a vtable. A path that hands
+        // the value over (`if c then return a; end;`) has to say so.
+        const sema::TypeRef* const t = resolveTypeParamRef(parameterTypeOf(*ps));
+        perPath = ps->dischargedByArmTransfer ||
+                  (ps->modifier == "owned" && t &&
+                   t->kind == sema::TypeRef::Kind::Named &&
+                   (t->declaration
+                        ? ps->autoDropAtScopeEnd && !t->declaration->isValueBuiltin &&
+                              (t->declaration->kind == ast::TypeDeclKind::Class ||
+                               t->declaration->kind == ast::TypeDeclKind::Interface)
+                        : ps->autoDropAtScopeEnd ||
+                              vtablelessBuiltinReleaseIsKnown(builtinTypeName(t))));
+    } else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
         // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl))
             perPath = ld->dischargedByArmTransfer;

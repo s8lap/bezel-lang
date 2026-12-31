@@ -11209,6 +11209,14 @@ void Emitter::markReturnedOwningChoice(const ast::Expr* value) {
         retCore = pb->operand.get();
     }
     if (!retCore || diverged_) return;
+    // §37.5 #11358: an `owned` parameter whose disposal runs on every path leaves too.
+    if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(retCore);
+        id && dynamic_cast<const sema::ParameterSymbol*>(ctx_.exprSymbol(*id)))
+        if (llvm::AllocaInst* const slot = perPathDisposedSlot(*id);
+            slot && slot->getAllocatedType()->isPointerTy()) {
+            disposeOnUnwindOnly(disposeStack_, slot);
+            return;
+        }
     auto namesParam = [&](auto&& self, const ast::Expr* e,
                           bool underConditional) -> bool {
         if (!e) return false;
@@ -16023,6 +16031,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // assigned, or a moved-out slot), and the slot is nulled after so a
         // re-entrant / unwind pass is a no-op.
         if (!it->vtablelessBuiltin.empty()) {
+            if (it->releaseOnUnwindOnly && !dropUndischarged) continue;  // #11358
             llvm::Type* ety = nullptr;
             llvm::Value* addr = boxedStorage(it->slot, ety);
             llvm::Value* obj = builder_.CreateLoad(ptrTy(), addr, "vlb.load");
