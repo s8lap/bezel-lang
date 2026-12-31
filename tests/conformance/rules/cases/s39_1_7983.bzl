@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.1
 //! title: a function value that captures no borrow adds none to its `ref` argument
-//! rule: Where a function value is invoked, it is the function value, which contributes its source set
+//! rule: Where a function value is invoked, the receiver is the function value, which contributes its source set
 //! cites: 39.1, 39.2
 //! expect: run
 //! output: disposed 1

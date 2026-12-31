@@ -12,10 +12,10 @@ module Conf;
 public record Box<T>(V: T);
 
 public class Cup<T>
-  public B: Box<T>;
+  public V: T;
 
-  public constructor(b: Box<T>)
-    B := b;
+  public constructor(v: T)
+    V := v;
   end constructor;
 end Cup;
 
@@ -23,7 +23,7 @@ public class Program
   static method Eat<T>(owned c: Cup<T>): int => 1;
 
   static method Go<T>(owned c: Cup<T>)
-    var b := c.B;
+    var b := new Box<T>(c.V);
     var n := Eat<T>(move c);
     Console.WriteLine(Show<T>(b) + n);
   end Go;
@@ -31,6 +31,6 @@ public class Program
   static method Show<T>(b: Box<T>): int => 1;
 
   public static method Main()
-    Go<int>(new Cup<int>(new Box<int>(3)));
+    Go<int>(new Cup<int>(3));
   end Main;
 end Program;

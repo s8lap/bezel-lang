@@ -24,10 +24,10 @@ end Item;
 public record Box<T>(V: T);
 
 public class Cup<T>
-  public B: Box<T>;
+  public V: T;
 
-  public constructor(b: Box<T>)
-    B := b;
+  public constructor(v: T)
+    V := v;
   end constructor;
 end Cup;
 
@@ -35,7 +35,7 @@ public class Program
   static method Eat<T>(owned c: Cup<T>): int => 1;
 
   static method Go<T>(owned c: Cup<T>)
-    var b := c.B;
+    var b := new Box<T>(c.V);
     var n := Eat<T>(move c);
     Console.WriteLine(Show<T>(b) + n);
   end Go;
@@ -44,6 +44,6 @@ public class Program
 
   public static method Main()
     using var a := new Item(3);
-    Go<Item>(new Cup<Item>(new Box<Item>(a)));
+    Go<Item>(new Cup<Item>(a));
   end Main;
 end Program;

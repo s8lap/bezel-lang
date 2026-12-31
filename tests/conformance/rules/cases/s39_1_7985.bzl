@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.1
 //! title: a method reference gives its `ref` argument a borrow of the bound receiver
-//! rule: Where a function value is invoked, it is the function value, which contributes its source set
+//! rule: Where a function value is invoked, the receiver is the function value, which contributes its source set
 //! cites: 39.1, 39.2, 27.6
 //! expect: reject
 //! diagnostic: live

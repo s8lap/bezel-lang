@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 39.1
 //! title: an `out` argument of a function value receives the borrows that it captures
-//! rule: Where a function value is invoked, it is the function value, which contributes its source set
+//! rule: Where a function value is invoked, the receiver is the function value, which contributes its source set
 //! cites: 39.1, 39.2
 //! expect: reject
 //! diagnostic: live
