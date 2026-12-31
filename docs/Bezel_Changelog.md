@@ -17641,10 +17641,11 @@ Lambdas and enumerators:
 - **§28.** The opening no longer tells when the ownership rules left the chapter. It says that other documents cite them by the numbers 28.1 to 28.15. The list of those numbers has a new title, *The section numbers 28.1 to 28.15*, and each entry reads "Stated in §36.2" in place of "Now §36.2".
 - **§22.11 and §24.** Both say that the construct does not exist and what to write in its place. Their titles lose the word "retired", and the remarks on why the section numbers are kept are gone. The `event` member kind was removed at v0.187 and the object-initializer block at v0.188.
 - **§14.4.** The subsection *Historical references* is removed. Its anchor stays.
+- **§22.4 and §27.7.** One remark of the same kind is gone from each.
 - **Appendix F.2.** The rows of A1, A2, A8, A13 and A15 read "Not in use". Rationale §5.26 records each of those axioms.
 - **Standard library §3.4 and §4.16.** Both say that the type does not exist and what to use. Their titles lose the word "retired". `ReadOnlyAsciiByteSpan` was removed at v0.188, and `IReadOnlySpan<TElement>` at v0.336.
 - **Standard library §1.** The failure-signal rule spoke of conditions "declared or re-ruled from this revision forward". It says instead what holds: where a member has a spelling that the rule would place in another band, the entry of the member says so, and the declared spelling holds.
-- **Standard library, elsewhere.** Fifteen remarks that name a revision or a removed form are gone or reworded.
+- **Standard library, elsewhere.** About forty remarks on an earlier text, a removed form or the date of a change are gone or reworded.
 
 `scripts/check_docs.sh` has a new check, HISTORY. It fails when the specification or the standard library names a revision below its version line, or uses one of a few phrases that tell of an earlier text.
 
@@ -17652,7 +17653,7 @@ Lambdas and enumerators:
 
 **Interface deltas (Appendix E).** None.
 
-**Documents touched.** The spec, the standard library, and three scripts that read the entries of §28.
+**Documents touched.** The spec and the standard library. The rationale (§5.26 and one pointer to it), the index of `DECLINED.md`, and the pins of the code-generation reference. `scripts/check_docs.sh`, three scripts that read the entries of §28, and the coverage matrix.
 
 **Migration.**
 

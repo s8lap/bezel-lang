@@ -7514,7 +7514,7 @@ No use-site `owned` marker exists in this position: ownership is announced by th
 <a id="sec-out-nullability-postcondition"></a>
 #### Nullability postcondition on `out` parameters
 
-(this clause is a proven-tier contract clause — normatively, `out p: T? when true` on a `bool`-returning method carries `static ensures(not result or p <> null)`, discharged by this section's flow analysis; [§22.16](#sec-when-clause-unification). The `when` spelling remains the surface form; nothing here changes.)
+(this clause is a proven-tier contract clause — normatively, `out p: T? when true` on a `bool`-returning method carries `static ensures(not result or p <> null)`, discharged by this section's flow analysis; [§22.16](#sec-when-clause-unification). The `when` spelling is the surface form.)
 
 A `bool`-returning method may declare, on an `out` (or `out owned`) parameter of nullable type, the clause `when true` (or `when false`) after the parameter's type:
 
@@ -10068,7 +10068,7 @@ Function-typed values compare with `=` and `<>` by the following rule (normative
 
   Every store-once spelling (a function-typed local or field passed to `+=`) is rejected at the scoped `Add` position by [§40.1](#sec-scoped-callback-parameters)'s admission bound 3. Deterministic `-=` unsubscription for record receivers is therefore not expressible in v1 (recorded below); use `Subscribe` and the owned `Subscription` (stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource)).
 
-  One alternative is declined: defining receiver sameness by the record's own `Equals`. It would drag user equality dispatch into function-value comparison and make `-=` matching sensitive to value mutation between subscribe and unsubscribe (recorded in the changelog entry).
+  One alternative is declined: defining receiver sameness by the record's own `Equals`. It would drag user equality dispatch into function-value comparison and make `-=` matching sensitive to value mutation between subscribe and unsubscribe.
 - A lambda never equals a method reference, and property references follow the method-reference rule (the getter is the method).
 
 A function value's `GetHashCode` agrees with this equality, as [§8.3](#sec-equals-and-gethashcode) requires of every type, by being derived from exactly what the equality compares:

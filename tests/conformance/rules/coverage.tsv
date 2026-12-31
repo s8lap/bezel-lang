@@ -410,7 +410,7 @@ stdlib	6.3	Semaphore	2	0	8	0	0	0	0	8	covered
 stdlib	6.4	Atomic<T> and AtomicInteger<T>	2	0	5	0	0	2	0	3	covered
 stdlib	6.5	Events: IEvent, EventSource, ISharedEvent, SharedEventSource	18	0	34	2	0	6	0	26	covered
 stdlib	6.6	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	2	0	6	1	0	3	0	2	covered
-stdlib	6.7	Task static helpers	15	0	5	0	0	0	0	5	covered
+stdlib	6.7	Task static helpers	16	0	5	0	0	0	0	5	covered
 stdlib	6.8	Domain	8	0	34	1	0	11	0	22	covered
 stdlib	6.9	Channel<T> and ChannelSender<T>	7	0	21	1	0	2	1	17	covered
 stdlib	6.10	TaskScope (#808)	10	0	15	3	0	7	0	5	covered

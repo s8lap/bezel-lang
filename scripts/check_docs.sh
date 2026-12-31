@@ -212,7 +212,7 @@ else:
 # Ordinary uses of "previously" or "no longer" (a program's behavior over time)
 # are common and stay a matter for the reviewer.
 HISTORY_RE = re.compile(r'\bv0\.\d+|\(retired\b|^Retired\.|\bformerly\b|\bused to be\b'
-                        r'|\bprior definition\b|\b(?:earlier|prior|previous) (?:revision|version)s? of (?:this|the) '
+                        r'|\bprior definition\b|\bearlier revision showed\b|\brenamed from\b|\bdeclaration restored\b|\bsee the changelog\b|\bfalse since\b|\b(?:earlier|prior|previous) (?:revision|version)s? of (?:this|the) '
                         r'(?:spec|section|rule|document|chapter|text)', re.I)
 hbad = []
 for key in ('spec', 'stdlib'):
