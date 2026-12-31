@@ -88,3 +88,48 @@ BEZEL_TEST(read_of_disposed_field_7436, field_written_in_between_is_kept_spec_39
                     "3\n"}}),
         std::string{});
 }
+
+// Issue #11630 — `F?.Dispose()`, a disposal on each path and `??=` were no disposal and no
+// read. §39.3, v0.388: "Each path may meet a disposal of its own"; "Any of K3.9's spellings
+// counts"; "and so is `r.f ??= e;`, which reads the field first".
+BEZEL_TEST(read_of_disposed_field_7436, every_path_disposed_the_field_11630_spec_39_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"null test after `?.`", program("Q?.Dispose(); if Q = null then K := 1; end;")},
+             {"written this", program("this.Q?.Dispose(); if this.Q is null then K := 1; end;")},
+             {"both arms", program("if c then Q!.Dispose(); else Q?.Dispose(); end; K := Q!.N;")},
+             {"`elif`", program("if c then F.Dispose(); elif K = 2 then F.Dispose(); "
+                                "else F.Dispose(); end; K := F.N;")},
+             {"arms of a `case`",
+              program("case K of 1 => F.Dispose(), _ => F.Dispose() end; K := F.N;")},
+             {"block arms of a `case`", program("case c of true => do F.Dispose(); end, "
+                                                "false => do F.Dispose(); end end; K := F.N;")},
+             {"body and `catch`", program("try F.Dispose(); catch var e: Exception => "
+                                          "F.Dispose(); end try; K := F.N;")},
+             {"other arm leaves", program("if c then Q?.Dispose(); else return 3; end; K := Q!.N;")},
+             {"coalescing store", program("Q!.Dispose(); Q ?" "?= new R(4);")},
+             {"coalescing store after `?.`", program("Q?.Dispose(); this.Q ?" "?= new R(4);")},
+             {"in the lambda that disposes",
+              program("var f := lambda(): int => do Q?.Dispose(); return Q!.N; end; K := f();")},
+             {"a borrow taken before `?.`", program("var b := Q; Q?.Dispose(); K := b!.N;")}},
+            "after the explicit disposal of"),
+        std::string{});
+}
+
+// Issue #11630 — the null test that stays legal printed `True`. §39.3, v0.388: "The disposal
+// does not empty the field", in a lambda body as after a disposal on some paths only.
+BEZEL_TEST(read_of_disposed_field_7436, disposal_keeps_the_field_11630_spec_37_1_39_3) {
+    const std::string print = " Console.WriteLine(Q = null); K := 0;";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"lambda body",
+                    program("Q!.Dispose(); var f := lambda(): bool => Q = null; "
+                            "Console.WriteLine(f()); K := 0;"), "False\n"},
+                   {"one arm", program("if c then Q?.Dispose(); end;" + print), "False\n"},
+                   {"disposed twice, then replaced, fifty times",
+                    program("for var i in 0..<50 do if c then Q?.Dispose(); end; Q?.Dispose(); "
+                            "Q := new R(i); if c then Q!.Dispose(); end; end;" + print),
+                    "False\n"},
+                   {"taken out", program("if c then Q?.Dispose(); end; var o := move Q; "
+                                         "Console.WriteLine(o = null); K := 0;"), "False\n"}}),
+        std::string{});
+}

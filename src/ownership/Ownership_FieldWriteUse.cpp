@@ -66,7 +66,8 @@
 // THE SENTENCE'S SECOND ERROR (#7436), "a read of `r.f` itself after an explicit
 // `r.f.Dispose()`": `State::disposed` holds the path from that statement on. A name can be
 // given a new value by any operation that ends a window, so the path is dropped there, and
-// inside an expression as soon as one of its parts is such an operation.
+// inside an expression as soon as one of its parts is such an operation. A lambda body is
+// not followed from here: it "starts without one".
 //
 // NOT IMPLEMENTED HERE (each stays runtime-checked, as on the base):
 //   * a borrow, a write or a use that sits in a statement nested inside an
@@ -136,6 +137,10 @@ struct State {
     // The field paths that hold an explicitly disposed value here, by `path`,
     // `pathText` and `killLoc`.
     std::vector<Fact> disposed;
+    bool isDisposed(const FieldPath& path) const {
+        return std::any_of(disposed.begin(), disposed.end(),
+                           [&](const Fact& f) { return f.path == path; });
+    }
     bool operator==(const State& o) const {
         return reachable == o.reachable && facts == o.facts && disposed == o.disposed;
     }
@@ -144,6 +149,8 @@ struct State {
 // The meet at a control-flow join: a fact survives only when BOTH paths
 // carry the identical fact — the same borrow, the same status and, for a
 // killed fact, the same write. An unreachable side contributes nothing.
+// A disposed field stays one when both paths disposed it, wherever they did
+// (§39.3: "Each path may meet a disposal of its own").
 void joinInto(State& into, const State& other) {
     if (!other.reachable) return;
     if (!into.reachable) {
@@ -157,10 +164,8 @@ void joinInto(State& into, const State& other) {
         else
             ++it;
     }
-    std::erase_if(into.disposed, [&](const Fact& f) {
-        return std::find(other.disposed.begin(), other.disposed.end(), f) ==
-               other.disposed.end();
-    });
+    std::erase_if(into.disposed,
+                  [&](const Fact& f) { return !other.isDisposed(f.path); });
 }
 
 void clearWindows(State& st) {
@@ -353,6 +358,11 @@ private:
             FieldPath path;
             if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s))
                 found = explicitFieldDispose(es->expr.get(), path);
+            else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s))
+                found = std::any_of(
+                    cs->arms.begin(), cs->arms.end(), [&](const ast::CaseArm& arm) {
+                        return explicitFieldDispose(arm.exprBody.get(), path);
+                    });
             else if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s))
                 init = ld->initializer.get();
             else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s))
@@ -491,23 +501,16 @@ private:
                     path.field->decl, e.span.begin,
                     "read of `" + text + "` after the explicit disposal of `" +
                         f.pathText + "` at line " + std::to_string(f.killLoc.line) +
-                        ", which precedes this read on every path with nothing between "
-                        "them that could have stored a new value (§39.3 *Use after a "
-                        "dominating field write*). Read `" +
+                        ": what it held is disposed on every path to this read, "
+                        "with nothing in between that could have stored a new value "
+                        "(§39.3 *Use after a dominating field write*). Read `" +
                         text + "` first, or assign it a new value"});
     }
 
-    // Whether a call of `called` is `F?.Dispose()` over a field that was just disposed.
-    bool disposesAgain(const ast::Expr* called, const State& st) {
-        const auto* const callee =
-            dynamic_cast<const ast::NullCondMemberExpr*>(called);
+    // Whether `call` disposes a field that was just disposed, in any spelling.
+    bool disposesAgain(const ast::Expr& call, const State& st) {
         FieldPath path;
-        std::string text;
-        return callee &&
-               (callee->member == "Dispose" || callee->member == "DisposeAsync") &&
-               callee->target && fieldPathOf(*callee->target, path, text) &&
-               std::any_of(st.disposed.begin(), st.disposed.end(),
-                           [&](const Fact& f) { return f.path == path; });
+        return explicitFieldDispose(&call, path) && st.isDisposed(path);
     }
 
     // ---- expressions -------------------------------------------------------
@@ -633,13 +636,13 @@ private:
             }
         };
         if (auto* x = dynamic_cast<const ast::CallExpr*>(e)) {
-            if (disposesAgain(x->callee.get(), st)) return true;  // a no-op (§37.1)
+            if (disposesAgain(*x, st)) return true;  // a no-op (§37.1)
             evalCallee(x->callee.get(), st);
             argsOf(x->args);
             return false;
         }
         if (auto* x = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
-            if (disposesAgain(x->callee.get(), st)) return true;
+            if (disposesAgain(*x, st)) return true;
             evalExpr(x->callee.get(), st);
             argsOf(x->args);
             return false;
@@ -793,32 +796,61 @@ private:
         return out;
     }
 
-    // `r.f.Dispose();` / `r.f.DisposeAsync();` (optionally awaited, the
-    // receiver optionally `r.f!`) over an owned instance field path.
-    bool explicitFieldDispose(const ast::Expr* e, FieldPath& path) {
-        if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e))
-            if (ue->op == "await" && !ue->replacement) e = ue->operand.get();
-        auto* call = dynamic_cast<const ast::CallExpr*>(e);
-        if (!call || !call->args.empty() || !call->callee) return false;
-        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-        if (!ma || !ma->target) return false;
-        if (ma->member != "Dispose" && ma->member != "DisposeAsync")
-            return false;
-        const ast::Expr* recv = peelBang(ma->target.get());
-        std::string text;
-        if (!recv || !fieldPathOf(*recv, path, text)) return false;
-        return isOwnedInstanceField(*path.field);
+    // The object and the member of a call without arguments, `x.M()` or `x?.M()`.
+    static const ast::Expr* calledOn(const ast::Expr* e, std::string_view& member) {
+        const ast::Expr* callee = nullptr;
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(e))
+            callee = call->args.empty() ? call->callee.get() : nullptr;
+        else if (auto* call = dynamic_cast<const ast::NullCondCallExpr*>(e))
+            callee = call->args.empty() ? call->callee.get() : nullptr;
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+            member = ma->member;
+            return ma->target.get();
+        }
+        if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(callee)) {
+            member = nc->member;
+            return nc->target.get();
+        }
+        return nullptr;
     }
 
-    // The receiver expression of a statement `explicitFieldDispose` accepted.
+    // The field that `e` disposes where it stands: `r.f.Dispose()`, `r.f?.Dispose()` and
+    // `r.f!.Dispose()`, or the same with `DisposeAsync()` (K3.9). The `await` of that call
+    // belongs to it. Null for anything else.
     static const ast::Expr* disposeReceiver(const ast::Expr* e) {
         if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e))
-            if (ue->op == "await") e = ue->operand.get();
-        auto* call = dynamic_cast<const ast::CallExpr*>(e);
-        auto* ma = call ? dynamic_cast<const ast::MemberAccessExpr*>(
-                              call->callee.get())
-                        : nullptr;
-        return ma ? ma->target.get() : nullptr;
+            if (ue->op == "await" && !ue->replacement) e = ue->operand.get();
+        std::string_view member;
+        const ast::Expr* const target = calledOn(e, member);
+        return member == "Dispose" || member == "DisposeAsync" ? peelBang(target)
+                                                               : nullptr;
+    }
+
+    // Whether `e` is such a disposal of an owned instance field.
+    bool explicitFieldDispose(const ast::Expr* e, FieldPath& path) {
+        const ast::Expr* const recv = disposeReceiver(e);
+        std::string text;
+        return recv && fieldPathOf(*recv, path, text) &&
+               isOwnedInstanceField(*path.field);
+    }
+
+    // `e` is an explicit disposal that runs wherever `st` holds: its effect on `st`.
+    // False, and nothing done, for any other expression.
+    bool evalDisposal(const ast::Expr* e, State& st) {
+        Fact ended;
+        if (!explicitFieldDispose(e, ended.path)) return false;
+        // §28.7: "an explicit `r.f.Dispose()` or direct `r.f.DisposeAsync()`" is a
+        // disposing write too. A second disposal reads the field, and it is a no-op
+        // (§37.1).
+        const ast::Expr* const receiver = disposeReceiver(e);
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(receiver))
+            evalExpr(ma->target.get(), st);
+        kill(windowsOver(ended.path, st), e->span.begin, /*isDispose=*/true, st);
+        ended.killed = true;
+        ended.killLoc = e->span.begin;
+        fieldPathOf(*receiver, ended.path, ended.pathText);
+        st.disposed.push_back(std::move(ended));
+        return true;
     }
 
     void execAssignment(const ast::AssignmentStmt& as, State& st) {
@@ -833,6 +865,8 @@ private:
             // The root of `b.x := e` is a USE of `b`.
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target))
                 evalExpr(ma->target.get(), st);
+            // §39.3: only "a plain assignment `r.f := e;`" is no read of the field.
+            if (as.op != ":=") noteDisposedRead(*target, st);
             if (as.op == ":=" && ownsItsValue(*path.field, *target)) {
                 // §28.7: the disposing write. "The window ends where the
                 // write's right-hand side begins": the victims are the
@@ -920,25 +954,7 @@ private:
             return;
         }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
-            FieldPath path;
-            if (explicitFieldDispose(es->expr.get(), path)) {
-                // §28.7: "an explicit `r.f.Dispose()` or direct
-                // `r.f.DisposeAsync()`" is a disposing write too.
-                const ast::Expr* const receiver =
-                    peelBang(disposeReceiver(es->expr.get()));
-                // A second disposal reads the field, and it is a no-op (§37.1).
-                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(receiver))
-                    evalExpr(ma->target.get(), st);
-                const std::vector<const ast::Node*> victims =
-                    windowsOver(path, st);
-                kill(victims, es->span.begin, /*isDispose=*/true, st);
-                Fact ended;
-                ended.killed = true;
-                ended.killLoc = es->span.begin;
-                fieldPathOf(*receiver, ended.path, ended.pathText);
-                st.disposed.push_back(std::move(ended));
-                return;
-            }
+            if (evalDisposal(es->expr.get(), st)) return;
             evalAndInvalidate(es->expr.get(), st);
             return;
         }
@@ -1045,7 +1061,7 @@ private:
             // forms this pass does not model, so every window ends at the
             // scrutinee. A killed fact still flows into each arm (the write
             // dominates the arm).
-            evalExpr(cs->scrutinee.get(), st);
+            const bool inertScrutinee = evalExpr(cs->scrutinee.get(), st);
             clearWindows(st);
             std::vector<State> ends;
             for (const auto& arm : cs->arms) {
@@ -1053,12 +1069,15 @@ private:
                 evalAndInvalidate(arm.guard.get(), t);
                 if (arm.bodyKind == ast::CaseArmBodyKind::Block)
                     execBlock(arm.stmts, t);
-                else
+                else if (!evalDisposal(arm.exprBody.get(), t))
                     evalAndInvalidate(arm.exprBody.get(), t);
                 ends.push_back(std::move(t));
             }
-            // `st` itself stands for the no-arm-matched edge.
+            // `st` itself stands for the no-arm-matched edge, where there is one.
+            if (cs->noMatchEdgeStaticallyDead) st.reachable = false;
             for (const State& t : ends) joinInto(st, t);
+            // An owned scrutinee may be disposed at the end of the statement.
+            if (!inertScrutinee) st.disposed.clear();
             return;
         }
         // `LocalTypeDecl` declares a type; nothing runs.

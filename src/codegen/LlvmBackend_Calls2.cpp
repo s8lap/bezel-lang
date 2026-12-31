@@ -10271,7 +10271,15 @@ bool Emitter::emitExplicitDisposeChain(const ast::Expr& spelled,
             // by the scope-end null-guard, so the block is still reclaimed
             // exactly once.
             const bool groupBorrowed = receiverIsGroupBorrowed(target);
-            if (groupBorrowed) {
+            // fix #11630 (§37.1, §39.3, v0.388): the holder of an `owned` field is
+            // the containing object, and it "keeps its reference": "The disposal
+            // does not empty the field". Its cascade, or the store that overwrites
+            // the field, finds the flag set and frees the block. So a null test
+            // that is still legal (in a lambda body, or after a disposal on some
+            // paths only) answers `false`.
+            const bool heldByAField = dynamic_cast<const sema::FieldSymbol*>(
+                ctx_.exprSymbol(*expr_queries::peelPostfixBang(&target))) != nullptr;
+            if (groupBorrowed || heldByAField) {
                 emitDynamicDispose(recv);
                 // The RECLAIM moves to the holder's release point. The
                 // holder's release point is registered as a scope-end
