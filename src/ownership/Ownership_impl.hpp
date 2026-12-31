@@ -390,6 +390,11 @@ inline bool isRangeSlice(const ast::IndexExpr& read) {
            dynamic_cast<const ast::RangeExpr*>(read.indices[0].value.get());
 }
 
+inline bool isObject(const sema::TypeRef* type) {
+    return type && type->kind == sema::TypeRef::Kind::Primitive &&
+           type->primitive == sema::PrimitiveType::Object;
+}
+
 // The members of the standard library that return an element of their receiver.
 inline bool isElementReadMember(std::string_view name) {
     static constexpr std::string_view kNames[] = {
@@ -1758,11 +1763,80 @@ public:
     // may own (§41.1)?
     bool lendsElementsOfTemporary(const ast::Expr& e);
     bool mayBeLiteralNode(const sema::TypeRef* type);
-    // `node`: what is read may be a node of a literal. `throughElement`: it is read
-    // through an element of the collection.
-    bool readsFromTemporary(const ast::Expr& e, bool node, bool throughElement);
-    bool armReadsFromTemporary(const ast::Expr& value, bool node, bool throughElement);
-    bool isOwnedSourceOf(const sema::TypeRef* collection, bool node, bool throughElement);
+    // How elements are read. `node`: one may be a node of a literal. `reference`: it is
+    // a reference to an object. `through`: they are read out of an element of the
+    // collection, which is an owning or a borrowing collection or something else.
+    struct ElementRead {
+        enum class Through { Nothing, Owning, Borrowing, Other };
+        bool node = false;
+        bool reference = false;
+        Through through = Through::Nothing;
+    };
+    ElementRead readOfElement(const sema::TypeRef* type);
+    // Where one element, of type `element`, that is read out of `collection` came from: a
+    // temporary, or somewhere else (§41.1). `Undecided`: a call of the program made the
+    // collection and its signature does not say what the elements borrow from, or one of
+    // the suppliers cannot be named. Greater is worse.
+    enum class ElementOrigin { Elsewhere, Undecided, Temporary };
+    // What can have put the element there: the expressions that the walk ends at. `call`: a
+    // call of the program is among the makers, and its signature decides. `copied`: the
+    // standard library has copied or queried what the call returned. `built`: a constructor
+    // of the standard library was given an element. `unnamed`: something that is not in
+    // `values` can have put the element there.
+    struct ElementSuppliers {
+        std::vector<const ast::Expr*> values;
+        bool call = false;
+        bool copied = false;
+        bool built = false;
+        bool unnamed = false;
+    };
+    ElementOrigin elementOrigin(const ast::Expr& collection, const sema::TypeRef* element,
+                                ElementSuppliers* suppliers = nullptr);
+    // The same, without asking whether the suppliers can be named.
+    ElementOrigin walkElementOrigin(const ast::Expr& collection, const sema::TypeRef* element,
+                                    ElementSuppliers& suppliers);
+    // The same for `made`, one arm, by what made it.
+    ElementOrigin madeElementOrigin(const ast::Expr& made, const sema::TypeRef* element,
+                                    ElementSuppliers& suppliers);
+    // The same for the collection that `call`, a method of the program, returns `owned`:
+    // somewhere else where each argument that can supply an element outlives the expression.
+    ElementOrigin returnedElementOrigin(const ast::CallExpr& call, const sema::TypeRef* element,
+                                        ElementSuppliers& suppliers);
+    // The object that `call` is made on, with `.` or `?.`, or null.
+    const ast::Expr* calledOn(const ast::CallExpr& call) const;
+    // Is every source of what `supplier` gives a name that `supplierSources` finds, or
+    // something that outlives the method? `isLocal` is set where one is bound to a scope.
+    bool supplierIsNamed(const ast::Expr& supplier, const sema::TypeRef* element,
+                         bool& isLocal);
+    // Can `value` give an element, by its type?
+    bool canSupply(const ast::Expr& value, const sema::TypeRef* element);
+    // Is `e` read from names only?
+    bool startsFromNames(const ast::Expr& e, const sema::TypeRef* element, bool& isLocal);
+    // Is every part of a value of `type` that can supply an element an element itself?
+    bool holdsElementDirectly(const sema::TypeRef* type, const sema::TypeRef* element);
+    // Can a value of the declared type `type` supply an element of the class or interface
+    // type `element`? `Maybe`: it can keep one where the type does not say so. `exact`: the
+    // object is of that very class and of none that is derived from it.
+    enum class Supplies { No, Maybe, Yes };
+    Supplies suppliesElement(const sema::TypeRef* type, const sema::TypeRef* element,
+                             std::vector<const sema::TypeSymbol*>& within,
+                             bool exact = false);
+    // What supplied the element that `read` takes out of a collection that a call of the
+    // program made. False if no such call made it, if its signature does not decide, or if
+    // the read is of a copy or a query of the collection and `ofCopies` is not set.
+    bool elementSuppliers(const ast::Expr& read, std::vector<const ast::Expr*>& values,
+                          bool ofCopies = false);
+    // The locals that what these suppliers give borrows.
+    std::vector<sema::Symbol*> supplierSources(const std::vector<const ast::Expr*>& suppliers);
+    // Names what the elements of `supplier` borrow, as `nameHeldSources` does.
+    bool nameSuppliedSources(const ast::Expr& supplier, const sema::TypeRef* element,
+                             const sema::Symbol* holder,
+                             std::vector<LocalOwnership::HeldBorrow>& out);
+    // Is `call` of a method or a function value of a program?
+    bool isProgramCall(const ast::CallExpr& call) const;
+    bool readsFromTemporary(const ast::Expr& e, ElementRead read);
+    bool armReadsFromTemporary(const ast::Expr& value, ElementRead read);
+    bool isOwnedSourceOf(const sema::TypeRef* collection, ElementRead read);
     // Does the value of `e` outlive such a collection that it depends on: a lazy
     // query over it, or a copy of borrows from it (§39.4, §41.1)? A query holds the
     // collection that it is called on, so that one asks whether the value leaves the
@@ -1781,10 +1855,8 @@ public:
     // lends nothing. `this` or `base`, or the callee name of a call without a receiver,
     // stands for the caller's object.
     const ast::Expr& lendingReceiver(const ast::Expr& e);
-    // The standard-library collection that `e` copies an element out of, where the
-    // element is a record or a choice that holds borrows, or null. Such an element
-    // borrows from its own sources, not from the collection (§9.7, §41.1).
-    const ast::Expr* copiedElementSource(const ast::Expr& e) const;
+    // The standard-library collection or query that `e` reads an element out of, or null.
+    const ast::Expr* readElementSource(const ast::Expr& e) const;
     bool rhsIsVacuousBorrowPin(const ast::Expr& e) const;
     bool rhsIsDisposableClassType(const sema::TypeRef* rt);
     // §28.9 (v0.237) trivial-dispose discharge-warning exemption (#2654):

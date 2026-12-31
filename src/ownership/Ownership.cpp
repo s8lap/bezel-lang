@@ -6372,7 +6372,15 @@ MethodOwnership::analyzeBareBorrowCall(const ast::CallExpr& ce) {
             // source, mirroring bareTypeParamCallSourceRoots (which likewise
             // pushes the receiver root without a borrowable check, gating only
             // arguments). // per §28.3 v0.194 / stdlib §5
-            noteTemp(ma->target.get());
+            // An unnamed collection is a source only where it may own the element
+            // (§41.1).
+            if (elementOrigin(*ma->target, ctx_.exprType(ce)) != ElementOrigin::Elsewhere)
+                noteTemp(ma->target.get());
+            if (std::vector<const ast::Expr*> suppliers; elementSuppliers(ce, suppliers)) {
+                info.recognized = true;
+                info.sources = supplierSources(suppliers);
+                return info;
+            }
             if (const ast::IdentifierExpr* root = identifierRoot(*ma->target))
                 if (sema::Symbol* s = ctx_.exprSymbol(*root))
                     info.sources.push_back(s);
@@ -9802,6 +9810,11 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
     // or mint-announcing result is a fresh value of its own (rows 1-3), which
     // the binding adopts.
     const sema::TypeRef* rt = ctx_.exprType(*p);
+    // An element is judged by the collection only where that may own it (§41.1).
+    const ast::Expr* const collection = readElementSource(*p);
+    const ElementOrigin origin =
+        collection ? elementOrigin(*collection, rt) : ElementOrigin::Undecided;
+    if (collection && isObject(rt)) return origin == ElementOrigin::Temporary ? p : nullptr;
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return nullptr;
     // A collection of the standard library is read from another as any class
     // instance is (§36.4). A lazy query and an enumerator are frames (§39.4).
@@ -9810,6 +9823,8 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
                               rt->headName().ends_with("Enumerator") ||
                               isDeferredActivationCallResult(*p))
         return nullptr;
+    if (origin != ElementOrigin::Undecided)
+        return origin == ElementOrigin::Temporary ? p : nullptr;
     const ast::Expr* recv = nullptr;
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(p)) {
         if (producerState(*call) == OwnershipState::Owned) return nullptr;
@@ -21956,11 +21971,19 @@ void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
     // same as `return g;` is — the bang is a borrow of `g`'s value (§17.4
     // analog, §17.8 confirms the source-and-state invariant), and §28.3
     // rejects the parameter-sourced borrow through a plain return.
-    const ast::IdentifierExpr* root = identifierRootThroughCastBang(e);
-    if (!root) return;
-    auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*root));
-    if (!ps) return;
-    if (ps->modifier == "owned" || ps->modifier == "out owned") return;
+    const ast::IdentifierExpr* root = nullptr;
+    sema::ParameterSymbol* ps = nullptr;
+    const auto isOfParameter = [&](const ast::Expr& value) {
+        root = identifierRootThroughCastBang(value);
+        ps = root ? dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*root)) : nullptr;
+        return ps && ps->modifier != "owned" && ps->modifier != "out owned";
+    };
+    // An element of what a call of the program made has the sources of its suppliers (§41.1).
+    std::vector<const ast::Expr*> suppliers;
+    if (!elementSuppliers(e, suppliers)) suppliers = {&e};
+    if (std::none_of(suppliers.begin(), suppliers.end(),
+                     [&](const ast::Expr* supplier) { return isOfParameter(*supplier); }))
+        return;
     // §28.3 (v0.196 S10, #1910): a body implementing/overriding a bare-T-returning
     // generic declaration inherits that classification — callers dispatch through
     // the generic signature and re-establish borrows against their own arguments,

@@ -31,6 +31,7 @@
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/Sendability.hpp"  // isDeclarationlessBuiltinClassType
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
+#include "sema/TypeResolution.hpp"  // typeRefEqual
 #include <unordered_map>
 #include "common/PatternAResultCollection.hpp"  // fix #3638: the both-sides
                                                 // §30.5 Pattern A
@@ -5115,6 +5116,11 @@ bool MethodOwnership::nameReadSources(
         const ast::Expr& value, const sema::Symbol* holder,
         std::vector<LocalOwnership::HeldBorrow>& out) {
     const ast::Expr* read = peelTopCastBang(&value);
+    if (std::vector<const ast::Expr*> suppliers;
+        elementSuppliers(*read, suppliers, /*ofCopies=*/true))
+        return std::all_of(suppliers.begin(), suppliers.end(), [&](const ast::Expr* supplier) {
+            return nameSuppliedSources(*supplier, ctx_.exprType(*read), holder, out);
+        });
     if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(read)) {
         const sema::Symbol* sym = ctx_.exprSymbol(*name);
         if (!sym || sym == holder) return false;
@@ -13842,6 +13848,14 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 }
             }
         }
+    }
+    // §41.1: an element that is read from what a call of the program returned is sourced
+    // where its elements came from.
+    if (std::vector<const ast::Expr*> suppliers; elementSuppliers(rhs, suppliers)) {
+        sema::Symbol* source = nullptr;
+        for (sema::Symbol* one : supplierSources(suppliers))
+            source = shorterLivedSource(source, one);
+        return source;
     }
     // fix #4948 (§28.3 K7.2/K2.2, v0.307): `a ?? b` borrows "the union of
     // the arms' source sets" — either operand may be the value selected (a
@@ -33054,10 +33068,6 @@ void MethodOwnership::scanGetterReturns(
 bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
                                              const ast::Expr& arg) {
     if (!slot) return false;
-    const auto isObject = [](const sema::TypeRef* t) {
-        return t->kind == sema::TypeRef::Kind::Primitive &&
-               t->primitive == sema::PrimitiveType::Object;
-    };
     const bool reference =
         isObject(slot) || sema::isLendingReferenceType(slot);
     const bool carries =
@@ -33131,17 +33141,21 @@ bool MethodOwnership::lenderIsTemporary(const ast::Expr& value) {
     // is built in place is asked at its own construction.
     const ast::Expr& lender = lendingReceiver(value);
     const sema::TypeRef* type = ctx_.exprType(lender);
-    if (const ast::Expr* collection = copiedElementSource(lender)) {
-        // The element is judged by the borrows it carries. A call that made the
-        // collection may have put its arguments there.
-        while (const ast::Expr* const from = builtinMemberReceiver(*collection))
-            collection = from;
-        const auto* const made = dynamic_cast<const ast::CallExpr*>(collection);
-        return made && std::any_of(made->args.begin(), made->args.end(),
-                                   [&](const ast::CallArgument& argument) {
-                                       return argument.value && argument.modifier.empty() &&
-                                              lendsTemporary(*argument.value);
-                                   });
+    if (const ast::Expr* collection = readElementSource(lender)) {
+        const ElementOrigin origin = elementOrigin(*collection, type);
+        if (origin != ElementOrigin::Undecided) return origin == ElementOrigin::Temporary;
+        // Open (§41.1). Only the result of a call on the collection is refused: an index
+        // and what is read from it count as places.
+        const ast::Expr* link = &value;
+        while (link != &lender) {
+            const auto* const call = dynamic_cast<const ast::CallExpr*>(link);
+            const auto* const member =
+                call ? dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get()) : nullptr;
+            if (!member) return false;
+            link = peelTopCastBang(member->target.get());
+        }
+        return dynamic_cast<const ast::CallExpr*>(&lender) &&
+               !isBorrowBearingRecordOrSpan(type) && !isBorrowBearingChoiceHere(type);
     }
     if (&lender != &value)
         return !(type && type->kind == sema::TypeRef::Kind::InlineArray && !type->arrayOwned) &&
@@ -33205,56 +33219,634 @@ bool MethodOwnership::mayBeLiteralNode(const sema::TypeRef* type) {
     return typeIsProvablyTrivialDisposeClass(type);
 }
 
+static bool isThisOrBase(const ast::Expr& e) {
+    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&e);
+    return name && (name->name == "this" || name->name == "base");
+}
+
+MethodOwnership::ElementRead MethodOwnership::readOfElement(const sema::TypeRef* type) {
+    return {mayBeLiteralNode(type), isObject(type) || isBorrowableType(type) ||
+                                        common::isBorrowBearingBuiltinClassRef(type)};
+}
+
 bool MethodOwnership::lendsElementsOfTemporary(const ast::Expr& e) {
     const sema::TypeRef* type = ctx_.exprType(*peelTopCastBang(&e));
     if (!type) type = ctx_.exprType(e);
     if (!type || type->kind != sema::TypeRef::Kind::Named) return false;
-    bool node = false;
+    ElementRead read;
     if (type->declaration)
-        node = mayBeLiteralNode(sema::userEnumerableElemType(type, &ctx_));
+        read = readOfElement(sema::userEnumerableElemType(type, &ctx_));
     else
-        for (const sema::TypeRef* element : type->genericArgs)
-            node |= mayBeLiteralNode(element);
-    return readsFromTemporary(e, node, /*throughElement=*/false);
+        for (const sema::TypeRef* element : type->genericArgs) {
+            const ElementRead one = readOfElement(element);
+            read.node |= one.node;
+            read.reference |= one.reference;
+        }
+    return readsFromTemporary(e, read);
 }
 
-bool MethodOwnership::readsFromTemporary(const ast::Expr& e, bool node,
-                                         bool throughElement) {
+// Does `call` name an instance method without a receiver? Its receiver is `this`.
+static bool callsOnImplicitThis(const ast::CallExpr& call, const sema::SemaContext& ctx) {
+    if (!dynamic_cast<const ast::IdentifierExpr*>(call.callee.get())) return false;
+    const auto* const method =
+        dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*call.callee));
+    return method && std::find(method->modifiers.begin(), method->modifiers.end(),
+                               "static") == method->modifiers.end();
+}
+
+static bool derivesFrom(const sema::TypeSymbol* type, const sema::TypeSymbol* base) {
+    return type == base ||
+           std::any_of(type->baseTypes.begin(), type->baseTypes.end(),
+                       [&](const sema::TypeSymbol* above) {
+                           return above && derivesFrom(above, base);
+                       });
+}
+
+static bool isNamedWithoutDeclaration(const sema::TypeRef* type) {
+    return type && type->kind == sema::TypeRef::Kind::Named && !type->declaration;
+}
+
+// A value of a class or an interface that the program declares.
+static bool isDeclaredObject(const sema::TypeRef* type) {
+    return type && type->kind == sema::TypeRef::Kind::Named && type->declaration &&
+           !type->declaration->isValueBuiltin &&
+           (type->declaration->kind == ast::TypeDeclKind::Class ||
+            type->declaration->kind == ast::TypeDeclKind::Interface);
+}
+
+// Is a value of `type` such an element itself?
+static bool isElementItself(const sema::TypeRef* type, const sema::TypeRef* element) {
+    if (isDeclaredObject(type) && isDeclaredObject(element))
+        return derivesFrom(type->declaration, element->declaration);
+    return common::isBorrowBearingBuiltinClassRef(type) && isNamedWithoutDeclaration(element) &&
+           type->headName() == element->headName() &&
+           std::equal(type->genericArgs.begin(), type->genericArgs.end(),
+                      element->genericArgs.begin(), element->genericArgs.end(),
+                      [](const sema::TypeRef* a, const sema::TypeRef* b) {
+                          return sema::typeRefEqual(a, b);
+                      });
+}
+
+// A collection, a view or a sequence of the standard library: its elements are of its type
+// arguments. The type of a query has no name.
+static bool holdsElements(const sema::TypeRef* type) {
+    return isNamedWithoutDeclaration(type) && !type->genericArgs.empty() &&
+           (type->headName().empty() || common::isBorrowBearingBuiltinClassRef(type) ||
+            common::isIterableInterfaceHead(type->headName()) ||
+            common::isBuiltinSpanViewType(type) || type->headName() == "DictionaryEntry");
+}
+
+static bool mentionsTypeParameter(const sema::TypeRef* type) {
+    return type && (type->isResolvedTypeParam() || mentionsTypeParameter(type->arrayElement) ||
+                    mentionsTypeParameter(type->funcReturn) ||
+                    std::any_of(type->genericArgs.begin(), type->genericArgs.end(),
+                                mentionsTypeParameter));
+}
+
+// Calls `fn` with the type of each thing that a record, a choice or an object holds.
+static void forEachPartType(const sema::TypeSymbol& whole, sema::SemaContext& ctx,
+                            const std::function<void(const sema::TypeRef*)>& fn) {
+    sema::recordStorageMembers(&whole, ctx, [&](const sema::RecordStorageMember& field) {
+        fn(field.type);
+        return true;
+    });
+    for (const sema::ChoiceCaseSymbol* one : sema::choiceCasesOf(&whole)) {
+        if (!one->caseDecl) {
+            fn(nullptr);
+            continue;
+        }
+        for (const ast::Param& payload : one->caseDecl->payload)
+            fn(payload.type ? ctx.resolvedType(*payload.type) : nullptr);
+    }
+}
+
+MethodOwnership::Supplies MethodOwnership::suppliesElement(
+    const sema::TypeRef* type, const sema::TypeRef* element,
+    std::vector<const sema::TypeSymbol*>& within, bool exact) {
+    if (!type || type->kind == sema::TypeRef::Kind::Error) return Supplies::Maybe;
+    if (type->kind == sema::TypeRef::Kind::Primitive)
+        return isObject(type) ? Supplies::Maybe : Supplies::No;
+    if (type->kind == sema::TypeRef::Kind::Function)
+        return std::min(suppliesElement(type->funcReturn, element, within), Supplies::Maybe);
+    if (type->kind == sema::TypeRef::Kind::InlineArray)
+        return suppliesElement(type->arrayElement, element, within);
+    if (type->kind != sema::TypeRef::Kind::Named) return Supplies::No;
+    // In a field of a generic type it stands for an argument of that type, asked below.
+    if (type->isResolvedTypeParam()) return within.empty() ? Supplies::Maybe : Supplies::No;
+    if (isElementItself(type, element)) return Supplies::Yes;
+    Supplies ofArguments = Supplies::No;
+    for (const sema::TypeRef* argument : type->genericArgs)
+        ofArguments = std::max(ofArguments, suppliesElement(argument, element, within));
+    const sema::TypeSymbol* const declared = type->declaration;
+    if (!declared) {
+        if (holdsElements(type)) return ofArguments;
+        // A program can derive a class from one of these.
+        return sema::isDeclarationlessBuiltinClassType(type)
+                   ? Supplies::Maybe
+                   : std::min(ofArguments, Supplies::Maybe);
+    }
+    if (declared->isValueBuiltin || declared->kind == ast::TypeDeclKind::Enum)
+        return Supplies::No;
+    if (declared->kind == ast::TypeDeclKind::Interface) return Supplies::Maybe;
+    const bool isClass = declared->kind == ast::TypeDeclKind::Class;
+    // The object can be of a class that is derived from the declared one.
+    if (isClass && !exact &&
+        std::find(declared->modifiers.begin(), declared->modifiers.end(), "sealed") ==
+            declared->modifiers.end())
+        return Supplies::Maybe;
+    if (std::find(within.begin(), within.end(), declared) != within.end()) return Supplies::No;
+    within.push_back(declared);
+    Supplies most = Supplies::No;
+    forEachPartType(*declared, ctx_, [&](const sema::TypeRef* part) {
+        most = std::max({most, suppliesElement(part, element, within),
+                         mentionsTypeParameter(part) ? ofArguments : Supplies::No});
+    });
+    if (isClass)
+        for (const sema::TypeRef* base : declared->baseTypeRefs)
+            if (base && !(base->declaration &&
+                          base->declaration->kind == ast::TypeDeclKind::Interface))
+                most = std::max({most, suppliesElement(base, element, within, /*exact=*/true),
+                                 mentionsTypeParameter(base) ? ofArguments : Supplies::No});
+    within.pop_back();
+    // What an object keeps in a field is not read off its type (§39.1).
+    return isClass ? std::min(most, Supplies::Maybe) : most;
+}
+
+MethodOwnership::ElementOrigin MethodOwnership::elementOrigin(const ast::Expr& collection,
+                                                              const sema::TypeRef* element,
+                                                              ElementSuppliers* suppliers) {
+    ElementSuppliers found;
+    const ElementOrigin origin = walkElementOrigin(collection, element, found);
+    if (origin != ElementOrigin::Elsewhere) return origin;
+    bool decided = found.call ? !found.unnamed : !found.built;
+    // A local whose dispose is followed, next to a collection of borrows: one source set
+    // does not say both.
+    bool followed = false;
+    bool ownedElsewhere = false;
+    for (const ast::Expr* value : found.values) {
+        if (!decided || !found.call) break;
+        bool isLocal = false;
+        decided = supplierIsNamed(*value, element, isLocal);
+        if (!canSupply(*value, element)) continue;
+        const sema::TypeRef* const type = ctx_.exprType(*value);
+        if (!isElementItself(type, element) && holdsElements(type) && !ownerOfElements(*value))
+            ownedElsewhere = true;
+        else
+            followed |= isLocal;
+    }
+    if (!decided) return ElementOrigin::Undecided;
+    if (suppliers) *suppliers = std::move(found);
+    return followed && ownedElsewhere ? ElementOrigin::Undecided : origin;
+}
+
+MethodOwnership::ElementOrigin MethodOwnership::walkElementOrigin(const ast::Expr& collection,
+                                                                  const sema::TypeRef* element,
+                                                                  ElementSuppliers& suppliers) {
+    if (readsFromTemporary(collection, readOfElement(element))) return ElementOrigin::Temporary;
+    ElementOrigin origin = ElementOrigin::Elsewhere;
+    forEachValueArm(*peelTopCastBang(&collection), [&](const ast::Expr& arm) {
+        origin = std::max(origin, madeElementOrigin(*peelTopCastBang(&arm), element, suppliers));
+    });
+    return origin;
+}
+
+const ast::Expr* MethodOwnership::calledOn(const ast::CallExpr& call) const {
+    const ast::Expr* target = nullptr;
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()))
+        target = member->target.get();
+    else if (const auto* read = dynamic_cast<const ast::NullCondMemberExpr*>(call.callee.get()))
+        target = read->target.get();
+    return target && ctx_.exprType(*target) &&
+                   !dynamic_cast<const sema::TypeSymbol*>(ctx_.exprSymbol(*target))
+               ? target
+               : nullptr;
+}
+
+// Is `element` of a type that `suppliesElement` can look for?
+static bool isElementReference(const sema::TypeRef* element) {
+    return isDeclaredObject(element) || common::isBorrowBearingBuiltinClassRef(element);
+}
+
+MethodOwnership::ElementOrigin MethodOwnership::returnedElementOrigin(
+    const ast::CallExpr& call, const sema::TypeRef* element, ElementSuppliers& suppliers) {
+    // What a function value has captured, its type does not say.
+    if (!isElementReference(element) || isFunctionValueCall(call)) return ElementOrigin::Undecided;
+    const auto supplies = [&](const sema::TypeRef* type, bool exact = false) {
+        std::vector<const sema::TypeSymbol*> within;
+        return suppliesElement(type, element, within, exact);
+    };
+    ElementSuppliers found;
+    bool decided = true;
+    bool any = false;
+    const std::function<void(const ast::Expr&, const sema::TypeRef*)> add =
+        [&](const ast::Expr& argument, const sema::TypeRef* formal) {
+            const ast::Expr& value = *peelTopCastBang(&argument);
+            const sema::TypeRef* const own = ctx_.exprType(value);
+            const sema::TypeRef* const type =
+                own && own->kind != sema::TypeRef::Kind::Error ? own : formal;
+            if (isNullSourceExpr(value)) {
+                any |= formal && supplies(formal) != Supplies::No;
+                return;
+            }
+            const Supplies here = supplies(type, dynamic_cast<const ast::NewExpr*>(&value));
+            if (here == Supplies::No) return;
+            any = true;
+            // A move-only value is moved into the call (§15.3).
+            const char* kind = nullptr;
+            if (here == Supplies::Maybe || common::isMoveOnlyValueType(type, ctx_, kind)) {
+                decided = false;
+                return;
+            }
+            // A literal and a value that is built in place hold what is written there.
+            if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(&value)) {
+                if (isElementItself(type, element) ||
+                    (isNamedWithoutDeclaration(type) && isOwningTypeNameHead(type->headName())))
+                    decided = false;
+                for (const auto* part : {&literal->keys, &literal->elements})
+                    for (const auto& held : *part)
+                        if (held) add(*held, nullptr);
+                return;
+            }
+            const auto* const made = dynamic_cast<const ast::NewExpr*>(&value);
+            const auto* const choice = dynamic_cast<const ast::CallExpr*>(&value);
+            const bool isRecord = made && type->declaration &&
+                                  type->declaration->kind == ast::TypeDeclKind::Record;
+            if (isRecord || (choice && dynamic_cast<const sema::ChoiceCaseSymbol*>(
+                                           ctx_.exprSymbol(*choice->callee)))) {
+                for (const ast::CallArgument& part : isRecord ? made->args : choice->args)
+                    if (part.value) add(*part.value, nullptr);
+                return;
+            }
+            if (!holdsElements(type) || isElementItself(type, element)) {
+                if (lendsTemporary(value)) decided = false;
+                found.values.push_back(&value);
+                return;
+            }
+            for (const sema::TypeRef* inner : type->genericArgs)
+                if (supplies(inner) != Supplies::No)
+                    decided &= walkElementOrigin(value, inner, found) == ElementOrigin::Elsewhere;
+        };
+    const auto addArms = [&](const ast::Expr& argument, const sema::TypeRef* formal) {
+        forEachValueArm(*peelTopCastBang(&argument),
+                        [&](const ast::Expr& arm) { add(arm, formal); });
+    };
+    if (const ast::Expr* const receiver = calledOn(call)) addArms(*receiver, nullptr);
+    if (callsOnImplicitThis(call, ctx_)) {
+        sema::TypeRef self;
+        self.kind = sema::TypeRef::Kind::Named;
+        self.declaration =
+            static_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee))->parent;
+        if (!self.declaration || supplies(&self) != Supplies::No)
+            return ElementOrigin::Undecided;
+    }
+    const ast::MethodDecl* const method = common::calleeMethodDecl(call, ctx_);
+    const CalleeFormals formals = calleeOrChainFormals(call.callee.get(), call.args);
+    if (!formals.valid()) return ElementOrigin::Undecided;
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const ast::CallArgument& argument = call.args[i];
+        if (!argument.value) continue;
+        const std::size_t at = boundParamIndex(call.args, i, formals);
+        const std::string_view modifier = formals.modifier(at);
+        // What the call takes or writes is not lent.
+        if (modifier.find("owned") != std::string_view::npos || modifier == "out") continue;
+        const ast::Type* const written =
+            method && at < method->params.size() ? method->params[at].type.get() : nullptr;
+        const sema::TypeRef* const formal =
+            written           ? ctx_.resolvedType(*written)
+            : formals.methSym ? sema::formalParamResolvedType(*formals.methSym, at)
+                              : nullptr;
+        // A bare type parameter does not say what it is given.
+        if (modifier != "ref" && !(formal && formal->isResolvedTypeParam()))
+            addArms(*argument.value, formal);
+        else if (supplies(ctx_.exprType(*argument.value)) != Supplies::No)
+            decided = false;
+    }
+    if (!any || !decided) return ElementOrigin::Undecided;
+    suppliers.call = true;
+    suppliers.unnamed |= found.unnamed;
+    suppliers.values.insert(suppliers.values.end(), found.values.begin(), found.values.end());
+    return ElementOrigin::Elsewhere;
+}
+
+MethodOwnership::ElementOrigin MethodOwnership::madeElementOrigin(const ast::Expr& made,
+                                                                  const sema::TypeRef* element,
+                                                                  ElementSuppliers& suppliers) {
+    const auto below = [&](const ast::Expr& e) {
+        ElementOrigin origin = ElementOrigin::Elsewhere;
+        forEachValueArm(*peelTopCastBang(&e), [&](const ast::Expr& arm) {
+            origin = std::max(origin,
+                              madeElementOrigin(*peelTopCastBang(&arm), element, suppliers));
+        });
+        return origin;
+    };
+    const auto elsewhere = [&] {
+        suppliers.values.push_back(&made);
+        return ElementOrigin::Elsewhere;
+    };
+    // An argument of the standard library's that can put an element in what it makes.
+    const auto addPart = [&](const ast::Expr& argument) {
+        const ast::Expr& value = *peelTopCastBang(&argument);
+        const sema::TypeRef* const type = ctx_.exprType(value);
+        if (!canSupply(value, element)) return false;
+        if (isElementItself(type, element))
+            suppliers.values.push_back(&value);
+        else if (!holdsElements(type) ||
+                 walkElementOrigin(value, element, suppliers) != ElementOrigin::Elsewhere)
+            suppliers.unnamed = true;
+        return true;
+    };
+    // What a read takes out of something that no call made is a supplier itself.
+    const auto outOf = [&](const ast::Expr& target) {
+        ElementSuppliers inner;
+        ElementOrigin origin = ElementOrigin::Elsewhere;
+        forEachValueArm(*peelTopCastBang(&target), [&](const ast::Expr& arm) {
+            origin = std::max(origin, madeElementOrigin(*peelTopCastBang(&arm), element, inner));
+        });
+        suppliers.call |= inner.call;
+        suppliers.copied |= inner.copied;
+        suppliers.built |= inner.built;
+        suppliers.unnamed |= inner.unnamed;
+        if (!inner.call) inner.values = {&made};
+        suppliers.values.insert(suppliers.values.end(), inner.values.begin(), inner.values.end());
+        return origin;
+    };
+    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(&made))
+        return outOf(*index->target);
+    // The `Keys` and `Values` views, and the halves of an entry.
+    if (const auto* view = dynamic_cast<const ast::MemberAccessExpr*>(&made)) {
+        const sema::TypeRef* const target = view->target ? ctx_.exprType(*view->target) : nullptr;
+        return target && target->kind == sema::TypeRef::Kind::Named && !target->declaration
+                   ? outOf(*view->target)
+                   : elsewhere();
+    }
+    if (const auto* copy = dynamic_cast<const ast::NewExpr*>(&made)) {
+        ElementOrigin origin = ElementOrigin::Elsewhere;
+        const sema::TypeRef* const type = ctx_.exprType(made);
+        if (type && !type->declaration)
+            for (const ast::CallArgument& argument : copy->args) {
+                if (!argument.value) continue;
+                if (common::isBorrowBearingBuiltinClassRef(ctx_.exprType(*argument.value)))
+                    origin = std::max(origin, below(*argument.value));
+                else if (addPart(*argument.value))
+                    suppliers.built = true;
+            }
+        suppliers.copied = true;
+        return origin;
+    }
+    const auto* const wait = dynamic_cast<const ast::UnaryExpr*>(&made);
+    const bool awaited = wait && wait->op == "await" && wait->operand;
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(
+        awaited ? peelTopCastBang(wait->operand.get()) : &made);
+    if (!call) {
+        // What an operator of the program returns can hold what its operands do.
+        const bool isOperator = (dynamic_cast<const ast::BinaryExpr*>(&made) ||
+                                 dynamic_cast<const ast::UnaryExpr*>(&made)) &&
+                                canSupply(made, element);
+        return isOperator ? ElementOrigin::Undecided : elsewhere();
+    }
+    if (!isProgramCall(*call)) {
+        const ast::Expr* const receiver = calledOn(*call);
+        if (!receiver) return elsewhere();
+        suppliers.copied = true;
+        for (const ast::CallArgument& argument : call->args)
+            if (argument.value) addPart(*argument.value);
+        return below(*receiver);
+    }
+    // Open (§41.1): whether the elements have the arguments as sources through a task too.
+    if (awaited) return ElementOrigin::Undecided;
+    if (producerState(*call) == OwnershipState::Owned && !isDeferredActivationCallResult(*call))
+        return returnedElementOrigin(*call, element, suppliers);
+    // A frame carries the sources of both (§39.4), and one that is lent has them (§36.5).
+    if (const ast::Expr* const receiver = calledOn(*call)) {
+        if (readOfElement(element).reference && !isThisOrBase(*receiver) &&
+            lendsTemporary(*receiver))
+            return ElementOrigin::Temporary;
+        suppliers.values.push_back(receiver);
+    }
+    // Of a collection it can only be an element, where it is an object of a program's class.
+    const bool object = element && element->declaration &&
+                        element->declaration->kind == ast::TypeDeclKind::Class;
+    const auto lends = [&](const ast::Expr& argument) {
+        const sema::TypeRef* const given = ctx_.exprType(argument);
+        const auto* const literal = dynamic_cast<const ast::CollectionLiteralExpr*>(&argument);
+        if (object && literal && !literal->isDict)
+            return std::any_of(literal->elements.begin(), literal->elements.end(),
+                               [&](const auto& held) { return held && lendsTemporary(*held); });
+        if (object && !literal && common::isBorrowBearingBuiltinClassRef(given) &&
+            given->genericArgs.size() == 1) {
+            ElementSuppliers ignored;
+            return walkElementOrigin(argument, given->genericArgs[0], ignored) ==
+                   ElementOrigin::Temporary;
+        }
+        return lendsTemporary(argument);
+    };
+    // What an `owned` parameter takes is not lent.
+    const CalleeFormals formals = calleeOrChainFormals(call->callee.get(), call->args);
+    for (std::size_t i = 0; i < call->args.size(); ++i) {
+        const ast::CallArgument& argument = call->args[i];
+        if (!argument.value || !argument.modifier.empty() ||
+            (formals.valid() &&
+             !formals.modifier(boundParamIndex(call->args, i, formals)).empty()))
+            continue;
+        if (lends(*argument.value)) return ElementOrigin::Temporary;
+        suppliers.values.push_back(argument.value.get());
+    }
+    return ElementOrigin::Elsewhere;
+}
+
+bool MethodOwnership::elementSuppliers(const ast::Expr& read,
+                                       std::vector<const ast::Expr*>& values,
+                                       bool ofCopies) {
+    const ast::Expr& value = *peelTopCastBang(&read);
+    const ast::Expr* const collection = readElementSource(value);
+    ElementSuppliers found;
+    if (!collection ||
+        elementOrigin(*collection, ctx_.exprType(value), &found) == ElementOrigin::Temporary ||
+        !found.call || (found.copied && !ofCopies))
+        return false;
+    values = std::move(found.values);
+    return true;
+}
+
+std::vector<sema::Symbol*> MethodOwnership::supplierSources(
+    const std::vector<const ast::Expr*>& suppliers) {
+    std::vector<sema::Symbol*> sources;
+    for (const ast::Expr* supplier : suppliers) {
+        const std::vector<sema::Symbol*> lent = borrowSourcesForExpr(*supplier).all;
+        sources.insert(sources.end(), lent.begin(), lent.end());
+        if (!lent.empty()) continue;
+        // A query is a source itself, as where an element is read from it. A record, a
+        // choice and an inline array are, or carry what they were built from.
+        std::vector<const sema::Symbol*> roots;
+        const ast::Expr* const value = peelTopCastBang(supplier);
+        if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(value))
+            roots.push_back(ctx_.exprSymbol(*name));
+        else if (!holdsElements(ctx_.exprType(*value)))
+            collectRecordBorrowRoots(*value, /*self=*/nullptr, roots);
+        for (const sema::Symbol* root : roots) {
+            auto* const local = const_cast<sema::Symbol*>(root);
+            if (!local) continue;
+            sema::Symbol* const source =
+                isEscapeBoundLocal(local) ? local
+                                          : carriedSource(*local, value->span.begin.offset);
+            if (source) sources.push_back(source);
+        }
+    }
+    return sources;
+}
+
+bool MethodOwnership::nameSuppliedSources(const ast::Expr& supplier,
+                                          const sema::TypeRef* element,
+                                          const sema::Symbol* holder,
+                                          std::vector<LocalOwnership::HeldBorrow>& out) {
+    const sema::TypeRef* const type = ctx_.exprType(supplier);
+    if (isElementItself(type, element)) return nameHeldSources(supplier, holder, out);
+    // A borrowing collection's elements are owned elsewhere (§36.4).
+    if (holdsElements(type)) {
+        const ast::Expr* const owner = ownerOfElements(supplier);
+        return owner && isElementItself(type->genericArgs.back(), element) &&
+               nameReadSources(*owner, holder, out);
+    }
+    return holdsElementDirectly(type, element) && nameHeldSources(supplier, holder, out);
+}
+
+bool MethodOwnership::holdsElementDirectly(const sema::TypeRef* type,
+                                           const sema::TypeRef* element) {
+    if (!type || type->kind != sema::TypeRef::Kind::Named || !type->declaration) return false;
+    bool directly = true;
+    forEachPartType(*type->declaration, ctx_, [&](const sema::TypeRef* part) {
+        std::vector<const sema::TypeSymbol*> within;
+        directly &= isElementItself(part, element) ||
+                    suppliesElement(part, element, within) == Supplies::No;
+    });
+    return directly;
+}
+
+bool MethodOwnership::supplierIsNamed(const ast::Expr& supplier, const sema::TypeRef* element,
+                                      bool& isLocal) {
+    const ast::Expr& value = *peelTopCastBang(&supplier);
+    const sema::TypeRef* const type = ctx_.exprType(value);
+    if (!canSupply(value, element)) return true;
+    // A dispose of an object that a record, a choice or an entry holds is followed only
+    // where it is a part of it.
+    const bool isValue =
+        type && (type->kind == sema::TypeRef::Kind::InlineArray ||
+                 (type->kind == sema::TypeRef::Kind::Named &&
+                  (type->declaration ? type->declaration->kind == ast::TypeDeclKind::Record ||
+                                           type->declaration->kind == ast::TypeDeclKind::Choice
+                                     : type->headName() == "DictionaryEntry")));
+    if (isValue && !holdsElementDirectly(type, element)) return false;
+    return startsFromNames(value, element, isLocal) &&
+           (!isLocal || !supplierSources({&supplier}).empty());
+}
+
+bool MethodOwnership::canSupply(const ast::Expr& value, const sema::TypeRef* element) {
+    const sema::TypeRef* const type = ctx_.exprType(value);
+    std::vector<const sema::TypeSymbol*> within;
+    if (isNullSourceExpr(value) ||
+        (type && type->kind == sema::TypeRef::Kind::Primitive && !isObject(type)))
+        return false;
+    return !isElementReference(element) ||
+           suppliesElement(type, element, within,
+                           dynamic_cast<const ast::NewExpr*>(&value)) != Supplies::No;
+}
+
+bool MethodOwnership::startsFromNames(const ast::Expr& e, const sema::TypeRef* element,
+                                      bool& isLocal) {
+    const ast::Expr& value = *peelTopCastBang(&e);
+    if (isThisOrBase(value)) return true;
+    const auto from = [&](const ast::Expr* target) {
+        // A member of a type is static.
+        return target && (dynamic_cast<const sema::TypeSymbol*>(ctx_.exprSymbol(*target)) ||
+                          startsFromNames(*target, element, isLocal));
+    };
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(&value)) {
+        sema::Symbol* const symbol = ctx_.exprSymbol(*name);
+        if (!symbol) return false;
+        const sema::TypeRef* const type = ctx_.exprType(value);
+        // What a function value has captured, its type does not say.
+        if (type && type->kind == sema::TypeRef::Kind::Function) return false;
+        if (dynamic_cast<const sema::LocalSymbol*>(symbol) ||
+            dynamic_cast<const sema::ParameterSymbol*>(symbol))
+            isLocal |= isEscapeBoundLocal(symbol) ||
+                       carriedSource(*symbol, value.span.begin.offset);
+        return true;
+    }
+    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(&value))
+        return from(index->target.get());
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(&value))
+        return from(member->target.get());
+    if (const auto* member = dynamic_cast<const ast::NullCondMemberExpr*>(&value))
+        return from(member->target.get());
+    if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(&value))
+        return std::all_of(literal->elements.begin(), literal->elements.end(),
+                           [&](const auto& held) {
+                               return held && (!canSupply(*peelTopCastBang(held.get()), element) ||
+                                               startsFromNames(*held, element, isLocal));
+                           });
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(&value);
+    if (!call || isFunctionValueCall(*call)) return false;
+    const ast::Expr* const receiver = calledOn(*call);
+    return (!receiver || startsFromNames(*receiver, element, isLocal)) &&
+           std::all_of(call->args.begin(), call->args.end(),
+                       [&](const ast::CallArgument& argument) {
+                           return argument.value &&
+                                  (!canSupply(*peelTopCastBang(argument.value.get()), element) ||
+                                   startsFromNames(*argument.value, element, isLocal));
+                       });
+}
+
+bool MethodOwnership::isProgramCall(const ast::CallExpr& call) const {
+    return common::calleeMethodDecl(call, ctx_) || isFunctionValueCall(call) ||
+           dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+}
+
+bool MethodOwnership::readsFromTemporary(const ast::Expr& e, ElementRead read) {
     bool found = false;
     forEachValueArm(*peelTopCastBang(&e), [&](const ast::Expr& arm) {
-        found = found || armReadsFromTemporary(*peelTopCastBang(&arm), node, throughElement);
+        found = found || armReadsFromTemporary(*peelTopCastBang(&arm), read);
     });
     return found;
 }
 
-bool MethodOwnership::armReadsFromTemporary(const ast::Expr& value, bool node,
-                                            bool throughElement) {
-    const auto from = [&](const ast::Expr& source, bool element) {
-        return readsFromTemporary(source, node, throughElement || element);
-    };
+bool MethodOwnership::armReadsFromTemporary(const ast::Expr& value, ElementRead read) {
+    using Through = ElementRead::Through;
     const sema::TypeRef* const type = ctx_.exprType(value);
-    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(&value)) {
-        const sema::TypeRef* const target = ctx_.exprType(*read->target);
-        return target && !target->declaration &&
-               from(*read->target, !isRangeSlice(*read));
+    const auto from = [&](const ast::Expr& source, bool element) {
+        ElementRead inner = read;
+        if (element && read.through == Through::Nothing)
+            inner.through = !common::isBorrowBearingBuiltinClassRef(type) ? Through::Other
+                            : isOwningCollectionNameHead(type->headName())
+                                ? Through::Owning
+                                : Through::Borrowing;
+        return readsFromTemporary(source, inner);
+    };
+    // What a field, a member or a call lends is checked against the object that it is
+    // reached from, and so is a copy of its elements.
+    const auto lent = [&] { return read.reference && lendsTemporary(value); };
+    if (const auto* index = dynamic_cast<const ast::IndexExpr*>(&value)) {
+        const sema::TypeRef* const target = ctx_.exprType(*index->target);
+        if (!target) return false;
+        return target->declaration ? lent() : from(*index->target, !isRangeSlice(*index));
     }
     // The `Keys` and `Values` views, and the halves of an entry.
-    if (const auto* read = dynamic_cast<const ast::MemberAccessExpr*>(&value)) {
+    if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(&value)) {
         const sema::TypeRef* const target =
-            read->target ? ctx_.exprType(*read->target) : nullptr;
-        const std::string_view name = read->member;
-        if (!target || target->kind != sema::TypeRef::Kind::Named || target->declaration)
-            return false;
+            member->target ? ctx_.exprType(*member->target) : nullptr;
+        const std::string_view name = member->member;
+        if (!target || target->kind != sema::TypeRef::Kind::Named) return false;
+        if (target->declaration) return lent();
         // The keys of an owning dictionary are borrows.
-        return (name == "Values" && from(*read->target, false)) ||
-               ((name == "Keys" || name == "Key" || name == "Value") &&
-                from(*read->target, true));
+        if (name == "Keys" && read.through == Through::Nothing)
+            read.through = Through::Other;
+        return ((name == "Values" || name == "Keys") && from(*member->target, false)) ||
+               ((name == "Key" || name == "Value") && from(*member->target, true));
     }
     // What a constructor of the standard library copies keeps its sources; that of a
     // user's collection class may store a literal.
     if (const auto* made = dynamic_cast<const ast::NewExpr*>(&value)) {
         if (!type || type->kind != sema::TypeRef::Kind::Named) return false;
-        if (type->declaration) return node && !throughElement;
+        if (type->declaration) return read.node && read.through == Through::Nothing;
         return !isOwningCollectionNameHead(type->headName()) &&
                std::any_of(made->args.begin(), made->args.end(),
                            [&](const ast::CallArgument& argument) {
@@ -33267,9 +33859,9 @@ bool MethodOwnership::armReadsFromTemporary(const ast::Expr& value, bool node,
         unary && unary->operand) {
         if (unary->op == "await")
             return isUnboundProducerExpr(*peelTopCastBang(unary->operand.get())) &&
-                   isOwnedSourceOf(type, node, throughElement);
+                   isOwnedSourceOf(type, read);
         if (unary->op == "move")
-            return isOwnedSourceOf(ctx_.exprType(*unary->operand), node, throughElement);
+            return isOwnedSourceOf(ctx_.exprType(*unary->operand), read);
     }
     const auto* const call = dynamic_cast<const ast::CallExpr*>(&value);
     if (!call) return false;
@@ -33302,26 +33894,24 @@ bool MethodOwnership::armReadsFromTemporary(const ast::Expr& value, bool node,
         if (isElementReadMember(name)) return from(*receiver, true);
     }
     // Any other call of the standard library copies, or makes what it returns.
-    const bool called =
-        common::calleeMethodDecl(*call, ctx_) || isFunctionValueCall(*call) ||
-        dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee));
-    return (called || !receiver) && producerState(value) == OwnershipState::Owned &&
-           !isDeferredActivationCallResult(value) &&
-           isOwnedSourceOf(type, node, throughElement);
+    const bool called = isProgramCall(*call);
+    if (!called && receiver) return false;
+    if (producerState(value) != OwnershipState::Owned) return called && lent();
+    return !isDeferredActivationCallResult(value) && isOwnedSourceOf(type, read);
 }
 
-bool MethodOwnership::isOwnedSourceOf(const sema::TypeRef* collection, bool node,
-                                      bool throughElement) {
+bool MethodOwnership::isOwnedSourceOf(const sema::TypeRef* collection, ElementRead read) {
+    using Through = ElementRead::Through;
     if (!collection || collection->kind != sema::TypeRef::Kind::Named) return false;
     if (collection->declaration)
-        return node && !throughElement &&
+        return read.node && read.through == Through::Nothing &&
                collection->declaration->kind == ast::TypeDeclKind::Class;
-    if (!isOwningCollectionNameHead(collection->headName())) return node;
-    // An owning collection owns its elements, whatever their class; a dictionary, the
-    // values.
-    return !throughElement &&
-           (node || (!collection->genericArgs.empty() &&
-                     isBorrowableType(collection->genericArgs.back())));
+    if (!isOwningCollectionNameHead(collection->headName())) return read.node;
+    // An owning collection owns its elements, whatever their class. A borrowing one that
+    // it holds is read as a temporary of its own, "because it ends with that temporary".
+    return read.through == Through::Borrowing ? read.node
+                                              : read.through != Through::Other &&
+                                                    (read.node || read.reference);
 }
 
 // Does `value`, a slice or the call of a member of the standard library, copy elements
@@ -33431,42 +34021,28 @@ const char* MethodOwnership::armHoldsTemporaryCollection(const ast::Expr& e,
     return nullptr;
 }
 
-const ast::Expr* MethodOwnership::copiedElementSource(const ast::Expr& e) const {
-    const sema::TypeRef* const type = ctx_.exprType(e);
-    if (!isBorrowBearingRecordOrSpan(type) && !isBorrowBearingChoiceHere(type))
-        return nullptr;
+const ast::Expr* MethodOwnership::readElementSource(const ast::Expr& e) const {
+    if (common::producesFreshOwnedValue(e, ctx_)) return nullptr;
     const ast::Expr* collection = nullptr;
     if (const auto* read = dynamic_cast<const ast::IndexExpr*>(&e))
         collection = isRangeSlice(*read) ? nullptr : read->target.get();
-    else if (const ast::Expr* receiver = builtinMemberReceiver(e);
-             receiver && isElementReadMember(static_cast<const ast::MemberAccessExpr*>(
-                                                 static_cast<const ast::CallExpr&>(e)
-                                                     .callee.get())
-                                                 ->member))
-        collection = receiver;
+    else if (const auto* call = dynamic_cast<const ast::CallExpr*>(&e);
+             call && !common::calleeMethodDecl(*call, ctx_)) {
+        const ast::Expr* const callee = call->callee.get();
+        if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+            collection = isElementReadMember(member->member) ? member->target.get() : nullptr;
+        else if (const auto* read = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+            collection = isElementReadMember(read->member) ? read->target.get() : nullptr;
+    }
     const sema::TypeRef* const owner = collection ? ctx_.exprType(*collection) : nullptr;
     const bool ofStandardLibrary =
         owner && owner->kind == sema::TypeRef::Kind::Named && !owner->declaration;
     return ofStandardLibrary ? peelTopCastBang(collection) : nullptr;
 }
 
-static bool isThisOrBase(const ast::Expr& e) {
-    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&e);
-    return name && (name->name == "this" || name->name == "base");
-}
-
-// Does `call` name an instance method without a receiver? Its receiver is `this`.
-static bool callsOnImplicitThis(const ast::CallExpr& call, const sema::SemaContext& ctx) {
-    if (!dynamic_cast<const ast::IdentifierExpr*>(call.callee.get())) return false;
-    const auto* const method =
-        dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*call.callee));
-    return method && std::find(method->modifiers.begin(), method->modifiers.end(),
-                               "static") == method->modifiers.end();
-}
-
 const ast::Expr& MethodOwnership::lendingReceiver(const ast::Expr& e) {
     const ast::Expr* value = &e;
-    while (!copiedElementSource(*value)) {
+    while (!readElementSource(*value)) {
         const ast::Expr* target = memberReadOf(*value);
         if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
             if (isFunctionValueCall(*call) || common::producesFreshOwnedValue(*call, ctx_))
