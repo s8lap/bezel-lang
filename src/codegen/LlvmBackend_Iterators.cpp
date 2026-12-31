@@ -180,6 +180,11 @@ bool Emitter::forInBuiltinEnumeratorNeedsFrameSlot(const ast::ForStmt& fs) {
     // The repair is not to close the four gaps — that produces a fifth
     // divergence later. Both sites now ask ONE function, so "the mirror has
     // drifted" is no longer a state the compiler can be in.
+    const sema::TypeRef* source =
+        fs.iterable ? ctx_.exprType(*fs.iterable) : nullptr;
+    if (source &&
+        (iGroupingElemTypeRef(source) || isLazyEnumerableType(source)))
+        return true;  // `lowerLazyLinqFor`
     BuiltinForInSource k = classifyBuiltinForInSource(fs);
     return k.inFamily && !k.isArrayBacked;
 }

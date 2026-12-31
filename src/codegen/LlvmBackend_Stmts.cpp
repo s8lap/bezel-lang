@@ -16592,29 +16592,49 @@ bool Emitter::lowerLazyLinqFor(const ast::ForStmt& fs) {
     // Store the enumerator in a slot; iterate via its vtable.
     // Lazy enumerator vtable: [0]=td, [1]=Dispose, [2]=MoveNext(->i32),
     // [3]=Current(->void* element-bytes pointer).
-    auto* enumSlot = entryAlloca(ptrTy());
+    auto* enumSlot = allocCleanupSlot();
     builder_.CreateStore(lazy, enumSlot);
+    // A bound query is spent by its enumeration (§29.11), so the loop takes the
+    // frame from the local. The slot of an `IGrouping` source is the grouping,
+    // not the enumerator made above.
+    if (!igroupingElem)
+        if (llvm::AllocaInst* boundSlot = localSlot(*fs.iterable)) {
+            llvm::Type* ety = nullptr;
+            llvm::Value* addr = boxedStorage(boundSlot, ety);
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
+        }
+    // Per §29.2 the loop disposes its enumerator on every way out.
+    disposeStack_.emplace_back();
+    {
+        Disposal d{enumSlot, nullptr};
+        d.iterEnumDispose = true;
+        disposeStack_.back().push_back(d);
+    }
+    bool enumHasFrameField = false;
+    if (smStateStruct_ && smSelf_) {
+        auto field = smLocalFields_.find(fs.iterable.get());
+        if (field != smLocalFields_.end()) {
+            smAllocaToField_[enumSlot] = field->second;
+            smIterEnumFrameSlot_[enumSlot] = field->second;
+            enumHasFrameField = true;
+        }
+    }
 
     auto* moveNextTy = llvm::FunctionType::get(i32(), {ptrTy()}, false);
     auto* currentTy  = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
 
     auto* varSlot = entryAlloca(elemTy);
     locals_[&fs] = varSlot;
+    if (enumHasFrameField)
+        registerForLoopSpillSlots(fs, {varSlot});
+    else
+        registerForLoopSpillSlots(fs, {enumSlot, varSlot});
 
     auto* condBB = llvm::BasicBlock::Create(llvm_, "lz.cond", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "lz.body", currentFn_);
     auto* endBB  = llvm::BasicBlock::Create(llvm_, "lz.end",  currentFn_);
-    // contBB: join point for the normal loop-exit path (endBB → contBB).
-    // Code after the for-in continues here.
-    auto* contBB = llvm::BasicBlock::Create(llvm_, "lz.cont", currentFn_);
-
-    // #1226 / §29.11: a bound lazy LINQ var is single-consumption (affine).
-    // After the first for-loop the slot is nulled (see endBB).  On a second
-    // for-loop over the same bound variable the slot holds null; detect this
-    // and throw InvalidOperationException — a silent-empty second iteration
-    // (the prior #1218 behaviour) is unsound: it masks the programming error
-    // without a useful signal.  A fresh inline lazy (iterable is a call
-    // expression, not a named local) can never be null here.
+    // #1226 / §29.11: a query that is already spent leaves null in its local, and
+    // a second enumeration throws.
     llvm::Value* lazyIsNull = builder_.CreateICmpEQ(
         lazy, llvm::ConstantPointerNull::get(ptrTy()), "lz.isnull");
     emitGuardThrow(lazyIsNull, "InvalidOperationException");
@@ -16627,6 +16647,7 @@ bool Emitter::lowerLazyLinqFor(const ast::ForStmt& fs) {
     llvm::Value* mnSlot = builder_.CreateGEP(ptrTy(), vtable, {builder_.getInt32(2)});
     llvm::Value* mnFn = builder_.CreateLoad(ptrTy(), mnSlot);
     llvm::Value* moved = builder_.CreateCall(moveNextTy, mnFn, {obj}, "lz.moved");
+    emitPendingCheck();  // the query's lambda may throw
     llvm::Value* movedB = builder_.CreateICmpNE(moved, builder_.getInt32(0));
     builder_.CreateCondBr(movedB, bodyBB, endBB);
 
@@ -16637,6 +16658,7 @@ bool Emitter::lowerLazyLinqFor(const ast::ForStmt& fs) {
     llvm::Value* curSlot = builder_.CreateGEP(ptrTy(), vtable2, {builder_.getInt32(3)});
     llvm::Value* curFn = builder_.CreateLoad(ptrTy(), curSlot);
     llvm::Value* curPtr = builder_.CreateCall(currentTy, curFn, {obj2}, "lz.curp");
+    emitPendingCheck();
     llvm::Value* curVal = builder_.CreateLoad(elemTy, curPtr, "lz.cur");
     builder_.CreateStore(curVal, varSlot);
 
@@ -16647,36 +16669,8 @@ bool Emitter::lowerLazyLinqFor(const ast::ForStmt& fs) {
         builder_.CreateBr(condBB);
 
     builder_.SetInsertPoint(endBB);
-    // Dispose the enumerator chain (vtable slot 1).
-    llvm::Value* dObj = builder_.CreateLoad(ptrTy(), enumSlot);
-    llvm::Value* dVt = builder_.CreateLoad(ptrTy(), dObj);
-    llvm::Value* dSlot = builder_.CreateGEP(ptrTy(), dVt, {builder_.getInt32(1)});
-    llvm::Value* dFn = builder_.CreateLoad(ptrTy(), dSlot);
-    auto* disposeTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
-                                              {ptrTy()}, false);
-    builder_.CreateCall(disposeTy, dFn, {dObj});
-    // #1218 / §5: null the bound variable's slot so a subsequent access —
-    // a second for-loop or a chained terminal — safely sees null (the null-guard
-    // above skips the loop body cleanly rather than dereferencing freed memory).
-    // Only fires when the iterable is a named local or parameter (IdentifierExpr);
-    // a fresh inline lazy (CallExpr / chained operator) has no owning slot to null.
-    // Per §29.11 pattern: localSlot handles both unboxed and cell-boxed variables.
-    //
-    // #755: NOT for an IGrouping source. The slot there holds the GROUPING
-    // pointer (typically the enclosing `for var g in xs.GroupBy(k)` loop
-    // variable), not the enumerator this loop consumed — the enumerator is the
-    // fresh borrowing wrapper built above and already disposed. Nulling the
-    // grouping slot would dangle `g.Key` / the outer loop's own disposal.
-    if (!igroupingElem) {
-        if (llvm::AllocaInst* boundSlot = localSlot(*fs.iterable)) {
-            llvm::Type* ety = nullptr;
-            llvm::Value* addr = boxedStorage(boundSlot, ety);
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
-        }
-    }
-    builder_.CreateBr(contBB);
-
-    builder_.SetInsertPoint(contBB);
+    emitDisposals(disposeStack_.back());
+    disposeStack_.pop_back();
     return true;
 }
 
