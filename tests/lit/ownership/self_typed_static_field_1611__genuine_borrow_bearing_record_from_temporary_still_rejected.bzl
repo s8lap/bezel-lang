@@ -13,5 +13,5 @@
 
 module M; record Bag(Items: Array<int>); class C public method Run() var b := new Bag([1, 2, 3]); end Run; end C;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: a borrow-bearing record may not be constructed from a temporary bound to its borrow-carrying field `Items` — the temporary's lifetime ends at this construction expression, so the record would immediately outlive that borrow's source (a dangling borrow); bind the source to a named local whose scope outlives the record and pass that
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: a borrow-bearing record may not be constructed from a temporary bound to its borrow-carrying field `Items` — the temporary is disposed at the end of the full expression, while the record's field keeps the borrow, wherever the construction stands (a dangling borrow, K8.4); bind the source to a named local whose scope outlives the record and pass that
 // CHECK-SAME: (§9.7 / §28.3 borrow-lifetime rule)

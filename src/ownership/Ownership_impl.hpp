@@ -1456,8 +1456,8 @@ public:
 
     // #1066 / §9.7 (v0.153) + §28.3: a borrow-bearing record may not be
     // constructed from a TEMPORARY bound to one of its borrow-carrying fields —
-    // the temporary's lifetime ends at the construction expression, so the record
-    // immediately outlives that borrow's source (a dangling borrow). Reject at
+    // the temporary is disposed at the end of the full expression, while a record's
+    // field announces that the borrow is kept (K8.4). Reject at
     // `new Record(...)` when the record is borrow-bearing and the argument that
     // BINDS a borrow-carrying field is a temporary (not a named place). Keeps
     // long-lived-borrow construction (`var xs := […]; new Bag(xs)`) legal.
@@ -1773,10 +1773,18 @@ public:
     void refuseHeldTemporaryArgument(const ast::Expr& argument);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
-    bool exprIsTemporary(const ast::Expr& e) const;
-    // The receiver that a chain of instance calls lends (§36.5), or `e` itself: a
-    // call that mints or returns `owned` lends nothing.
-    const ast::Expr& lendingReceiver(const ast::Expr& e) const;
+    bool exprIsTemporary(const ast::Expr& e);
+    // Is what lends `value` a temporary?
+    bool lenderIsTemporary(const ast::Expr& value);
+    // The object that a chain of instance calls and of field, property and element reads
+    // lends from (§36.4, §36.5), or `e` itself: a call that mints or returns `owned`
+    // lends nothing. `this` or `base`, or the callee name of a call without a receiver,
+    // stands for the caller's object.
+    const ast::Expr& lendingReceiver(const ast::Expr& e);
+    // The standard-library collection that `e` copies an element out of, where the
+    // element is a record or a choice that holds borrows, or null. Such an element
+    // borrows from its own sources, not from the collection (§9.7, §41.1).
+    const ast::Expr* copiedElementSource(const ast::Expr& e) const;
     bool rhsIsVacuousBorrowPin(const ast::Expr& e) const;
     bool rhsIsDisposableClassType(const sema::TypeRef* rt);
     // §28.9 (v0.237) trivial-dispose discharge-warning exemption (#2654):

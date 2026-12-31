@@ -33105,7 +33105,7 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
                         if (!source) return;
                         temporary |=
                             isReceiver
-                                ? exprIsTemporary(lendingReceiver(*peelTopCastBang(source)))
+                                ? lenderIsTemporary(*peelTopCastBang(source))
                                 : lendsTemporary(*source);
                     }))
                 return;
@@ -33121,16 +33121,33 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
             reference && own && own->kind != sema::TypeRef::Kind::Error &&
             !dynamic_cast<const ast::CollectionLiteralExpr*>(value) &&
             !isObject(own) && !sema::isLendingReferenceType(own);
-        // A value that holds borrows is copied, its borrows with it (§36.5). One that
-        // is built in place is asked at its own construction.
-        const ast::Expr& lender = lendingReceiver(*value);
-        const sema::TypeRef* lenderType = ctx_.exprType(lender);
-        const bool copied = isBorrowBearingRecordOrSpan(lenderType) ||
-                            isBorrowBearingChoiceHere(lenderType);
-        temporary |= !boxed && !copied && exprIsTemporary(lender) &&
-                     !isNullSourceExpr(*value);
+        temporary |= !boxed && !isNullSourceExpr(*value) && lenderIsTemporary(*value);
     });
     return temporary;
+}
+
+bool MethodOwnership::lenderIsTemporary(const ast::Expr& value) {
+    // A value that holds borrows is copied, its borrows with it (§36.5). One that
+    // is built in place is asked at its own construction.
+    const ast::Expr& lender = lendingReceiver(value);
+    const sema::TypeRef* type = ctx_.exprType(lender);
+    if (const ast::Expr* collection = copiedElementSource(lender)) {
+        // The element is judged by the borrows it carries. A call that made the
+        // collection may have put its arguments there.
+        while (const ast::Expr* const from = builtinMemberReceiver(*collection))
+            collection = from;
+        const auto* const made = dynamic_cast<const ast::CallExpr*>(collection);
+        return made && std::any_of(made->args.begin(), made->args.end(),
+                                   [&](const ast::CallArgument& argument) {
+                                       return argument.value && argument.modifier.empty() &&
+                                              lendsTemporary(*argument.value);
+                                   });
+    }
+    if (&lender != &value)
+        return !(type && type->kind == sema::TypeRef::Kind::InlineArray && !type->arrayOwned) &&
+               lendsTemporary(lender);
+    const bool copied = isBorrowBearingRecordOrSpan(type) || isBorrowBearingChoiceHere(type);
+    return !copied && exprIsTemporary(lender);
 }
 
 bool MethodOwnership::lendsTemporary(const ast::Expr& argument) {
@@ -33414,31 +33431,90 @@ const char* MethodOwnership::armHoldsTemporaryCollection(const ast::Expr& e,
     return nullptr;
 }
 
-const ast::Expr& MethodOwnership::lendingReceiver(const ast::Expr& e) const {
+const ast::Expr* MethodOwnership::copiedElementSource(const ast::Expr& e) const {
+    const sema::TypeRef* const type = ctx_.exprType(e);
+    if (!isBorrowBearingRecordOrSpan(type) && !isBorrowBearingChoiceHere(type))
+        return nullptr;
+    const ast::Expr* collection = nullptr;
+    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(&e))
+        collection = isRangeSlice(*read) ? nullptr : read->target.get();
+    else if (const ast::Expr* receiver = builtinMemberReceiver(e);
+             receiver && isElementReadMember(static_cast<const ast::MemberAccessExpr*>(
+                                                 static_cast<const ast::CallExpr&>(e)
+                                                     .callee.get())
+                                                 ->member))
+        collection = receiver;
+    const sema::TypeRef* const owner = collection ? ctx_.exprType(*collection) : nullptr;
+    const bool ofStandardLibrary =
+        owner && owner->kind == sema::TypeRef::Kind::Named && !owner->declaration;
+    return ofStandardLibrary ? peelTopCastBang(collection) : nullptr;
+}
+
+static bool isThisOrBase(const ast::Expr& e) {
+    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&e);
+    return name && (name->name == "this" || name->name == "base");
+}
+
+// Does `call` name an instance method without a receiver? Its receiver is `this`.
+static bool callsOnImplicitThis(const ast::CallExpr& call, const sema::SemaContext& ctx) {
+    if (!dynamic_cast<const ast::IdentifierExpr*>(call.callee.get())) return false;
+    const auto* const method =
+        dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*call.callee));
+    return method && std::find(method->modifiers.begin(), method->modifiers.end(),
+                               "static") == method->modifiers.end();
+}
+
+const ast::Expr& MethodOwnership::lendingReceiver(const ast::Expr& e) {
     const ast::Expr* value = &e;
-    while (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
-        const auto* member =
-            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-        if (!member || !member->target || isFunctionValueCall(*call) ||
-            common::producesFreshOwnedValue(*call, ctx_) ||
-            dynamic_cast<const sema::TypeSymbol*>(
-                ctx_.exprSymbol(*member->target)) ||
-            !ctx_.exprType(*member->target))
+    while (!copiedElementSource(*value)) {
+        const ast::Expr* target = memberReadOf(*value);
+        if (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+            if (isFunctionValueCall(*call) || common::producesFreshOwnedValue(*call, ctx_))
+                break;
+            if (const auto* member =
+                    dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get()))
+                target = member->target.get();
+            else if (const auto* conditional =
+                         dynamic_cast<const ast::NullCondMemberExpr*>(call->callee.get()))
+                target = conditional->target.get();
+            // A bare `T` result borrows from its arguments too (§36.5).
+            const ast::MethodDecl* const method = common::calleeMethodDecl(*call, ctx_);
+            if (value != &e && method &&
+                forEachBareReturnSource(*call, *method, [](const ast::Expr*, bool) {}))
+                break;
+            if (callsOnImplicitThis(*call, ctx_)) return *call->callee;
+        } else if (const auto* read = dynamic_cast<const ast::IndexExpr*>(value)) {
+            if (!isRangeSlice(*read)) target = read->target.get();
+        } else if (const auto* read =
+                       dynamic_cast<const ast::MemberAccessExpr*>(value);
+                   read && !target) {
+            // A property that the standard library declares carries no symbol.
+            if (sema::builtinPropertyRow(ctx_, *read)) target = read->target.get();
+        }
+        if (target && isThisOrBase(*target)) return *target;
+        if (!target || dynamic_cast<const sema::TypeSymbol*>(ctx_.exprSymbol(*target)) ||
+            !ctx_.exprType(*target))
             break;
-        value = peelTopCastBang(member->target.get());
+        value = peelTopCastBang(target);
     }
     return *value;
 }
 
 // #1066 / §9.7 (v0.153): a temporary (non-place) expression. See header.
-bool MethodOwnership::exprIsTemporary(const ast::Expr& e) const {
+bool MethodOwnership::exprIsTemporary(const ast::Expr& e) {
     // A "place" — a named local/parameter/field, a field/property access, or an
     // index slot — has storage that can outlive the construction. Anything else
     // (a literal, a `new`, a call result, an operator result) is a temporary
-    // whose lifetime ends at the enclosing expression.
+    // which is disposed at the end of the full expression.
     if (dynamic_cast<const ast::IdentifierExpr*>(&e)) return false;
     if (dynamic_cast<const ast::MemberAccessExpr*>(&e)) return false;
-    if (dynamic_cast<const ast::IndexExpr*>(&e)) return false;
+    if (dynamic_cast<const ast::NullCondMemberExpr*>(&e)) return false;
+    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(&e))
+        return isRangeSlice(*read);
+    // What an `await` gives belongs to the task (§30.5).
+    if (const auto* wait = dynamic_cast<const ast::UnaryExpr*>(&e);
+        wait && wait->op == "await" && wait->operand)
+        return exprIsTemporary(lendingReceiver(*peelTopCastBang(wait->operand.get())));
     return true;
 }
 
@@ -33495,19 +33571,18 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
             if (!common::isBuiltinSpanViewType(rt)) {
                 reportOnce(Severity::Error, ne.span.begin,
                        "a borrow-bearing record may not be constructed from a "
-                       "temporary — the temporary's lifetime ends at this "
-                       "construction expression, so the record would immediately "
-                       "outlive the source of its borrow; bind the value to a "
+                       "temporary — the temporary is disposed at the end of the full "
+                       "expression, while the record's field keeps the borrow (K8.4); "
+                       "bind the value to a "
                        "named local whose scope outlives the record (§9.7)");
                 return;
             }
             reportOnce(
                 Severity::Error, ne.span.begin,
                 std::string("a span may not be constructed from a temporary "
-                            "backing store — the temporary's lifetime ends at "
-                            "this construction expression, so the span would "
-                            "immediately outlive the source it views (a "
-                            "dangling borrow); bind the backing "
+                            "backing store — the temporary is disposed at the end "
+                            "of the full expression, while the span keeps the "
+                            "borrow (K8.4); bind the backing "
                             "Array / OwningBuffer to a named local whose scope "
                             "outlives the span and pass that, or use the "
                             "`AsSpan()` / `AsReadOnlySpan()` factory on it "
@@ -33582,9 +33657,9 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
             std::string("a borrow-bearing record may not be constructed from a "
                         "temporary bound to its borrow-carrying field `") +
             std::string(f->name) +
-            "` — the temporary's lifetime ends at this construction "
-            "expression, so the record would immediately outlive that borrow's "
-            "source (a dangling borrow); bind the source to a named local whose "
+            "` — the temporary is disposed at the end of the full expression, "
+            "while the record's field keeps the borrow, wherever the "
+            "construction stands (a dangling borrow, K8.4); bind the source to a named local whose "
             "scope outlives the record and pass that (§9.7 / §28.3 borrow-"
             "lifetime rule)");
         return;  // one diagnostic per construction is enough
@@ -33667,9 +33742,9 @@ void MethodOwnership::checkRecordWithFromTemporary(const ast::WithExpr& we) {
             std::string("a borrow-bearing record may not be constructed from a "
                         "temporary bound to its borrow-carrying field `") +
             std::string(f->name) +
-            "` via `with(...)` — the temporary's lifetime ends at this "
-            "`with(...)` expression, so the record would immediately outlive "
-            "that borrow's source (a dangling borrow); bind the source to a "
+            "` via `with(...)` — the temporary is disposed at the end of the "
+            "full expression, while the record's field keeps the borrow, wherever "
+            "the construction stands (a dangling borrow, K8.4); bind the source to a "
             "named local whose scope outlives the record and pass that "
             "(§9.7 / §28.3 borrow-lifetime rule, #4344)");
         return;  // one diagnostic per `with(...)` is enough
@@ -33739,9 +33814,9 @@ void MethodOwnership::checkChoiceCaseFromTemporary(
                 std::string(payload[pi].name) +
                 "` of case `" + std::string(ccs.caseDecl->name) +
                 "` — the argument to a plain class- or interface-typed payload "
-                "slot is a borrow, and the temporary's lifetime ends at this "
-                "construction expression, so the choice would immediately "
-                "outlive that borrow's source (a dangling borrow); bind the "
+                "slot is a borrow, and the temporary is disposed at the end of the "
+                "full expression, while the payload keeps the borrow, wherever the "
+                "construction stands (a dangling borrow, K8.4); bind the "
                 "source to a named local whose scope outlives the choice and "
                 "pass that (§35.3 / §9.7 no-temporary-source rule)");
         return;  // one diagnostic per construction is enough
