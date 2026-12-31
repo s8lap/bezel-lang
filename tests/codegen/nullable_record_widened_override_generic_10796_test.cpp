@@ -120,7 +120,7 @@ BEZEL_TEST(nullable_record_widened_override_generic_10796,
            issue_repro_generic_record_nullable_argument_12_1_14_1) {
     ranAndPrinted(runAotCheckedLenient(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -163,7 +163,7 @@ BEZEL_TEST(nullable_record_widened_override_generic_10796,
            present_and_absent_record_values_through_the_widened_override_12_1_7_2) {
     ranAndPrinted(runAotCheckedLenient(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -209,7 +209,7 @@ BEZEL_TEST(nullable_record_widened_override_generic_10796,
            three_level_chain_leaf_widening_runs_12_1_14_1) {
     ranAndPrinted(runAotCheckedLenient(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -251,7 +251,7 @@ BEZEL_TEST(nullable_record_widened_override_generic_10796,
            value_only_record_widened_override_is_leak_clean_12_1_14_1_28_9) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(N: int);
+public record R(N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";

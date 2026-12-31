@@ -75,7 +75,7 @@ BEZEL_TEST(minmax_transitive_icomparable_8139, non_generic_extending_interface) 
     BEZEL_EXPECT_EQ(
         out(std::string("module M; public interface IPtOrd: IComparable<Pt> "
                         "end IPtOrd; "
-                        "record Pt(x: int): IPtOrd public ") + kCmp +
+                        "public record Pt(x: int): IPtOrd public ") + kCmp +
             "end Pt; " + kMain),
         "1\n3\n");
 }

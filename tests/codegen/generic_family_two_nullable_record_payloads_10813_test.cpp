@@ -118,8 +118,8 @@ BEZEL_TEST(generic_family_two_nullable_record_payloads_10813,
            two_leaves_different_nullable_record_payloads_dispatch_12_1_14_1) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(Name: string, N: int);
-record S(Tag: string, K: int);
+public record R(Name: string, N: int);
+public record S(Tag: string, K: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -169,8 +169,8 @@ BEZEL_TEST(generic_family_two_nullable_record_payloads_10813,
            present_and_absent_values_through_each_leaf_own_carrier_12_1_7_2) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(Name: string, N: int);
-record S(Tag: string, K: int);
+public record R(Name: string, N: int);
+public record S(Tag: string, K: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -225,8 +225,8 @@ BEZEL_TEST(generic_family_two_nullable_record_payloads_10813,
            two_leaves_different_payloads_are_leak_clean_12_1_14_1_28_9) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(N: int);
-record S(K: int);
+public record R(N: int);
+public record S(K: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";

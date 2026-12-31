@@ -112,7 +112,7 @@ BEZEL_TEST(static_readonly_choice_case_call_init_4134,
            depth1_direct_reference_payload_rejected_spec_9_7_issue_4134) {
     const char* prog =
         "module M4134A; "
-        "class Widget4134A "
+        "public class Widget4134A "
         "  public method Render(): int return 42; end Render; "
         "end Widget4134A; "
         "public choice Choice4134A Has(H: Widget4134A), Empty(); end Choice4134A; "
@@ -220,7 +220,7 @@ BEZEL_TEST(static_readonly_choice_case_call_init_4134,
            record_enclosing_type_direct_reference_payload_rejected_spec_9_7_issue_4134) {
     const char* prog =
         "module M4134E; "
-        "class Widget4134E "
+        "public class Widget4134E "
         "  public method Render(): int return 42; end Render; "
         "end Widget4134E; "
         "public choice Choice4134E Has(H: Widget4134E), Empty(); end Choice4134E; "
@@ -265,7 +265,7 @@ BEZEL_TEST(static_readonly_choice_case_call_init_4134,
            nullable_reference_payload_null_source_accepted) {
     const char* prog =
         "module M4134G; "
-        "class Widget4134G "
+        "public class Widget4134G "
         "  public method Render(): int return 42; end Render; "
         "end Widget4134G; "
         "public choice Choice4134G Has(H: Widget4134G?), Empty(); end Choice4134G; "
@@ -327,7 +327,7 @@ BEZEL_TEST(static_readonly_choice_case_call_init_4134,
            non_case_call_initializer_accepted) {
     const char* prog =
         "module M4134J; "
-        "class Widget4134J "
+        "public class Widget4134J "
         "  public method Render(): int return 42; end Render; "
         "end Widget4134J; "
         "public choice Choice4134J Has(H: Widget4134J), Empty(); end Choice4134J; "
@@ -352,7 +352,7 @@ BEZEL_TEST(static_readonly_choice_case_call_init_4134,
            record_enclosing_type_null_source_accepted) {
     const char* prog =
         "module M4134K; "
-        "class Widget4134K "
+        "public class Widget4134K "
         "  public method Render(): int return 42; end Render; "
         "end Widget4134K; "
         "public choice Choice4134K Has(H: Widget4134K?), Empty(); end Choice4134K; "

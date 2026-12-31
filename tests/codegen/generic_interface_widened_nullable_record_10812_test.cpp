@@ -143,7 +143,7 @@ BEZEL_TEST(generic_interface_widened_nullable_record_10812,
            issue_repro_generic_interface_record_nullable_argument_11_2_12_1_14_1) {
     ranAndPrinted(runAotCheckedLenient(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public interface IHas<T>
   method M(x: T): string;
 end IHas;
@@ -194,7 +194,7 @@ BEZEL_TEST(generic_interface_widened_nullable_record_10812,
            present_and_absent_values_through_the_interface_and_the_class_11_2_7_2) {
     ranAndPrinted(runAotCheckedLenient(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public interface IHas<T>
   method M(x: T): string;
 end IHas;
@@ -254,7 +254,7 @@ BEZEL_TEST(generic_interface_widened_nullable_record_10812,
            generic_class_layout_through_the_interface_14_1_12_1) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(N: int);
+public record R(N: int);
 record Big(A: int, B: int, C: int);
 public interface IHas<T>
   method M(x: T): string;
@@ -294,7 +294,7 @@ BEZEL_TEST(generic_interface_widened_nullable_record_10812,
            value_only_record_through_the_interface_is_leak_clean_11_2_14_1_28_9) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(N: int);
+public record R(N: int);
 public interface IHas<T>
   method M(x: T): string;
 end IHas;

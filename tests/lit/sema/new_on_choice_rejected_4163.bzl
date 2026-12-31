@@ -10,7 +10,7 @@
 // silently accepted before this fix, with zero diagnostic.
 
 module M;
-class WidgetNCL public method Render(): int return 42; end Render; end WidgetNCL;
+public class WidgetNCL public method Render(): int return 42; end Render; end WidgetNCL;
 public choice ChoiceNCL Has(H: WidgetNCL), Empty(); end ChoiceNCL;
 class ProgramNCL public static method Main(): int var x := new ChoiceNCL(new WidgetNCL()); return 0; end Main; end ProgramNCL;
 

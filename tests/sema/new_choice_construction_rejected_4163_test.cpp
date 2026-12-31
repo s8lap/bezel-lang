@@ -85,7 +85,7 @@ BEZEL_TEST(sema_new_choice_construction_rejected_4163,
            new_choice_with_class_payload_rejected_spec_35_1) {
     auto r = runAot(
         "module M; "
-        "class WidgetNCL "
+        "public class WidgetNCL "
         "  public method Render(): int return 42; end Render; "
         "end WidgetNCL; "
         "public choice ChoiceNCL Has(H: WidgetNCL), Empty(); end ChoiceNCL; "
@@ -204,7 +204,7 @@ BEZEL_TEST(sema_new_choice_construction_rejected_4163,
            accept_qualified_case_call_with_payload_compiles_and_runs_spec_35_3) {
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
-        "class WidgetL "
+        "public class WidgetL "
         "  public method Render(): int return 42; end Render; "
         "end WidgetL; "
         "public choice ChoiceL Has(H: WidgetL), Empty(); end ChoiceL; "

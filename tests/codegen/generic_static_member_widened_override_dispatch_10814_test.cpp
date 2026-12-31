@@ -110,7 +110,7 @@ BEZEL_TEST(generic_static_member_widened_override_dispatch_10814,
            issue_repro_generic_static_member_explicit_instantiation_12_1_14_1) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";
@@ -152,7 +152,7 @@ BEZEL_TEST(generic_static_member_widened_override_dispatch_10814,
            two_hundred_calls_through_the_widened_override_are_leak_clean_12_1_14_1_28_9) {
     ranAndPrinted(runAotChecked(R"(
 module M;
-record R(Name: string, N: int);
+public record R(Name: string, N: int);
 public class VB<T>
   public constructor() end constructor;
   public virtual method M(x: T): string => "base";

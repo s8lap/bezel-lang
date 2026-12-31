@@ -490,6 +490,102 @@ bool reachCovers(VisReach visible, VisReach required) {
     return false;
 }
 
+// The EFFECTIVE reach of every type this module declares, by symbol (§11.6).
+using TypeReaches = std::unordered_map<const TypeSymbol*, VisReach>;
+
+TypeReaches effectiveTypeReaches(const ModuleSymbol& module) {
+    TypeReaches out;
+    std::function<void(const TypeSymbol*, VisReach)> visit =
+        [&](const TypeSymbol* t, VisReach enclosing) {
+            if (!t) return;
+            const VisReach reach = declReach(t->visibility, enclosing);
+            if (!out.emplace(t, reach).second) return;
+            for (Symbol* m : t->members)
+                if (auto* nt = dynamic_cast<NestedTypeSymbol*>(m))
+                    visit(nt->type, reach);
+        };
+    for (Symbol* child : module.children)
+        if (auto* t = dynamic_cast<TypeSymbol*>(child)) visit(t, VisReach::All);
+    return out;
+}
+
+// The reach of a type that a declaration of this module names. A type that is
+// not in `reaches` is a built-in or comes from an imported module, where only a
+// `public` type, or a `protected` nested one, can be named at all. A prelude
+// type is a built-in too, though it is spelled as a declaration.
+VisReach namedTypeReach(const TypeSymbol& decl, const TypeReaches& reaches) {
+    if (const auto it = reaches.find(&decl);
+        it != reaches.end() && !decl.isSynthesizedPrelude)
+        return it->second;
+    return decl.visibility == ast::Visibility::Protected ? VisReach::Derived
+                                                         : VisReach::All;
+}
+
+// The first type written anywhere in `t` (its head, its type arguments, the
+// slots of a function type, an inline array's element) that some code which can
+// see `required` cannot see (§13.7), or null. `t` is a resolved type, so an
+// alias is already the type it names (§27.8). A type parameter and a built-in
+// have no declaration, and a local type has no visibility (§21.10).
+const TypeSymbol* typeBelowReach(const TypeRef* t, VisReach required,
+                                 const TypeReaches& reaches) {
+    if (!t) return nullptr;
+    if (const TypeSymbol* d = t->declaration;
+        d && !d->isLocalType && !reachCovers(namedTypeReach(*d, reaches), required))
+        return d;
+    for (const TypeRef* a : t->genericArgs)
+        if (const TypeSymbol* d = typeBelowReach(a, required, reaches)) return d;
+    if (const TypeSymbol* d = typeBelowReach(t->arrayElement, required, reaches))
+        return d;
+    for (const TypeRef::FuncParam& p : t->funcParams)
+        if (const TypeSymbol* d = typeBelowReach(p.type, required, reaches))
+            return d;
+    return typeBelowReach(t->funcReturn, required, reaches);
+}
+
+// §13.7, v0.387 (ruling at #11613): what the declaration of `t` itself shows to
+// the code that can see it, beside the heads of its base list, which
+// `checkBaseVisibility` compares: the type arguments written in that list, the
+// types named in the type's own `where` clauses, and the payload fields of a
+// choice, which are as visible as the choice.
+void checkTypeHeaderVisibility(SemaContext& ctx, const TypeSymbol& t,
+                               VisReach reach, const TypeReaches& reaches) {
+    // SEAM-ACCESSOR: `t` is drawn from this module's own declaration tree by
+    // `checkBaseVisibility`'s walk, never an imported symbol (#3152).
+    const auto* td = dynamic_cast<const ast::TypeDecl*>(t.decl);
+    if (!td) return;
+    const auto report = [&](const TypeSymbol* below, SourceLocation at,
+                            const std::string& where) {
+        if (!below) return;
+        ctx.diagnostics().report(
+            Severity::Error, at,
+            "type `" + std::string(below->name) + "`, " + where +
+                ", is less visible than `" + std::string(t.name) +
+                "` — a type that a declaration names must be at least as "
+                "visible as the declaration (§13.7)");
+    };
+    for (const auto& base : td->baseTypes) {
+        const TypeRef* ref = base ? ctx.resolvedType(*base) : nullptr;
+        if (!ref) continue;
+        for (const TypeRef* arg : ref->genericArgs)
+            report(typeBelowReach(arg, reach, reaches), base->span.begin,
+                   "a type argument in the base list");
+    }
+    for (const ast::GenericConstraint& c : td->genericConstraints)
+        for (const ast::ConstraintItem& item : c.items)
+            if (item.typeArg)
+                report(typeBelowReach(ctx.resolvedType(*item.typeArg), reach,
+                                      reaches),
+                       item.typeArg->span.begin,
+                       "in the constraint on `" + std::string(c.typeParam) + "`");
+    for (const ast::ChoiceCase& c : td->choiceCases)
+        for (const ast::Param& p : c.payload)
+            if (p.type)
+                report(typeBelowReach(ctx.resolvedType(*p.type), reach, reaches),
+                       p.type->span.begin,
+                       "the type of payload field `" + std::string(p.name) +
+                           "` of case `" + std::string(c.name) + "`");
+}
+
 }  // namespace
 
 void Resolver::checkBaseVisibility() {
@@ -504,17 +600,19 @@ void Resolver::checkBaseVisibility() {
     // least as visible as the nested class, and §11.6's effective visibility
     // is what says how visible that class is.
     //
-    // The BASE's reach is its DECLARED visibility, read as the compiler has
-    // always read it (§13.7's third bullet names the base, not the base's
-    // enclosing context).
+    // Both sides are EFFECTIVE (§13.7, v0.387: "Both rules compare effective
+    // visibility"), so a `public` interface nested in an `internal` class is
+    // no base for a `public` type.
+    const TypeReaches reaches = effectiveTypeReaches(*ctx_.module());
     std::function<void(TypeSymbol*, VisReach)> visit =
         [&](TypeSymbol* t, VisReach enclosing) {
             if (!t) return;
             const VisReach classReach = declReach(t->visibility, enclosing);
+            checkTypeHeaderVisibility(ctx_, *t, classReach, reaches);
             for (TypeSymbol* b : t->baseTypes) {
-                if (!b) continue;  // built-in / unresolved — skip
-                const VisReach baseReach = declReach(b->visibility, VisReach::All);
-                if (reachCovers(baseReach, classReach)) continue;
+                if (!b || b->isLocalType) continue;  // unresolved — skip
+                if (reachCovers(namedTypeReach(*b, reaches), classReach))
+                    continue;
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
                     std::string("base type `") + std::string(b->name) +
