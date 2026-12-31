@@ -177,3 +177,68 @@ BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, argument_literal_is_kept_
                    "a freshly-produced owned value passed as an argument"),
         std::string());
 }
+
+// §15.4: "It is admitted where the collection is itself a temporary of the same full
+// expression". An object made from the literal ends there too where it is only read (K8.1),
+// and a `case` scrutinee ends with the construct (K8.3).
+BEZEL_TEST(borrow_of_a_temporary_in_a_collection_9434, literal_that_ends_with_an_object_spec_15_4) {
+    const auto over = [](const std::string& body) {
+        return program(body, "static method Same<T>(x: T): T => x; static method Lent<T>(ys: "
+                             "Array<T>): T => ys[0]; static method See(r: Reader): int => "
+                             "r.First();") +
+               R"(public class Reader(xs: Array<Item>)
+  private _x: Item := xs[0];
+  public method First(): int => _x.N;
+  public method Again(): owned Reader => new Reader([_x]);
+end Reader;
+public class Keeper
+  public owned R: Reader? := null;
+  public method Put(owned r: Reader): int R := r; return 1; end Put;
+end Keeper;
+public record Pair(It: Item, K: int);
+public class Holder(p: Pair) public K: int := p.K; end Holder;
+)";
+    };
+    const std::string made = "new Reader([Same<Item>(new Item())])";
+    const std::string lent = "case Lent<Item>([Same<Item>(new Item())]) of var a ";
+    BEZEL_EXPECT_EQ(
+        wrongRuns({{"constructor", over("Console.WriteLine(" + made + ".First());"), "7\n0\n"},
+                   {"object as an argument", over("Console.WriteLine(See(" + made + "));"),
+                    "7\n0\n"},
+                   {"object in an atom",
+                    over("Console.WriteLine((var r := " + made + "; r.First()));"), "7\n0\n"},
+                   // §17.15: "an ordinary named owned binding" within the atom.
+                   {"record over a name of the atom",
+                    over("Console.WriteLine((var z := new Item(); var h := new Holder(new Pair(z, "
+                         "3)); h.K));"),
+                    "3\n0\n"},
+                   {"`case` statement",
+                    over(lent + "when a.N > 1 => Console.WriteLine(a.N), _ => () end case;"),
+                    "7\n0\n"},
+                   {"`case` block",
+                    over("var s := 0; " + lent + "=> do var n := a.N; s := n; end end case; "
+                         "Console.WriteLine(s);"),
+                    "7\n0\n"}}),
+        std::string());
+    const std::string kept = "using var k := new Item(); var b := k; ";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"object bound",
+                     over("using var r := " + made + "; Console.WriteLine(r.First());")},
+                    {"object handed on",
+                     over("using var k := new Keeper(); k.Put(" + made + "); "
+                          "Console.WriteLine(k.R!.First());")},
+                    {"object handed on by an atom",
+                     over("using var k := new Keeper(); Console.WriteLine((var r := " + made +
+                          "; k.Put(move r))); Console.WriteLine(k.R!.First());")},
+                    {"object that made another",
+                     over("using var r := " + made + ".Again(); Console.WriteLine(r.First());")},
+                    {"binding kept",
+                     over(kept + lent + "=> b := a end case; Console.WriteLine(b.N);")},
+                    {"binding kept by a method",
+                     over(kept + lent + "=> b := a.Me() end case; Console.WriteLine(b.N);")},
+                    {"binding captured",
+                     over("var f: () -> string := lambda() => \"\"; " + lent +
+                          "=> f := lambda() => $\"{a.N}\" end case; Console.WriteLine(f());")}},
+                   "a freshly-produced owned value passed as an argument"),
+        std::string());
+}

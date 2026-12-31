@@ -4045,12 +4045,22 @@ private:
     // with the call's full expression, as a temporary their elements borrow from does.
     // per K8.4, #9434
     std::unordered_set<const ast::Expr*> callBoundedLiterals_;
-    void noteCallBoundedLiterals(const ast::CallExpr& call);
+    void noteCallBoundedLiterals(const ast::Expr& e, const std::vector<ast::CallArgument>& args);
+    // Whether argument `i` of the call or construction `e` goes to a parameter without a
+    // modifier.
+    bool isPlainArgument(const ast::Expr& e, std::size_t i) const;
     // The expressions whose value is only read on, down to a value that borrows nothing
     // or to the end of a statement: where the expression that yields that value begins,
     // the innermost one if there are several.
     std::unordered_map<const ast::Expr*, std::uint32_t> readInPlace_;
+    // Those of them that no object which outlives the read may have been given: that value
+    // is no object, and no `owned` parameter lies on the way.
+    std::unordered_set<const ast::Expr*> endsInPlace_;
+    bool readEndsInPlace_ = false;
     void noteReadInPlace(const ast::Expr& e);
+    void noteStmtReadInPlace(const ast::Stmt& s);
+    void noteCaseScrutineeReadInPlace(const ast::CaseStmt& s);
+    std::unordered_set<const ast::CaseStmt*> notedCases_;
     void markReadIn(const ast::Expr* e, std::uint32_t root);
     void markOperandsReadIn(const ast::Expr& e, std::uint32_t root);
     // A clause that later clauses and the body only read in place is read in place too.
