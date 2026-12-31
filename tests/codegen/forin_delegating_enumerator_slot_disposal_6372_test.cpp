@@ -120,7 +120,7 @@ const char* kRng =
 // The DELEGATING source. `_r` is an `owned` field, so the Rng's lifetime is
 // Bag's and the only thing the loop owns is what `GetEnumerator` minted.
 const char* kDelegatingBag =
-    "public class Bag "
+    "public class Bag: IEnumerable<int> "
     "  private owned _r: Rng; "
     "  public constructor() _r := new Rng(1, 3); end constructor; "
     "  public method GetEnumerator(): owned IEnumerator<int> "

@@ -161,7 +161,7 @@ const char* kTwoClass =
     "  public constructor(lo: int, hi: int) this.lo := lo; this.hi := hi; end constructor; "
     "  public method GetEnumerator(): IEnumerator<int> return new RngEnum(lo, hi); end GetEnumerator; "
     "end Rng; "
-    "public class Bag "
+    "public class Bag: IEnumerable<int> "
     "  private owned _r: Rng; "
     "  public constructor() _r := new Rng(1, 3); end constructor; "
     "  public method GetEnumerator(): owned IEnumerator<int> return _r.GetEnumerator(); end GetEnumerator; "

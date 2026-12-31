@@ -93,7 +93,7 @@ const char* kCounter =
 // is Bag's rather than the GetEnumerator method's — which keeps every row here
 // about the driver's typing alone, with no lifetime question mixed in.
 const char* kDelegatingBag =
-    "public class Bag "
+    "public class Bag: IEnumerable<int> "
     "  private owned _c: Counter := new Counter(); "
     "  public method GetEnumerator(): owned IEnumerator<int> "
     "    return _c.GetEnumerator(); "
@@ -180,7 +180,7 @@ BEZEL_TEST(codegen_user_class_forin_delegating_enumerator_6361,
         "end OtherEnum; ";
     JitResult r = checked(
         std::string("module M6361D; ") + kOther +
-        "public class Bag "
+        "public class Bag: IEnumerable<int> "
         "  private _a: Array<int>; "
         "  public constructor(a: Array<int>) _a := a; end constructor; "
         "  public method GetEnumerator(): owned IEnumerator<int> "
@@ -327,7 +327,7 @@ BEZEL_TEST(codegen_user_class_forin_delegating_enumerator_6361,
         "public class Derived3: Base3 "
         "  public constructor() end constructor; "
         "end Derived3; "
-        "public class Src3 "
+        "public class Src3: IEnumerable<int> "
         "  public method GetEnumerator(): IEnumerator<int> return new Derived3(); end GetEnumerator; "
         "end Src3; "
         "public class M "

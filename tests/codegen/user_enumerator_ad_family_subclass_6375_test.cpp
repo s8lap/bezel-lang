@@ -202,7 +202,7 @@ const char* kUnrelated =
 // enumerator, so the returned value is NOT an instance of any class this
 // module declares as its enumerator, and the `$ad` family is the correct one.
 const char* kDelegatingBag =
-    "public class Bag "
+    "public class Bag: IEnumerable<int> "
     "  private owned _c: Counter := new Counter(); "
     "  public method GetEnumerator(): owned IEnumerator<int> "
     "    return _c.GetEnumerator(); "
@@ -231,7 +231,7 @@ const char* kDelegatingBag =
 // more obvious thing to reach for and it would have made this row vacuous.
 std::string freshSubclassSource(const char* moduleName) {
     return std::string("module ") + moduleName + "; " + kSubclassPair +
-           "public class Src "
+           "public class Src: IEnumerable<int> "
            "  private owned _d: Derived := new Derived(); "
            "  public method GetEnumerator(): owned IEnumerator<int> "
            "    return _d.GetEnumerator(); "
@@ -294,7 +294,7 @@ BEZEL_TEST(codegen_user_enumerator_ad_family_subclass_6375,
            subclass_enumerator_manual_driver_yields_all_elements_spec_29_11) {
     JitResult r = checked(
         "module M6375B; " + std::string(kSubclassPair) +
-        "public class Src "
+        "public class Src: IEnumerable<int> "
         "  private owned _d: Derived := new Derived(); "
         "  public method GetEnumerator(): owned IEnumerator<int> "
         "    return _d.GetEnumerator(); "

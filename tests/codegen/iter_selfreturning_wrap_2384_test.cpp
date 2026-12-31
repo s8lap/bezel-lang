@@ -354,10 +354,8 @@ BEZEL_TEST(iter_selfreturning_wrap_2384,
 // question the same way (fix #10718's principle), and a class that lists a
 // built-in head it does not conform to is refused at its own declaration.
 //
-// The IDIOM is not lost: a class that lists only `IEnumerator<int>` (no
-// built-in head it fails to conform to) still returns `this` from
-// `GetEnumerator()`, and the `for`-in over it still works — the row below
-// pins the refusal of the HEAD-LISTING spelling only.
+// Leaving the interface out of the list does not keep the idiom: a `for` takes
+// only a type that implements `IEnumerable<T>` (§29.1, v0.387; #11626).
 //
 // MEASURED on the base: this program COMPILES and runs (exit 12). With the
 // declaration-side match it is REFUSED at the declaration, with the

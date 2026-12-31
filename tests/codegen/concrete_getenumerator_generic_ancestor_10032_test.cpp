@@ -36,6 +36,12 @@
 //            (`runAotChecked`): a `string` element is a REFERENCE, so the
 //            erased template's i32 placeholder is not even the right width.
 
+//
+// §29.1, v0.387 (#11626): a `for` takes only a source that implements
+// `IEnumerable<T>`, and §11.2 makes `GetEnumerator` return exactly
+// `IEnumerator<T>` there, so `Src` declares both. `owned Mid` stood there
+// before; no `for` can reach that form any more.
+
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
@@ -126,8 +132,8 @@ end AbsG;
 public class Mid: AbsG<)BZL" + elemType + R"BZL(>
   public constructor(t: )BZL" + elemType + R"BZL() base(t); end constructor;
 end Mid;
-public class Src
-  public method GetEnumerator(): owned Mid
+public class Src: IEnumerable<)BZL" + elemType + R"BZL(>
+  public method GetEnumerator(): owned IEnumerator<)BZL" + elemType + R"BZL(>
     return new Mid()BZL" + value + R"BZL();
   end GetEnumerator;
 end Src;

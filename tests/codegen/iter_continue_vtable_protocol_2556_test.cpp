@@ -77,7 +77,7 @@ const char* kUserClass =
     "  public method MoveNext(): bool cur:=cur+1; return cur<=hi; end MoveNext; "
     "  public property Current: int get => cur; end Current; "
     "end IntRangeEnum; "
-    "class IntRange "
+    "class IntRange: IEnumerable<int> "
     "  protected lo: int; protected hi: int; "
     "  public constructor(lo: int, hi: int) this.lo:=lo; this.hi:=hi; end constructor; "
     "  public method GetEnumerator(): IEnumerator<int> return new IntRangeEnum(lo, hi); end GetEnumerator; "

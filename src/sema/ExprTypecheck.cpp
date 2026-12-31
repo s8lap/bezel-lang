@@ -37429,56 +37429,20 @@ void ExprTC::checkStaticReadonlyForwardRefImpl(
     walk(init);
 }
 
-// §21.4 / §29: does a locally-declared user type (or any type in its base
-// closure) support synchronous `for`-in iteration — i.e. expose a
-// `GetEnumerator` method (the §29 `IEnumerable<T>` contract) or derive from a
-// builtin `IEnumerable`/collection-family interface? Cycle-guarded BFS over the
-// base closure.
-static bool userTypeSupportsForIn(const TypeSymbol* root) {
-    // The §29 iteration / §4 collection interface family — every builtin whose
-    // element chain terminates at IEnumerable<T>. A base named from this set
-    // makes the deriving type for-in iterable.
-    auto isEnumerableFamily = [](std::string_view n) {
-        return n == "IEnumerable" || n == "IEnumerator" ||
-               n == "IOwningEnumerable" || n == "IOwningEnumerator" ||
-               n == "IReadOnlyCollection" || n == "IReadOnlyList" ||
-               n == "IList" || n == "ICollection" ||
-               n == "IOwningList" || n == "IOwningCollection" ||
-               n == "IGrouping";
-    };
-    std::vector<const TypeSymbol*> queue = {root};
-    std::unordered_set<const TypeSymbol*> seen = {root};
-    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
-        const TypeSymbol* t = queue[qi];
-        if (!t) continue;
-        // §29: a concrete type implementing IEnumerable<T> always declares
-        // GetEnumerator (the interface is abstract), so a member scan across the
-        // base closure is authoritative for such types.
-        for (auto* m : t->members)
-            if (auto* ms = dynamic_cast<const MethodSymbol*>(m))
-                if (ms->name == "GetEnumerator") return true;
-        // A builtin IEnumerable-family base carries declaration==null and is
-        // therefore dropped from `baseTypes`/`baseTypeRefs` (TypeResolution only
-        // records bases with a resolved TypeSymbol). Recover it from
-        // `nonSymbolBaseRefs` — this is what makes an interface that merely
-        // EXTENDS IEnumerable<T> (declaring no GetEnumerator of its own) count
-        // as iterable.
-        //
-        // fix #3139 (§21.4 / §2.5, family F1 of #3152): this read the SYNTACTIC
-        // base list on the `ast::TypeDecl`, which an imported type does not
-        // have, so the recovery was local-only. The symbol-side list carries it
-        // on both sides. (The caller's own `ty->declaration->decl` guard means
-        // an imported source is still left to the codegen for-shape handlers
-        // rather than diagnosed here; see the note there.)
-        for (const TypeRef* bt : nonSymbolBaseRefsOf(t))
-            if (bt && bt->kind == TypeRef::Kind::Named &&
-                isEnumerableFamily(bt->headName()))
-                return true;
-        // Recurse into user (declaration-bearing) base types.
-        for (auto* bt : t->baseTypes)
-            if (bt && seen.insert(bt).second) queue.push_back(bt);
-    }
-    return false;
+// §29.1, §29.2, v0.387: is the user type known not to implement `IEnumerable<T>`
+// or `IOwningEnumerable<T>`? The protocol is the interface, listed by the type,
+// by a base or by an interface that extends it (`IReadOnlyList<T>`). A
+// `GetEnumerator` method of a type that lists none does not make it a source of a
+// `for`. An unread declaration on the way leaves the question open.
+static bool isKnownNonEnumerable(SemaContext& ctx, const TypeRef* type) {
+    const DeclaredSupertypes::Closure closure =
+        DeclaredSupertypes(ctx).closureOf(type);
+    for (const TypeRef* up : closure.types)
+        if (up->kind == TypeRef::Kind::Named &&
+            !(up->declaration && isUserDeclaredTypeSym(up->declaration)) &&
+            common::isSyncIterFormatEnumerableHead(namedTypeSimpleName(up)))
+            return false;
+    return closure.complete || !closure.unlisted.empty();
 }
 
 // §30.7 / §29.13: the ASYNC-ITERABLE heads — the heads an `await for`
@@ -37504,7 +37468,7 @@ static bool isAsyncIterableHead(std::string_view n) {
 // closure) support ASYNC `await for` iteration — i.e. expose the §30.7
 // protocol's `GetAsyncEnumerator(token)` method, or derive from a builtin
 // `IAsyncEnumerable<T>` / `IOwningAsyncEnumerable<T>` interface? Cycle-guarded
-// BFS over the base closure — the exact ASYNC twin of `userTypeSupportsForIn`
+// BFS over the base closure — the ASYNC counterpart of `isKnownNonEnumerable`
 // above, which asks the synchronous question for the synchronous `for`.
 static bool userTypeSupportsAwaitForIn(const TypeSymbol* root) {
     std::vector<const TypeSymbol*> queue = {root};
@@ -37521,9 +37485,8 @@ static bool userTypeSupportsAwaitForIn(const TypeSymbol* root) {
         // A builtin async-enumerable base carries declaration==null and is
         // therefore dropped from `baseTypes` (TypeResolution only records
         // bases with a resolved TypeSymbol). Recover it from
-        // `nonSymbolBaseRefsOf` — the same recovery `userTypeSupportsForIn`
-        // above does for the synchronous family, and what makes an interface
-        // that merely EXTENDS IAsyncEnumerable<T> count as async-iterable.
+        // `nonSymbolBaseRefsOf`: this is what makes an interface that merely
+        // EXTENDS IAsyncEnumerable<T> count as async-iterable.
         for (const TypeRef* bt : nonSymbolBaseRefsOf(t))
             if (bt && bt->kind == TypeRef::Kind::Named &&
                 isAsyncIterableHead(bt->headName()))
@@ -42764,7 +42727,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         if (fs->withExpr) visitExpr(*fs->withExpr);
         // §21.4 / §29 (#1775): a synchronous `for var x in <source>` requires an
         // ITERABLE source — a value whose type implements `IEnumerable<T>`
-        // (exposes `GetEnumerator`, §29), an inline array (`[N]T`, §15.1.2), a
+        // (§29.1), an inline array (`[N]T`, §15.1.2), a
         // string (§4.6), or a `Range<T>`. A non-iterable source (a bare
         // `int`/`bool`/`char`, or a plain class/record/enum that does not
         // implement `IEnumerable<T>`) otherwise slips past the type checker and
@@ -42773,13 +42736,11 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         //
         // Conservative — only DEFINITE non-iterables are reported:
         //   • a non-`string` primitive is never iterable;
-        //   • a LOCALLY-declared user type (`declaration->decl != null`) whose
-        //     base closure has neither `GetEnumerator` nor an IEnumerable-family
-        //     base is not iterable.
+        //   • a user type, local or imported, whose base closure does not list
+        //     `IEnumerable<T>` or `IOwningEnumerable<T>` is not iterable.
         // Everything else is left to the existing element-inference and codegen
         // for-shape handlers: builtin collections/interfaces and `Range<T>`
-        // (synthetic `builtinClassSym` declarations carry `decl==null`),
-        // imported types, the lazy-LINQ marker TypeRef, range/collection
+        // (synthetic `builtinClassSym` declarations), the lazy-LINQ marker TypeRef, range/collection
         // literals (handled by AST shape below), and any source whose type did
         // not resolve. `await for` (§30.7) iterates an async source through a
         // separate path, so it is excluded here.
@@ -42788,13 +42749,14 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             !dynamic_cast<const ast::CollectionLiteralExpr*>(
                 fs->iterable.get())) {
             bool nonIterable = false;
+            std::string_view notImplementing;  // the user type, per §29.1
             if (const TypeRef* ty = ctx_.exprType(*fs->iterable)) {
                 if (ty->kind == TypeRef::Kind::Primitive) {
                     // §4.6: a string iterates its chars; every other primitive
                     // (int, bool, char, float, …) is not iterable.
                     nonIterable = ty->primitive != PrimitiveType::String;
                 } else if (ty->kind == TypeRef::Kind::Named &&
-                           ty->declaration && ty->declaration->decl) {
+                           isUserDeclaredTypeSym(ty->declaration)) {
                     // Restrict the reject to genuinely USER-authored types. Some
                     // builtins carry a SYNTHESIZED `decl` (via
                     // builtinInterfaceSym): `IReadOnlySpan<T>` — which IS
@@ -42812,18 +42774,26 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         tn == "ISteppable" || tn == "IParsable" ||
                         tn == "IComparable" || tn == "IEquatable" ||
                         tn == "IEqualityComparer";
-                    if (!builtin && !userTypeSupportsForIn(ty->declaration))
+                    if (!builtin &&
+                        isKnownNonEnumerable(ctx_, ty)) {
                         nonIterable = true;
+                        notImplementing = tn;
+                    }
                 }
-                // InlineArray → iterable; Named builtins / imported types → left
-                // to the existing paths.
+                // InlineArray → iterable; Named builtins → left to the existing paths.
             }
             if (nonIterable) {
-                ctx_.diagnostics().report(
-                    Severity::Error, fs->span.begin,
+                std::string message =
                     "`for` requires an iterable source: a type implementing "
                     "`IEnumerable<T>`, an inline array, a string, or a "
-                    "`Range<T>` (\xC2\xA7""21.4); this source is not iterable");
+                    "`Range<T>` (\xC2\xA7""21.4); this source is not iterable";
+                if (!notImplementing.empty())
+                    message += ": `" + std::string(notImplementing) +
+                               "` does not implement `IEnumerable<T>`, and a "
+                               "`GetEnumerator` method alone does not make it a "
+                               "source (\xC2\xA7""29.1)";
+                ctx_.diagnostics().report(Severity::Error, fs->span.begin,
+                                          message);
             }
         }
         // §30.7 / §29.13: an `await for` iterates an ASYNC source — a value

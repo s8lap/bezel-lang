@@ -180,7 +180,7 @@ std::string libEnumerator(const std::string& module) {
 // structural scan guessed. `body` names the field type.
 std::string depSrc(const std::string& module, const std::string& fieldType) {
     return libEnumerator(module) +
-        "public class Src "
+        "public class Src: IEnumerable<int> "
         "  private owned _d: " + fieldType + " := new " + fieldType + "(); "
         "  public method GetEnumerator(): owned IEnumerator<int> "
         "    return _d.GetEnumerator(); "
@@ -418,13 +418,13 @@ BEZEL_TEST(codegen_imported_enumerator_wrapper_family_6379,
     std::vector<ModuleSource> mods;
     mods.push_back({dep,
                     libEnumerator(dep) +
-                        "public class Inner "
+                        "public class Inner: IEnumerable<int> "
                         "  private owned _c: Base := new Base(); "
                         "  public method GetEnumerator(): owned IEnumerator<int> "
                         "    return _c.GetEnumerator(); "
                         "  end GetEnumerator; "
                         "end Inner; "
-                        "public class Outer "
+                        "public class Outer: IEnumerable<int> "
                         "  private owned _i: Inner := new Inner(); "
                         "  public method GetEnumerator(): owned IEnumerator<int> "
                         "    return _i.GetEnumerator(); "

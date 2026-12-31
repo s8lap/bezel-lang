@@ -261,7 +261,7 @@ BEZEL_TEST(codegen_forin_selfenumerator_subclass_double_free_6376,
         "  public method MoveNext(): bool cur := cur + 1; return cur <= hi; end MoveNext; "
         "  public property Current: int get => cur; end Current; "
         "end RangeEnum; "
-        "public class RangeBase "
+        "public class RangeBase: IEnumerable<int> "
         "  protected _lo: int; protected _hi: int; "
         "  public constructor(lo: int, hi: int) this._lo := lo; this._hi := hi; end constructor; "
         "  public method GetEnumerator(): owned IEnumerator<int> return new RangeEnum(_lo, _hi); end GetEnumerator; "
