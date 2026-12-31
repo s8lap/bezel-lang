@@ -42,22 +42,20 @@ static const char* kCountingEnum = R"(
     public constructor() end constructor;
     destructor end destructor;
   end EnumDisposed;
-  class CountingEnum
+  class CountingEnum: IEnumerator<int>
     private cur: int; private limit: int;
     public constructor(limit: int) this.cur := 0; this.limit := limit; end constructor;
     public method MoveNext(): bool cur := cur + 1; return cur <= limit; end MoveNext;
     public property Current: int get => cur; end Current;
     destructor EnumDisposed.n := EnumDisposed.n + 1; end destructor;
   end CountingEnum;
-  class CountingRange
+  class CountingRange: IEnumerable<int>
     private limit: int;
     public constructor(limit: int) this.limit := limit; end constructor;
-    // §28.3 announcement table row 4 (v0.307): a duck-typed `GetEnumerator`
-    // returning a plain CONCRETE class (not the `IEnumerator<T>` interface)
-    // is outside the mint-announcing family and is an ordinary instance
-    // return — `owned` here changes nothing this test exercises (the
-    // disposal-count assertions below), it only legalizes the declaration.
-    public method GetEnumerator(): owned CountingEnum return new CountingEnum(limit); end GetEnumerator;
+    // §29.1 (#11626): a `for` takes only a source that implements
+    // `IEnumerable<T>`, and §11.2 makes `GetEnumerator` return exactly
+    // `IEnumerator<T>` there. That return announces the transfer (§36.5).
+    public method GetEnumerator(): IEnumerator<int> return new CountingEnum(limit); end GetEnumerator;
     destructor end destructor;
   end CountingRange;
 )";
@@ -69,7 +67,7 @@ static const char* kCountingEnum = R"(
 // After fix:  enumerator disposed at endBB → EnumDisposed.n == 1.
 BEZEL_TEST(user_ienumerable_dispose_972, normal_exhaustion_disposes_enumerator) {
     BEZEL_EXPECT_EQ(run(
-        std::string("module M;") + kCountingEnum +
+        std::string("module M; import System.Collections.Generic; ") + kCountingEnum +
         "class C public static method Main(): int "
         "  using var r := new CountingRange(3); "
         "  for var x in r do end; "
@@ -82,7 +80,7 @@ BEZEL_TEST(user_ienumerable_dispose_972, normal_exhaustion_disposes_enumerator) 
 // Should also be disposed exactly once.
 BEZEL_TEST(user_ienumerable_dispose_972, break_disposes_enumerator) {
     BEZEL_EXPECT_EQ(run(
-        std::string("module M;") + kCountingEnum +
+        std::string("module M; import System.Collections.Generic; ") + kCountingEnum +
         "class C public static method Main(): int "
         "  using var r := new CountingRange(100); "
         "  for var x in r do "
@@ -102,7 +100,7 @@ BEZEL_TEST(user_ienumerable_dispose_972, break_disposes_enumerator) {
 // accumulate beyond 2 (each creates and disposes one enumerator).
 BEZEL_TEST(user_ienumerable_dispose_972, two_sequential_loops_each_dispose_once) {
     BEZEL_EXPECT_EQ(run(
-        std::string("module M;") + kCountingEnum +
+        std::string("module M; import System.Collections.Generic; ") + kCountingEnum +
         "class C public static method Main(): int "
         "  using var r1 := new CountingRange(2); "
         "  for var x in r1 do end; "
