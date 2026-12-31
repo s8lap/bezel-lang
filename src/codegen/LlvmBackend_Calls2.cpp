@@ -14608,6 +14608,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // also covers the EXCEPTION edge: the queue registers an
             // unwind-only disposal, so a callee that raises discharges the
             // temporary during unwinding (§28.3's *Exception-path discharge*).
+            // §37.6, §38.4 (v0.387): what `move` took out of a field is lent here as
+            // at a direct call, whatever its type.
+            if (pi < rt->funcParams.size() && rt->funcParams[pi].modifier.empty() &&
+                isTakenField(a.value.get(), ctx_))
+                registerImportedBorrowedFreshClassTempArg(
+                    *a.value, v, /*conditionallyReached=*/true);
             if (v && v->getType()->isPointerTy() &&
                 isFreshOwnedClassProducer(a.value.get()) &&
                 pi < rt->funcParams.size() &&
@@ -38504,7 +38510,8 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     if (disposeStack_.empty() || !v || !v->getType()->isPointerTy() ||
         llvm::isa<llvm::ConstantPointerNull>(v))
         return;
-    const ast::Expr* av = &argExpr;
+    // §37.6: `Look((move h.F)!)` lends the value `move h.F` produces.
+    const ast::Expr* av = peelForInSourceBang(&argExpr);
     bool freshTemp = false;
     if (dynamic_cast<const ast::NewExpr*>(av)) {
         freshTemp = true;
@@ -38520,6 +38527,7 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     }
     if (!freshTemp) return;
     const sema::TypeRef* at = ctx_.exprType(*av);
+    if (isTakenField(av, ctx_)) at = resolveTypeParamRef(at);  // §14.1
     // fix #6336 / §28.3 *Unbound owned temporaries* + *A callee that stores a
     // plain argument*, §31.4 (v0.338): the class test must also admit the §31.4
     // BUILT-IN EXCEPTION classes. They carry NO user TypeSymbol
@@ -38550,9 +38558,14 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     // `dynamicDispose` vtable read below away from a plain C struct.
     if (!at || at->kind != sema::TypeRef::Kind::Named)
         return;
+    const bool takenBuiltin =
+        isTakenField(av, ctx_) && (hasCollectionOrSharedRelease(at) ||
+                             vtablelessBuiltinReleaseIsKnown(builtinTypeName(at)));
     if (!((at->declaration &&
-           at->declaration->kind == ast::TypeDeclKind::Class) ||
-          isBuiltinExceptionTypeRef(at)))
+           (at->declaration->kind == ast::TypeDeclKind::Class ||
+            (isTakenField(av, ctx_) &&
+             at->declaration->kind == ast::TypeDeclKind::Interface))) ||
+          isBuiltinExceptionHead(at) || takenBuiltin))
         return;
     // fix #6336 / §7.5 (v0.338): `conditionallyReached` is the `?.` caller's
     // shape. §7.5 puts the whole argument-evaluation loop inside the non-null
@@ -38596,6 +38609,10 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     // s + await b.TakeA(new A.Item())`, or a later awaited argument) reads the
     // slot on the RESUMED invocation, so it must live in the frame.
     if (smStateStruct_) keepSlotInFrame(tslot);
+    if (takenBuiltin) {
+        disposeStack_.back().push_back(buildCollectionTempDisposal(tslot, at));
+        return;
+    }
     Disposal d{tslot, nullptr};
     d.dynamicDispose = true;
     disposeStack_.back().push_back(d);

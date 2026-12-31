@@ -446,3 +446,90 @@ BEZEL_TEST(owned_field_take, spec_37_5_one_of_two_owned_parameters_is_returned) 
                      "  end Pick2;\n"),
                 "150 0\n");
 }
+
+// ---- a taken value that is lent to a plain parameter is a temporary
+
+BEZEL_TEST(owned_field_take, spec_37_6_taken_value_is_lent_to_a_plain_parameter) {
+    expectClean(take("    p.F := new Q(2); var n := Look((move p.F)!);\n"
+                     "    p.F := new Q(3); n := n + Look((move p.F)!);\n"
+                     "    using var h := new Bx<Array<int>>([1, 2, 3]);\n"
+                     "    n := n + Count((move h.V)!);\n"
+                     "    if p.F <> null or h.V <> null then return 100; end;\n"
+                     "    return n;\n",
+                     "  static method Look(q: Q): int => q.N;\n"
+                     "  static method Count(a: Array<int>): int => a.Count;\n"),
+                "400 0\n");
+}
+
+// The destructor of `Dt` lends its own fields by their bare names, and gives away
+// a field of another object.
+BEZEL_TEST(owned_field_take, spec_38_4_destructor_lends_a_field) {
+    expectClean(take("    p.F := new Q(2);\n"
+                     "    do using var d := new Dt(p); end do;\n"
+                     "    return (if p.F = null then Program.Seen else 100);\n",
+                     "  public static Seen: int := 0;\n"
+                     "  public static method Len(b: StringBuilder): int => b.Length;\n"
+                     "  public static method Look(q: Q): int => q.N;\n"
+                     "  public static method Take(owned q: Q): int return q.N; end Take;\n"
+                     "  public class Dt\n"
+                     "    public owned B: StringBuilder? := new StringBuilder(\"abc\");\n"
+                     "    public owned F: Q? := new Q(4);\n"
+                     "    private _o: R;\n"
+                     "    public constructor(o: R) _o := o; end constructor;\n"
+                     "    destructor\n"
+                     "      var n := Program.Len((move B)!) + Program.Look((move F)!);\n"
+                     "      n := n + Program.Take((move _o.F)!);\n"
+                     "      Program.Seen := (if B = null and F = null then n else 100);\n"
+                     "    end destructor;\n"
+                     "  end Dt;\n"),
+                "450 0\n");
+}
+
+BEZEL_TEST(owned_field_take, spec_37_6_taken_value_is_lent_to_a_function_value) {
+    expectClean(take("    p.F := new Q(2); p.E := new ArgumentException(\"abc\");\n"
+                     "    using var b := new Bx<StringBuilder>(new StringBuilder(\"d\"));\n"
+                     "    var f: (Q) -> int := lambda(q) => q.N;\n"
+                     "    var g: (StringBuilder) -> int := lambda(q) => q.Length;\n"
+                     "    var n := f((move p.F)!) + g((move b.V)!) + Text((move p.E)!);\n"
+                     "    return (if p.E = null and b.V = null then n else 100);\n",
+                     "  static method Text(e: Exception): int => e.Message.Length;\n"),
+                "300 0\n");
+}
+
+// ---- a field of an imported class
+
+// The type of an imported member carries its name without a syntax node.
+BEZEL_TEST(owned_field_take, spec_38_4_field_of_an_imported_class) {
+    std::vector<bezel::test::ModuleSource> mods;
+    mods.push_back({"Lib",
+        "module Lib;\n"
+        "import System;\n"
+        "import System.Collections.Generic;\n"
+        "public class H\n"
+        "  public owned L: IList<int>? := new Array<int>();\n"
+        "  public owned B: StringBuilder? := new StringBuilder(\"ab\");\n"
+        "  public owned C: EventSource<int>? := new EventSource<int>();\n"
+        "  public owned E: Exception? := new Exception(\"abc\");\n"
+        "  public static method Text(e: Exception): int => e.Message.Length;\n"
+        "end H;\n"});
+    mods.push_back({"Main",
+        "module Main;\n"
+        "import System;\n"
+        "import System.Collections.Generic;\n"
+        "import Lib;\n"
+        "public class Program\n"
+        "  static method Go(h: Lib.H): int\n"
+        "    using var l := move h.L; var b := (move h.B)!; using var c := move h.C;\n"
+        "    var n := b.Length + Lib.H.Text((move h.E)!);\n"
+        "    return (if h.L = null and h.B = null and h.C = null and h.E = null\n"
+        "      then n else 100);\n"
+        "  end Go;\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<50 do using var h := new Lib.H(); t := t + Go(h); end;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n"});
+    expectClean(bezel::test::runAotModulesChecked(std::move(mods), "Main"), "250\n");
+}

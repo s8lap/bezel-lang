@@ -21353,11 +21353,17 @@ llvm::AllocaInst* Emitter::registerFreshOwnedClassArgTemp(
     // and stays excluded, which is what keeps the word-0-as-vtable read away
     // from a plain C struct.
     const sema::TypeRef* at = ctx_.exprType(*argExpr);
+    // §14.1: in the body of an instantiation, a taken `T?` field has the argument's
+    // type.
+    if (isTakenField(argExpr, ctx_)) at = resolveTypeParamRef(at);
     const bool isClassInstance =
         at && at->kind == sema::TypeRef::Kind::Named &&
         ((at->declaration &&
           at->declaration->kind == ast::TypeDeclKind::Class) ||
-         isBuiltinExceptionTypeRef(at));
+         isBuiltinExceptionTypeRef(at) ||
+         isBuiltinExceptionHead(at) ||
+         (isTakenField(argExpr, ctx_) && at->declaration &&
+          at->declaration->kind == ast::TypeDeclKind::Interface));
     if (!isClassInstance) return nullptr;
     // fix #9880 (§7.5, §28.3.11, v0.360): the slot is null-initialised in the
     // entry block (#2733). The scope-end entry registered below also runs on
@@ -21404,6 +21410,8 @@ bool Emitter::isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
                                             bool transferredOwnedSlotNulled,
                                             bool argWrapperMinted) {
     if (!argExpr) return false;
+    // §37.6: `Look((move h.F)!)` lends the value `move h.F` produces.
+    argExpr = peelForInSourceBang(argExpr);
     // fix #1019 (§28.3 *Unbound owned temporaries*, v0.338): the FRESH-PRODUCER
     // population — a `new` expression, a `move` of an owned reference, an
     // owned-returning operator result, an `owned`-returning call. A named
@@ -22613,6 +22621,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             v->getType()->isPointerTy() &&
             !llvm::isa<llvm::ConstantPointerNull>(v)) {
             const sema::TypeRef* at = ctx_.exprType(*av);
+            if (isTakenField(av, ctx_)) at = resolveTypeParamRef(at);  // §14.1
             // fix #10616: the class-instance arm's own body (the #9880 slot,
             // the #5286 frame promotion, the #993 / #1019 discipline) is the
             // shared registrar now.
@@ -22625,7 +22634,12 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     argTempSlots.push_back(tslot);
             } else if (at && at->kind == sema::TypeRef::Kind::Named &&
                        params[idx].modifier.empty() &&
-                       isUnboundOwnedBuiltinCollectionNewExpr(av)) {
+                       (isUnboundOwnedBuiltinCollectionNewExpr(av) ||
+                        // §37.6: `Look((move h.Items)!)` lends the value the
+                        // field gave up; this call is its only owner.
+                        (isTakenField(av, ctx_) &&
+                         (hasCollectionOrSharedRelease(at) ||
+                          vtablelessBuiltinReleaseIsKnown(builtinTypeName(at)))))) {
                 // fix #10173 (§28.3.11 *Unbound owned temporaries* / §28.3
                 // *A callee that stores a plain argument* / §28.9 / §28.11,
                 // v0.361): the `new`-of-a-BUILTIN-COLLECTION face of the same
