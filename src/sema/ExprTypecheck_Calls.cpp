@@ -3144,6 +3144,9 @@ bool ExprTC::checkCollectionLiteralArgTarget(const ast::Expr& arg,
                                             arg.span.begin, formal);
         return true;
     }
+    // §15.4, v0.387: a fresh element is rejected "wherever the literal stands, a
+    // call argument included"; every argument route comes here.
+    checkBorrowingFamilyLiteralElements(*cl, formal);
     return false;
 }
 
@@ -4327,6 +4330,22 @@ bool ExprTC::isBuiltinExceptionRef(const TypeRef* ref) {
 // down (with `headsAgreeDeep`, which it calls); declared here because
 // `classifyArg` reads it.
 static bool sameTypeBySpelling(const TypeRef* a, const TypeRef* b);
+
+// Is a block of this target ranked? One that binds type parameters is filtered
+// only (see `extensionFilterOnly`). "A concrete instantiation" in the head
+// (`extension Array<int>`, §26.4) binds none, so its members' formals are closed.
+static bool isRankedExtensionBlock(const ast::ExtensionDecl& xd,
+                                   const TypeRef* target) {
+    if (!xd.genericConstraints.empty() || !target) return false;
+    if (target->kind == TypeRef::Kind::Primitive) return true;
+    if (target->kind != TypeRef::Kind::Named) return false;
+    if (target->genericArgs.empty())
+        return target->declaration || target->isResolvedNonTypeParam();
+    return std::none_of(xd.targetType->genericArgs.begin(),
+                        xd.targetType->genericArgs.end(), [](const auto& arg) {
+                            return !arg || sema::extHeadArgBindsTypeParam(*arg);
+                        });
+}
 
 // §22.6 classify how `argTy` matches `paramTy` at one argument position.
 // Exact when the types are equal (Resolver::typeRefEqual); Convert when a
@@ -7551,8 +7570,12 @@ void ExprTC::visitLiteralLambda(const ast::LambdaExpr& lam, bool first) {
     forgetReturnedLiteralTypes(lam);
     const std::size_t mark = ctx_.diagnostics().diagnostics().size();
     const std::size_t errors = ctx_.diagnostics().errorCount();
+    const std::size_t fresh = freshLiteralElementReports_.size();
     visitExpr(lam);
-    row.failed = ctx_.diagnostics().errorCount() > errors;
+    // A fresh element in a borrowing literal (§15.4) is the selected candidate's
+    // to report: applicability is decided by types. // #11629
+    row.failed = ctx_.diagnostics().errorCount() - errors >
+                 freshLiteralElementReports_.size() - fresh;
     // Another value it returns "implicitly converts to" the slot or the
     // candidate is not applicable; the §27.3 check waits for the selected one.
     // A literal that the visit gave no type (a block body's at an `owned` slot)
@@ -7663,8 +7686,10 @@ bool ExprTC::literalLambdaApplies(const ast::LambdaExpr& lam,
             }
     }
     const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+    const std::size_t fresh = freshLiteralElementReports_.size();
     (void)retypeOverloadLambda(lam, slot);
     ctx_.diagnostics().rollbackTo(mark);
+    forgetFreshLiteralElementReportsFrom(fresh);
     return !rows.judged[rows.typedAt].failed;
 }
 
@@ -8916,8 +8941,8 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // member of the selected block, never ranked by argument type. §26.5
         // selects the block (most specific receiver); the same-name members
         // of that one block are then an ordinary §22.6 overload set. Type-
-        // based RANKING is scoped to a block over a CLOSED, non-generic target
-        // (no generic constraints, no type arguments): a generic block's
+        // based RANKING is scoped to a block over a CLOSED target
+        // (`isRankedExtensionBlock`): a generic block's
         // formals mention its free type variables, which this function's
         // receiver substitution (`paramTypeAtReceiver`, keyed on `parent`)
         // does not bind. Such a block runs only the certain-evidence filters
@@ -8926,11 +8951,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         const ast::ExtensionDecl* xd = initial->extensionDecl;
         const TypeRef* xt =
             xd->targetType ? ctx_.resolvedType(*xd->targetType) : nullptr;
-        if (!xd->genericConstraints.empty() || !xt ||
-            !xt->genericArgs.empty() ||
-            (xt->kind != TypeRef::Kind::Primitive &&
-             !(xt->kind == TypeRef::Kind::Named && xt->declaration)))
-            extensionFilterOnly = true;
+        if (!isRankedExtensionBlock(*xd, xt)) extensionFilterOnly = true;
         const ExtensionSymbol* block = nullptr;
         auto owns = [&](const ExtensionSymbol* e) {
             return e && std::find(e->members.begin(), e->members.end(),
@@ -10059,8 +10080,14 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 const std::size_t diagMark =
                     ctx_.diagnostics().diagnostics().size();
                 const std::size_t errsBefore = ctx_.diagnostics().errorCount();
+                // A fresh element in a borrowing literal (§15.4) is the selected
+                // candidate's to report: applicability is decided by types
+                // (§22.6 *Lambda-literal arguments*). // #11629
+                const bool savedFreshCheckOff = freshLiteralElementCheckOff_;
+                freshLiteralElementCheckOff_ = true;
                 const TypeRef* inferred =
                     retypeOverloadLambda(*lam, pt, /*openReturn=*/openReturn);
+                freshLiteralElementCheckOff_ = savedFreshCheckOff;
                 const bool bodyFailed =
                     ctx_.diagnostics().errorCount() > errsBefore;
                 ctx_.diagnostics().rollbackTo(diagMark);
@@ -35623,6 +35650,13 @@ void ExprTC::checkFunctionValueCallArgs(const ast::CallExpr& ce,
         // a VALUE and takes the same §5.1 check a bare argument does (the
         // method path, since #1974).
         if (!a.value || !fp.type) continue;
+        // A collection literal has no type of its own, so `checkAssignable`
+        // says nothing about it: ask its elements. // per §15.4, v0.387
+        if (const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                a.value.get());
+            cl && !mentionsUndeclaredTypeParam(fp.type, scopeNames,
+                                               /*builtinsDecide=*/true))
+            checkCollectionLiteralElementAssignability(*cl, fp.type);
         checkAssignable(
             ctx_.exprType(*a.value), fp.type, a.value->span.begin,
             "argument " + std::to_string(i + 1) + " of the function call",
@@ -37930,9 +37964,7 @@ std::size_t ExprTC::extensionBlockCandidates(const MethodSymbol& ms,
     if (!xd) return 0;
     const TypeRef* xt =
         xd->targetType ? ctx_.resolvedType(*xd->targetType) : nullptr;
-    ranked = xd->genericConstraints.empty() && xt && xt->genericArgs.empty() &&
-             (xt->kind == TypeRef::Kind::Primitive ||
-              (xt->kind == TypeRef::Kind::Named && xt->declaration));
+    ranked = isRankedExtensionBlock(*xd, xt);
     const ExtensionSymbol* block = nullptr;
     const auto owns = [&](const ExtensionSymbol* e) {
         return e && std::find(e->members.begin(), e->members.end(),
@@ -38007,7 +38039,12 @@ ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
             }
             const std::size_t mark = ctx_.diagnostics().diagnostics().size();
             const std::size_t errors = ctx_.diagnostics().errorCount();
+            // As for a method's candidates: a fresh element is the selected
+            // constructor's to report. // #11629
+            const bool savedFreshCheckOff = freshLiteralElementCheckOff_;
+            freshLiteralElementCheckOff_ = true;
             const bool typed = typeAt(c, i, *lam);
+            freshLiteralElementCheckOff_ = savedFreshCheckOff;
             const bool failed = ctx_.diagnostics().errorCount() > errors;
             ctx_.diagnostics().rollbackTo(mark);
             if (failed)

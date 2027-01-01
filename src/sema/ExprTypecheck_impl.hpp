@@ -2058,13 +2058,29 @@ private:
     // that is a fresh producer of non-trivial-dispose class type — the
     // temporary is disposed at statement end and the collection holds a
     // dangling borrow from birth. No-op for owning-family targets, for
-    // trivial-dispose elements, and for borrows. Delegates the
-    // fresh-producer × non-trivial-dispose question to
-    // exprIsOwnedProducerOfNonTrivialDisposeClass above rather than
-    // re-deriving it. See the .cpp definition for the declined third
-    // fresh-producer form (nested literal at a non-trivial-dispose target).
+    // trivial-dispose elements, and for borrows. A nested literal is asked at
+    // its own element type.
     void checkBorrowingFamilyLiteralElements(
         const ast::CollectionLiteralExpr& cl, const TypeRef* target);
+    // The elements it has reported. A literal is asked by each step that gives
+    // it a target, and by the literal around it.
+    std::unordered_set<const ast::Expr*> freshLiteralElementsReported_;
+    // The same elements in the order of their reports, so that a rollback of the
+    // diagnostics can take the reports back here as well: an element whose report
+    // was rolled back is reported again when its literal is typed for the
+    // selected candidate (§22.6 *Lambda-literal arguments*).
+    std::vector<const ast::Expr*> freshLiteralElementReports_;
+    void forgetFreshLiteralElementReportsFrom(std::size_t mark) {
+        while (freshLiteralElementReports_.size() > mark) {
+            freshLiteralElementsReported_.erase(freshLiteralElementReports_.back());
+            freshLiteralElementReports_.pop_back();
+        }
+    }
+    // The target of a lambda's returned literal is the slot of one member of an
+    // overload set that no step ranks or re-types for the selected one (a generic
+    // extension block): no fresh element is reported against it. // per §22.6
+    bool pendingLambdaLiteralTargetIsGuess_ = false;
+    bool freshLiteralElementCheckOff_ = false;
 
     // fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
     // narrowing*, §15.4 *Collection literals*, §16.1 *The element type of a

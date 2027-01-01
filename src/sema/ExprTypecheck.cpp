@@ -35366,12 +35366,12 @@ static bool isSec154BorrowingFamilyHead(std::string_view n) {
 // so the OWNED-element verdict below adopts the widened TypeRef+SemaContext
 // overload (the §28.9 recursive clause) instead of the pre-#3632
 // conservative reading. `ctx` threads from the sole caller's `ctx_`.
+static bool isClassOrInterfaceNotTrivialDispose(const TypeRef* t,
+                                                const SemaContext& ctx);
 static bool isSec154BuiltinCollectionNonTrivialDispose(
     const TypeRef* t, const SemaContext& ctx) {
     if (!t || t->kind != TypeRef::Kind::Named) return false;
     if (t->declaration) return false;  // user type — verdict lives elsewhere
-    if (!t->astNode || !t->astNode->name || t->astNode->name->parts.empty())
-        return false;
     const std::string_view head = t->headName();
     // Borrowing-family is trivial-dispose regardless of T — half of §15.4's
     // nesting rule is the trivial-dispose literal-tree carve-out of the next
@@ -35384,11 +35384,117 @@ static bool isSec154BuiltinCollectionNonTrivialDispose(
     const std::size_t elemIdx = (head == "OwningDictionary") ? 1 : 0;
     if (t->genericArgs.size() <= elemIdx) return false;
     const TypeRef* elem = t->genericArgs[elemIdx];
-    if (!elem || elem->kind != TypeRef::Kind::Named || !elem->declaration)
-        return false;  // bare `T` / builtin element — verdict needs substitution
-    if (elem->declaration->kind != ast::TypeDeclKind::Class) return false;
-    if (elem->declaration->isValueBuiltin) return false;
-    return common::isNonTrivialDisposeClass(elem, ctx);
+    return isClassOrInterfaceNotTrivialDispose(elem, ctx);
+}
+
+// The type of a lazy query (`xs.Where(…)`, §29.11), as sema stamps it: no
+// declaration, no syntax and no imported name, only the element type.
+static bool isLazyQueryType(const TypeRef& t) {
+    return t.kind == TypeRef::Kind::Named && !t.declaration && !t.astNode &&
+           t.importedName.empty() && !t.genericArgs.empty();
+}
+
+// §36.4: the `Task` family, the iterable family and lazy queries, whose every
+// call mints a frame. A type parameter is none of them (§36.6).
+static bool isFrameType(const TypeRef* t) {
+    return t && t->kind == TypeRef::Kind::Named && !t->isResolvedTypeParam() &&
+           !t->declaration &&
+           (common::isTaskFamilyHead(t->headName()) ||
+            common::isIterableInterfaceHead(t->headName()) ||
+            isLazyQueryType(*t));
+}
+
+// §15.4, v0.387: is `t` "a class or interface type that is not trivial-dispose
+// (§37.8; an interface type never is)"? A `Task`-family or iterable-family
+// value is a frame, for which trivial-dispose is not defined (§37.8). A type
+// parameter is judged where it is instantiated, so it answers no here.
+static bool isClassOrInterfaceNotTrivialDispose(const TypeRef* t,
+                                                const SemaContext& ctx) {
+    if (!t || t->kind != TypeRef::Kind::Named || t->isResolvedTypeParam())
+        return false;
+    if (const TypeSymbol* d = t->declaration) {
+        if (d->isValueBuiltin) return false;
+        return d->kind == ast::TypeDeclKind::Interface ||
+               (d->kind == ast::TypeDeclKind::Class &&
+                common::isNonTrivialDisposeClass(t, ctx));
+    }
+    const std::string_view head = t->headName();
+    if (common::isOwningCollectionHead(head))
+        return isSec154BuiltinCollectionNonTrivialDispose(t, ctx);
+    return isFrameType(t) || common::isBuiltinInterfaceHead(head) ||
+           common::isDisposableBuiltinHeadName(head);
+}
+
+// Does the call `e` mint a frame that no declaration in this module announces: a
+// call of an imported method that returns one, of a function value whose return
+// slot is a frame type, or of a built-in member that returns one
+// (`Task.Delay(…)`, `xs.Where(…)`)? A built-in member that hands out an element
+// of its receiver (`tasks.First()`) lends it.
+// per §36.5, §36.6, v0.387
+static bool callMintsUndeclaredFrame(const ast::Expr& e,
+                                     const SemaContext& ctx) {
+    const auto* call = dynamic_cast<const ast::CallExpr*>(&e);
+    const TypeRef* result = ctx.exprType(e);
+    if (!call || !call->callee || !isFrameType(result)) return false;
+    // An imported method has no syntax for `producesFreshOwnedValue` to read.
+    if (const auto* method =
+            dynamic_cast<const MethodSymbol*>(ctx.exprSymbol(*call->callee)))
+        return !method->decl && isFrameType(methodReturnResolvedType(*method, ctx));
+    if (const TypeRef* fn = ctx.exprType(*call->callee);
+        fn && fn->kind == TypeRef::Kind::Function)
+        return isFrameType(fn->funcReturn);
+    const auto* member =
+        dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+    if (!member || !member->target ||
+        common::isBuiltinBorrowReturningCall(*call, ctx) ||
+        member->member == "Aggregate")
+        return false;
+    const TypeRef* receiver = ctx.exprType(*member->target);
+    return !receiver ||
+           std::find(receiver->genericArgs.begin(), receiver->genericArgs.end(),
+                     result) == receiver->genericArgs.end();
+}
+
+// The type's name with its type arguments, for the §15.4 diagnostic.
+static std::string elementTypeNameForDiag(const TypeRef& t) {
+    if (t.kind != TypeRef::Kind::Named) return getTypeNameForOrderingDiag(&t);
+    std::string name(t.declaration        ? t.declaration->name
+                     : isLazyQueryType(t) ? std::string_view("IEnumerable")
+                                          : t.headName());
+    if (t.genericArgs.empty()) return name;
+    name += "<";
+    for (std::size_t i = 0; i < t.genericArgs.size(); ++i) {
+        if (i) name += ", ";
+        if (t.genericArgs[i]) name += elementTypeNameForDiag(*t.genericArgs[i]);
+    }
+    return name + ">";
+}
+
+// "an `await` that gives an owned value" is a fresh producer (§15.4, v0.388).
+static bool awaitsOwnedResult(const ast::Expr& e, const SemaContext& ctx) {
+    const auto* await = dynamic_cast<const ast::UnaryExpr*>(&e);
+    if (!await || await->op != "await" || !await->operand) return false;
+    const TypeRef* task = ctx.exprType(*await->operand);
+    return task && !task->declaration && task->headName() == "OwningTask";
+}
+
+// §15.4, v0.387: does `element` give a borrowing literal a fresh value that
+// dies with the statement? The expressions that produce are
+// `common::producesFreshOwnedValue`'s; a join is asked arm by arm, because one
+// fresh arm is enough for the dangling borrow. The type read is the arm's own,
+// not the slot's. Returns the type of the first such value, or null.
+static const TypeRef* freshNonTrivialElementType(const ast::Expr& element,
+                                                 const SemaContext& ctx) {
+    const TypeRef* found = nullptr;
+    common::forEachValueLeaf(&element, ctx, [&](const ast::Expr& leaf) {
+        if (found) return;
+        const TypeRef* t = ctx.exprType(leaf);
+        if (isClassOrInterfaceNotTrivialDispose(t, ctx) &&
+            (common::producesFreshOwnedValue(leaf, ctx) ||
+             awaitsOwnedResult(leaf, ctx) || callMintsUndeclaredFrame(leaf, ctx)))
+            found = t;
+    });
+    return found;
 }
 
 // fix #3857 (§15.4.1 D4, v0.272): does `t` name a user type that opted into
@@ -35424,9 +35530,7 @@ static bool isUserBorrowFormFclTarget(const TypeRef* t,
                                       ? ctx.resolvedType(*param->declType)
                                       : param->resolvedDeclType;
         if (paramTy && paramTy->kind == TypeRef::Kind::Named &&
-            paramTy->astNode && paramTy->astNode->name &&
-            !paramTy->astNode->name->parts.empty() &&
-            paramTy->astNode->name->parts.back() == "ReadOnlyArraySpan")
+            !paramTy->declaration && paramTy->headName() == "ReadOnlyArraySpan")
             return true;
     }
     return false;
@@ -35482,7 +35586,23 @@ static bool isUserBorrowFormFclTarget(const TypeRef* t,
 // `coll.Add(new Conn("a"))` stays admissible and is NOT touched here.
 void ExprTC::checkBorrowingFamilyLiteralElements(
     const ast::CollectionLiteralExpr& cl, const TypeRef* target) {
-    if (!target || target->kind != TypeRef::Kind::Named) return;
+    if (!target || freshLiteralElementCheckOff_) return;
+    // A nested literal's target is the element type, whatever holds it: an
+    // `OwningArray<Array<Res>>` or `[1]Array<Res>` slot borrows one level down.
+    const auto askNested = [&](const ast::Expr* e, bool isDictValue) {
+        if (const auto* nested =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(e))
+            checkBorrowingFamilyLiteralElements(
+                *nested,
+                target->kind == TypeRef::Kind::InlineArray ? target->arrayElement
+                : target->declaration || target->genericArgs.empty()
+                    ? nullptr
+                : isDictValue ? target->genericArgs.back()
+                              : target->genericArgs.front());
+    };
+    for (const auto& k : cl.keys) askNested(k.get(), /*isDictValue=*/false);
+    for (const auto& v : cl.elements) askNested(v.get(), cl.isDict);
+    if (target->kind != TypeRef::Kind::Named) return;
     // fix #3857 (§15.4.1 D4, v0.272): a user type that opted into the
     // sequence-literal protocol via the BORROWING form is ALSO a borrowing-
     // family target for this rejection (mandatory per D4 — see
@@ -35495,9 +35615,7 @@ void ExprTC::checkBorrowingFamilyLiteralElements(
         if (!userBorrowTarget) return;
         head = target->declaration->name;
     } else {
-        if (!target->astNode || !target->astNode->name ||
-            target->astNode->name->parts.empty())
-            return;
+        // An imported declaration's type has no syntax, only its name.
         head = target->headName();
         if (!isSec154BorrowingFamilyHead(head)) return;
     }
@@ -35506,18 +35624,7 @@ void ExprTC::checkBorrowingFamilyLiteralElements(
                         bool owningFamilyIsARemedy,
                         const TypeRef* elemTarget) {
         if (!el) return;
-        // Two of §15.4's three fresh-producer forms — `new` and the `owned`-
-        // returning call — are decided by the predicate #2673 reused (see the
-        // SCOPE comment above). The third, a nested collection literal at a
-        // non-trivial-dispose collection target, is per-#3307: the element IS
-        // a `CollectionLiteralExpr` AND its static result type is an owning-
-        // family head whose element is a non-trivial-dispose class
-        // (e.g. `OwningArray<Conn>`). The `else if` arm is conservative-
-        // negative on any other shape (a non-element literal form, an
-        // identifier, a `BorrowExpr`, a record, a value type, an empty
-        // literal at the inner level), so adding it here does not change
-        // any accepted program.
-        //
+        // A nested collection literal is a producer too; its type is the slot's.
         // The inner literal's static type is NOT set by the visitor (only
         // `NewExpr`/`CallExpr` get their type during visit); pre-set it from
         // the outer literal's element type so the inner-literal arm can read
@@ -35531,41 +35638,10 @@ void ExprTC::checkBorrowingFamilyLiteralElements(
                              const_cast<TypeRef*>(elemTarget));
             innerTy = ctx_.exprType(*el);
         }
-        const bool isFreshProducer =
-            exprIsOwnedProducerOfNonTrivialDisposeClass(*el) ||
-            (dynamic_cast<const ast::CollectionLiteralExpr*>(el) &&
-             isSec154BuiltinCollectionNonTrivialDispose(innerTy, ctx_));
-        if (!isFreshProducer) return;
-        const TypeRef* t = innerTy;
-        // For the nested-literal arm the element TYPE is a builtin collection
-        // head (no `declaration`), so the bare declaration-name lookup misses
-        // and the message would name "<element type>". Build a more useful
-        // name from the head + generic args.
-        std::string elemName;
-        if (t && t->declaration) {
-            elemName = std::string(t->declaration->name);
-        } else if (t && t->kind == TypeRef::Kind::Named && t->astNode &&
-                   t->astNode->name && !t->astNode->name->parts.empty()) {
-            elemName = std::string(t->headName());
-            if (!t->genericArgs.empty()) {
-                elemName += "<";
-                for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
-                    if (i) elemName += ", ";
-                    const TypeRef* a = t->genericArgs[i];
-                    if (a && a->declaration)
-                        elemName += std::string(a->declaration->name);
-                    else if (a && a->kind == TypeRef::Kind::Named &&
-                             a->astNode && a->astNode->name &&
-                             !a->astNode->name->parts.empty())
-                        elemName += std::string(a->headName());
-                    else
-                        elemName += "<type argument>";
-                }
-                elemName += ">";
-            }
-        } else {
-            elemName = "<element type>";
-        }
+        const TypeRef* t = freshNonTrivialElementType(*el, ctx_);
+        if (!t || !freshLiteralElementsReported_.insert(el).second) return;
+        freshLiteralElementReports_.push_back(el);
+        const std::string elemName = elementTypeNameForDiag(*t);
         // §15.4 prints TWO remedies, and the second is not universal: the
         // owning family takes ownership "uniformly [for] `OwningArray<T>`,
         // `OwningLinkedList<T>`, `OwningStack<T>`, `OwningQueue<T>`,
@@ -35580,15 +35656,30 @@ void ExprTC::checkBorrowingFamilyLiteralElements(
                 ? std::string(" or use the owning family (`Owning") +
                       std::string(head) + "`), which takes ownership"
                 : std::string();
+        // A frame or an interface value has no `new` to show in the remedy.
+        const bool isInterface =
+            t->declaration
+                ? t->declaration->kind == ast::TypeDeclKind::Interface
+                : common::isIterableInterfaceHead(t->headName()) ||
+                      common::isBuiltinInterfaceHead(t->headName()) ||
+                      isLazyQueryType(*t);
+        const std::string kindClause =
+            isInterface ? "the interface type"
+                        : "the non-trivial-dispose class type";
+        const std::string source =
+            isInterface || (!t->declaration &&
+                            common::isTaskFamilyHead(t->headName()))
+                ? std::string("…")
+                : "new " + elemName + "(...)";
         ctx_.diagnostics().report(
             Severity::Error, el->span.begin,
             std::string("collection-literal ") + position +
-            " is a fresh producer of the non-trivial-dispose class type `" +
+            " is a fresh producer of " + kindClause + " `" +
             elemName + "` — the borrowing-family target `" +
             std::string(head) + "` does not take ownership, so the temporary "
             "would be disposed at the end of this statement and the collection "
             "would hold a dangling borrow from birth; name the source first "
-            "(`using var c := new " + elemName + "(...); … := [c];`)" +
+            "(`using var c := " + source + "; … := [c];`)" +
             owningRemedy + " (§15.4)");
     };
     // Dictionary: BOTH the key and the value position are borrowing (§15.4).
@@ -35684,6 +35775,11 @@ void ExprTC::checkCollectionLiteralElementAssignability(
     const ast::CollectionLiteralExpr& cl, TypeRef* target,
     const std::unordered_set<std::string_view>* freeTypeParamNames) {
     if (!target) return;
+    // §15.4, v0.387: a fresh element that needs disposal is rejected "wherever
+    // the literal stands, a call argument included". A position that gives a
+    // literal its target runs this function or, for an argument,
+    // `checkCollectionLiteralArgTarget`, which asks the same.
+    checkBorrowingFamilyLiteralElements(cl, target);
     // §15.4 (v0.361), verbatim: "The list must contain exactly N elements;
     // mismatch is a compile error." An INLINE-ARRAY target (`[N]T`) has a
     // FIXED extent, so a sequence literal bound to it must carry exactly N
@@ -35982,7 +36078,6 @@ void ExprTC::bindDefaultCollectionLiteral(const ast::Param& param) {
                 ctx_.diagnostics(), param.defaultValue->span.begin, pty);
         reported = true;
     }
-    checkBorrowingFamilyLiteralElements(*cl, pty);
     // fix #10239 (§15.4, v0.376): at an INLINE-ARRAY target the target gate
     // above reports §15.4's ARITY wording (the empty literal supplies 0
     // elements; the type requires N) — the ONE wording for that rule — and
@@ -38459,15 +38554,6 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         currentScope_->names[ld->name] = lsym;
                         return;  // reported; skip the assignability check below
                     }
-                    // per §15.4 (v0.268, fix #2673): the target IS on §15.4's
-                    // list. If it is on the BORROWING-FAMILY sub-list, an
-                    // element (or dictionary key) that is a fresh producer of
-                    // non-trivial-dispose class type is rejected at the
-                    // literal site. Runs after the admissibility gate above so
-                    // a literal at an off-list target reports only that, and
-                    // is a no-op for the owning family — `OwningArray<Conn>
-                    // := [new Conn(1)]` takes ownership and stays admissible.
-                    checkBorrowingFamilyLiteralElements(*cl, lsym->declType);
                     // fix #4310 (§5.1/§11.2): the per-element type-
                     // conformance check the admissibility gate above does
                     // NOT perform — see that function's header comment.
@@ -42109,6 +42195,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             if (as->op == "??=" && as->target && as->value &&
                 !dynamic_cast<const ast::NullLiteralExpr*>(as->value.get())) {
                 TypeRef* toTy = ctx_.exprType(*as->target);
+                if (const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                        as->value.get()))
+                    checkBorrowingFamilyLiteralElements(*cl, toTy);
                 TypeRef* fromTy = ctx_.exprType(*as->value);
                 if (toTy && toTy->nullable && fromTy)
                     checkAssignable(fromTy, toTy,

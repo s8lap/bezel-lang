@@ -355,10 +355,8 @@ BEZEL_TEST(collection_construction_store_6468,
 
 // A fresh producer in element position is §15.4's OWN rejection (a fresh
 // unbound owned temporary of non-trivial-dispose class type is rejected at the
-// literal site), and it is a LOCAL-destination rejection — MEASURED on the
-// pre-fix tree, where the local form already rejects and the FIELD form of the
-// same literal does not. That field-destination gap is PRE-EXISTING and is
-// NOT this check's: §15.4's rule keys on the fresh producer, and the borrow
+// literal site), and it is NOT
+// this check's: §15.4's rule keys on the fresh producer, and the borrow
 // the store rule reads is not a borrow of any scope-bound source (a `new`
 // expression carries none), so neither §28.11 nor §9.7 has anything to say
 // about it. Pinned here so the distinction is recorded rather than assumed:
@@ -382,11 +380,9 @@ BEZEL_TEST(collection_construction_store_6468,
     BEZEL_EXPECT_FALSE(rejectsConstructionStoreEscape(r, "new Item"));
 }
 
-// The field-destination spelling of the same fresh-producer literal is
-// ACCEPTED on the pre-fix tree and STILL accepted after this change — measured
-// on both arms. §15.4's rule does not reach it and §28.11's store rule has no
-// source to read. Pinned as the current behaviour so a future change to
-// either rule shows up here as a flip rather than silently.
+// The field-destination spelling of the same fresh-producer literal: §15.4's
+// rule refuses it "wherever the literal stands" (v0.387, #11629), and the store
+// rule still says nothing, for it has no source to read.
 BEZEL_TEST(collection_construction_store_6468,
            fresh_producer_literal_field_destination_unaffected_by_this_check) {
     auto r = parseAndCheckOwnership(
@@ -398,5 +394,6 @@ BEZEL_TEST(collection_construction_store_6468,
         "  public constructor() _keep := new Array<Item>(); end constructor; "
         "  public method Stash() _keep := [new Item()]; end Stash; "
         "end Box;");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(rejectsConstructionStoreEscape(r, "new Item"));
 }

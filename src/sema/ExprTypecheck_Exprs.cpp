@@ -1615,6 +1615,16 @@ void ExprTC::checkIndexArgTypes(const ast::IndexExpr& ix, const ast::Expr& e,
         // argument is a separate question).
         if (!arg.value || arg.isDiscard || !arg.modifier.empty()) continue;
 
+        // A collection literal has no type of its own; ask its elements against
+        // the indexer's parameter type. // per §15.4, v0.387
+        if (const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                arg.value.get())) {
+            TypeRef* pt =
+                ps ? declaredIndexerParamType(ps, k, ix.target.get()) : nullptr;
+            if (pt && !containsUnsubstitutedTypeParam(pt))
+                checkCollectionLiteralElementAssignability(*cl, pt);
+        }
+
         TypeRef* idxTy = ctx_.exprType(*arg.value);
         if (!idxTy) continue;
 
@@ -8781,7 +8791,6 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                     ctx_.diagnostics(),
                                     te->operand->span.begin, tt);
                         }
-                        checkBorrowingFamilyLiteralElements(*cl, tt);
                         checkCollectionLiteralElementAssignability(*cl, tt);
                         // Re-visit the operand now that the target is set, so
                         // its elements are properly typed under the target
@@ -22064,6 +22073,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 }();
                 const std::size_t olDiagMark2 =
                     ctx_.diagnostics().diagnostics().size();
+                const std::size_t olFreshMark2 = freshLiteralElementReports_.size();
+                // An extension member's formal that no ranking follows.
+                pendingLambdaLiteralTargetIsGuess_ =
+                    pendingLambdaTargetAmbiguous_ && !overloadLambdaArg2 &&
+                    !extensionRanked2 && extensionCandidateCount2 >= 2;
                 // fix #11179 (§22.6, v0.376): an OVERLOADED callee's formal
                 // is one candidate's, so it is no target here. Neither is a
                 // chained constructor's (its pick is by arity alone).
@@ -22261,6 +22275,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         }
                     }
                     ctx_.diagnostics().rollbackTo(olDiagMark2);
+                    forgetFreshLiteralElementReportsFrom(olFreshMark2);
                 }
                 currentLiteralWideningHint_ = savedArgHint;
                 currentLiteralTargetType_ = savedArgTarget;
@@ -22274,6 +22289,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
                 pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
                 pendingLambdaTargetAmbiguous_ = false;
+                pendingLambdaLiteralTargetIsGuess_ = false;
                 pendingLambdaArgContext_ = savedArgCtx;
             }
             // per §7.4 (#1188): a `ref`/`out` argument can be reassigned by the
@@ -23115,6 +23131,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 rowLambdaNew = nullptr;
             const std::size_t rowDiagMarkNew =
                 ctx_.diagnostics().diagnostics().size();
+            const std::size_t rowFreshMarkNew = freshLiteralElementReports_.size();
             if (rowLambdaNew && lambdaReturnsCollectionLiteral(*rowLambdaNew))
                 visitLiteralLambda(*rowLambdaNew, /*first=*/true);
             else if (a.value)
@@ -23125,6 +23142,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     ds.begin() + static_cast<std::ptrdiff_t>(rowDiagMarkNew),
                     ds.end());
                 ctx_.diagnostics().rollbackTo(rowDiagMarkNew);
+                forgetFreshLiteralElementReportsFrom(rowFreshMarkNew);
             }
             pendingLambdaArgContext_ = savedArgCtxNew;
             // fix #3772: restore the lambda-typing threading state so it
@@ -23469,6 +23487,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         pendingLambdaTargetReturnOwned_ = false;
         const bool lamTargetAmbiguous = pendingLambdaTargetAmbiguous_;
         pendingLambdaTargetAmbiguous_ = false;
+        const bool lamLiteralTargetIsGuess =
+            pendingLambdaLiteralTargetIsGuess_ || freshLiteralElementCheckOff_;
+        pendingLambdaLiteralTargetIsGuess_ = false;
         // §27.3 (v0.217, #2101): the optional return-type ascription. When
         // present it behaves exactly as a method's declared return type —
         // each `return e;` (and an expression body) is checked against it
@@ -24009,9 +24030,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // opposite order — the elements must already be typed before
             // `checkCollectionLiteralElementAssignability` reads their
             // `exprType`.
-            if (lamBodyAdmittedLiteral)
+            if (lamBodyAdmittedLiteral) {
+                const bool savedFreshCheckOff = freshLiteralElementCheckOff_;
+                freshLiteralElementCheckOff_ = lamLiteralTargetIsGuess;
                 checkCollectionLiteralElementAssignability(
                     *lamBodyAdmittedLiteral, lamTargetRet);
+                freshLiteralElementCheckOff_ = savedFreshCheckOff;
+            }
         }
         currentLiteralWideningHint_ = saveLamWideningHint;
         // per §15.4 (#1693): a collection literal has no standalone type — it is
@@ -24174,6 +24199,15 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                         lamTargetRetOwned,
                                         /*savedCurrentReturnType=*/nullptr);
         }
+        // §15.4: a fresh element is refused in a block body's `return [...]` too. An
+        // ascribed return type is the target that the ReturnStmt arm has checked.
+        if (!hasAscription && lam->isBlockBody && !lamLiteralTargetIsGuess)
+            forEachLambdaReturnValue(*lam, [&](const ast::Expr* value) {
+                if (const auto* cl =
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(value))
+                    checkBorrowingFamilyLiteralElements(
+                        *cl, lam->isAsync ? lamRetHint : lamTargetRet);
+            });
         // fix #4340 (§5.1/§11.2, v0.298): the EIGHTH site fix #4310 missed —
         // a BLOCK-bodied lambda's `return` statement whose value is a
         // collection literal, typed via an outer (INFERRED, not written)

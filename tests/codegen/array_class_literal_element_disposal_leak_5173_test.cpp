@@ -28,6 +28,11 @@
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
+// #11629: §15.4 (v0.387) refuses a fresh `new Rec(3)` in a borrowing literal
+// "wherever the literal stands", the `const` local included, so the elements
+// here have named holders. The rows still pin one disposal per element and a
+// clean run: a literal that disposed its elements as well would free twice.
+
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
@@ -90,7 +95,9 @@ BEZEL_TEST(array_class_literal_element_disposal_leak_5173,
     const std::string src = mainProg(
         "  var sum := 0; "
         "  for var i in 0..500 do "
-        "    const arr: Array<Rec> := [new Rec(3), new Rec(1), new Rec(2)]; "
+        "    using var a := new Rec(3); using var b := new Rec(1); "
+        "    using var c := new Rec(2); "
+        "    const arr: Array<Rec> := [a, b, c]; "
         "    sum := sum + arr[0].x + arr[1].x + arr[2].x; "
         "  end for; "
         "  Console.WriteLine($\"{Rec._n}\"); "  // 501 iterations × 3 = 1503
@@ -118,7 +125,9 @@ BEZEL_TEST(array_class_literal_element_disposal_leak_5173,
            literal_value_correct_and_sanitizer_clean_28_9_28_11) {
     const std::string src = mainProg(
         "  do "
-        "    const arr: Array<Rec> := [new Rec(3), new Rec(1), new Rec(2)]; "
+        "    using var a := new Rec(3); using var b := new Rec(1); "
+        "    using var c := new Rec(2); "
+        "    const arr: Array<Rec> := [a, b, c]; "
         "  end; "
         "  return Rec._n; ");  // must be 3; 0 before fix (leak)
     BEZEL_EXPECT_EQ(runChecked(src), 3);

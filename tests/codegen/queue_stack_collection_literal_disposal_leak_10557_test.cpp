@@ -253,17 +253,13 @@ end C;
 }
 
 // ── BOUNDARY CONTROL 2 (green on the base by design; red under a plausible
-// WRONG fix). A CLASS-ELEMENT Queue literal still disposes each element
-// EXACTLY ONCE.
+// WRONG fix). A borrowing `Queue<Rec>` literal over a NAMED element does not
+// dispose the element: its holder does, EXACTLY ONCE.
 //
-// A borrowing `Queue<Rec>` literal owns its class elements (§28.11's
-// class-element row) and the scope-end free runs the class disposer over its
-// slots. This row pins that the widened reclaim keeps that behaviour: the
-// element counter `Rec.n` (net live instances) must be 0 at the end, and the
-// program must not leak. A fix that widened the recognizer but lost the
-// per-element disposer would leave `Rec.n` at 200 (the elements leak) and the
-// row goes RED; a fix that disposed them twice would drive `Rec.n` negative
-// (a double free) and the row goes RED too.
+// The element counter `Rec.n` (net live instances) must be 0 at the end, and
+// the program must not leak. A reclaim that also disposed the elements would
+// drive `Rec.n` negative (a double free) and the row goes RED. The element was
+// a fresh `new Rec()` in the literal until #11629; §15.4 (v0.387) refuses that.
 //
 // GREEN on the base (the #5414 fallback already reclaimed this shape) and
 // GREEN with the fix.
@@ -282,7 +278,8 @@ class C
   public static method Main(): int
     var i := 0;
     while i < 200 do
-      const q: Queue<Rec> := [new Rec()];
+      using var r := new Rec();
+      const q: Queue<Rec> := [r];
       i := i + 1;
     end;
     Console.WriteLine(Rec.n);

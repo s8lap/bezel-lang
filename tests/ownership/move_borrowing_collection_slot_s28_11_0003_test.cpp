@@ -53,7 +53,8 @@ BEZEL_TEST(move_borrowing_collection_slot_0003, array_indexer_rejected) {
         "  destructor end destructor; end Widget; "
         "class Program "
         "  public static method Main() "
-        "    const arr: Array<Widget> := [new Widget()]; "
+        "    using var held := new Widget(); "
+        "    const arr: Array<Widget> := [held]; "
         "    var w := move arr[0]; "
         "  end Main; "
         "end Program;"));
@@ -69,7 +70,8 @@ BEZEL_TEST(move_borrowing_collection_slot_0003, dictionary_indexer_rejected) {
         "  destructor end destructor; end Widget; "
         "class Program "
         "  public static method Main() "
-        "    const d: Dictionary<int, Widget> := [1: new Widget()]; "
+        "    using var held := new Widget(); "
+        "    const d: Dictionary<int, Widget> := [1: held]; "
         "    var w := move d[1]; "
         "  end Main; "
         "end Program;"));
@@ -108,7 +110,8 @@ BEZEL_TEST(move_borrowing_collection_slot_0003, plain_array_read_still_accepted)
         "  destructor end destructor; end Widget; "
         "class Program "
         "  public static method Main(): int "
-        "    const arr: Array<Widget> := [new Widget()]; "
+        "    using var held := new Widget(); "
+        "    const arr: Array<Widget> := [held]; "
         "    return arr[0].V; "
         "  end Main; "
         "end Program;");

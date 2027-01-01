@@ -78,14 +78,16 @@ BEZEL_TEST(array_class_element_literal_disposal_leak_5414,
     // Return R._n directly: 0 means all elements disposed, >0 means leak.
     // Using return value avoids Console.WriteLine and keeps exit code clean.
     // NOTE: while loop (not for...in) because 'var' keyword changes semantics.
-    // NOTE: 'const arr' (not 'var arr') — 'var' triggers the §15.4 fresh-producer
-    // reject for a non-owning Array of class elements; 'const' is accepted.
+    // The elements have named holders: §15.4 (v0.387, #11629) refuses a fresh
+    // one in a borrowing literal, at a `const` local too.
     const std::string src =
         "module M; " + kCounterRec +
         "class C  public static method Main(): int "
         "  var i := 0; "
         "  while i < 200 do "
-        "    const arr: Array<R> := [new R(3), new R(1), new R(2)]; "
+        "    using var a := new R(3); using var b := new R(1); "
+        "    using var c := new R(2); "
+        "    const arr: Array<R> := [a, b, c]; "
         "    i := i + 1; "
         "  end; "
         "  Console.WriteLine(R._n); "
