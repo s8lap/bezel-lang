@@ -337,6 +337,11 @@ struct LocalOwnership {
     // one flag over.
     bool maybeConsumed = false;
 
+    // Every consume that made this record maybe-consumed also emptied the slot, so
+    // the slot holds a value on exactly the paths that did not consume it. A disposal
+    // that skips `null` is then right on each path (§36.3 clause 4, §38.4 K7.4).
+    bool emptiedWhereMoved = false;
+
     // #1869 (§30.5 / Appendix C.6): set on a Disposed record produced by a
     // Pattern B `await` consume of a plain owned `OwningTask<T>` local
     // (recordAwaitOperandConsume). Unlike an idempotent `.Dispose()`, a Pattern B

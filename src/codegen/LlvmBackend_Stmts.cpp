@@ -2065,6 +2065,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // `:=`-only coercion/field-store blocks below.
             if (as->op == "??=") {
                 llvm::Value* cur = builder_.CreateLoad(elemTy, addr);
+                // A record or a choice that is not nullable has no null to test for.
+                if (as->storeNeverHappens) return false;
                 llvm::Value* isNull = nullptr;
                 if (cur->getType()->isPointerTy()) {
                     isNull = builder_.CreateICmpEQ(
@@ -2580,9 +2582,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          !isPlusOneStringProducer(as->value.get()))
                     refs_->emitStringRetain(rhs);
                 builder_.CreateStore(rhs, addr);
-                // The field took the variable of an owning `for` on this path.
-                if (as->rhsOwnedAtStore && !localSlot(*as->target))
+                // The store took the value out of its binding on this path (§7.7).
+                if (as->rhsOwnedAtStore)
                     nullTransferredOwnedLocalSlot(as->value.get());
+                if (isOwningChoiceTypeRef(ctx_.exprType(*as->target)))
+                    markOwningChoiceArgMovedFrom(
+                        expr_queries::peelMoveAndBang(as->value.get()));
                 if (aggregateHold) rebindLocalAggregate(*aggregateHold, rhs);
                 // fix #8595 (§8.6 / §28.9): the §8.6 BOX the `??=` just
                 // stored is the SLOT's own +1 (§28.9: "boxed values are

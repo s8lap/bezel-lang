@@ -9842,8 +9842,69 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
     if (!addr) return;
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(target);
     if (!id) return;  // field / index / static target — not a plain local
+    const auto displace = [&](bool objectTypedSlot) {
+        llvm::Value* old = builder_.CreateLoad(elemTy, addr, "reassign.old");
+        if (!old->getType()->isPointerTy()) return;
+        llvm::Value* heldElsewhere = nullptr;
+        if (objectTypedSlot) {
+            if (auto* slotAlloca = localSlot(*target))
+                heldElsewhere = objectSlotHeldByRuntimeRelease(slotAlloca, nullptr);
+        }
+        // Null-guard (a moved-out slot holds null) AND identity-guard (a self-
+        // assignment `c := c` would otherwise dispose the value being stored → UAF).
+        llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
+        llvm::Value* live = builder_.CreateICmpNE(old, nullp, "reassign.live");
+        llvm::Value* doDispose = live;
+        if (newVal && newVal->getType()->isPointerTy())
+            doDispose = builder_.CreateAnd(
+                live, builder_.CreateICmpNE(old, newVal, "reassign.diff"));
+        if (heldElsewhere)
+            doDispose = builder_.CreateAnd(
+                doDispose, builder_.CreateNot(heldElsewhere, "reassign.notheld"));
+        auto* dispBB = llvm::BasicBlock::Create(llvm_, "reassign.dispose", currentFn_);
+        auto* contBB = llvm::BasicBlock::Create(llvm_, "reassign.cont", currentFn_);
+        builder_.CreateCondBr(doDispose, dispBB, contBB);
+        builder_.SetInsertPoint(dispBB);
+        if (objectTypedSlot)
+            emitObjectSlotDisposal(old);
+        else
+            emitDisposeAndReclaim(old);
+        builder_.CreateBr(contBB);
+        builder_.SetInsertPoint(contBB);
+    };
+    const auto displaceHeld = [&](const std::vector<Disposal>& held) {
+        llvm::BasicBlock* done = nullptr;
+        if (newVal && newVal->getType()->isPointerTy()) {
+            // The store of what the binding holds already displaces nothing.
+            llvm::Value* const old =
+                builder_.CreateLoad(newVal->getType(), addr, "binding.old");
+            auto* const displace =
+                llvm::BasicBlock::Create(llvm_, "binding.displace", currentFn_);
+            done = llvm::BasicBlock::Create(llvm_, "binding.displaced", currentFn_);
+            builder_.CreateCondBr(builder_.CreateICmpNE(old, newVal), displace, done);
+            builder_.SetInsertPoint(displace);
+        }
+        emitDisposals(held, /*isUnwind=*/false);
+        if (done) {
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(done);
+        }
+    };
+    if (const auto* parameter =
+            dynamic_cast<const sema::ParameterSymbol*>(ctx_.exprSymbol(*id))) {
+        // What an `owned` parameter still holds is disposed by a store (§38.3). Not in an
+        // async method or an iterator, whose frame disposes its own copy of the parameter.
+        if (!ownedAtStore || parameter->modifier != "owned" || !elemTy->isPointerTy() ||
+            smStateStruct_ || smFrameCaptures_.count(currentFn_))
+            return;
+        const sema::TypeRef* const declared = resolveTypeParamRef(ctx_.exprType(*id));
+        const bool objectTyped = isObjectOrInterfaceTarget(declared);
+        if (!objectTyped && !isOwningClassReferenceType(declared)) return;
+        displace(objectTyped);
+        return;
+    }
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-    if (!loc) return;  // a parameter (borrow or owned) — excluded
+    if (!loc) return;
     auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
     if (!ld) {
         // §36.3 *State match on reassignment*: a payload binding of an owning match
@@ -9864,23 +9925,7 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
                 for (const Disposal& d : scope)
                     if (d.slot == slot && d.dynamicDispose) held.assign(1, d);
         }
-        if (held.empty()) return;
-        llvm::BasicBlock* done = nullptr;
-        if (newVal && newVal->getType()->isPointerTy()) {
-            // The store of what the binding holds already displaces nothing.
-            llvm::Value* const old =
-                builder_.CreateLoad(newVal->getType(), addr, "binding.old");
-            auto* const displace =
-                llvm::BasicBlock::Create(llvm_, "binding.displace", currentFn_);
-            done = llvm::BasicBlock::Create(llvm_, "binding.displaced", currentFn_);
-            builder_.CreateCondBr(builder_.CreateICmpNE(old, newVal), displace, done);
-            builder_.SetInsertPoint(displace);
-        }
-        emitDisposals(held, /*isUnwind=*/false);
-        if (done) {
-            builder_.CreateBr(done);
-            builder_.SetInsertPoint(done);
-        }
+        if (!held.empty()) displaceHeld(held);
         return;
     }
     // fix #7882 (§28.7 / §30.5, v0.355): the drop-on-overwrite of an owned
@@ -10016,10 +10061,19 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
     const bool adoptedOwned =
         ownedAtStore && ownedClassLocalSlotIsObjectTyped(ld);
     if (!unwindOwnedLocalClass(ld) && !ownsTransferredResult &&
-        !ownsBangFreshProducer && !adoptedOwned)
-        return;  // not an owned plain class local
-    llvm::Value* old = builder_.CreateLoad(elemTy, addr, "reassign.old");
-    if (!old->getType()->isPointerTy()) return;
+        !ownsBangFreshProducer && !adoptedOwned) {
+        // A class of the standard library is disposed as at the end of the scope. What
+        // a choice or a collection holds is not disposed here.
+        if (!ownedAtStore || !ld->dischargedByArmTransfer || !elemTy->isPointerTy() ||
+            collectionTypeOfLocal(ld) || dictTypeOfLocal(ld) || linkedListTypeOfLocal(ld))
+            return;
+        if (llvm::AllocaInst* const slot = localSlot(*target))
+            for (const std::vector<Disposal>& scope : disposeStack_)
+                for (const Disposal& d : scope)
+                    if (d.slot == slot && !d.unwindOnly && !d.releaseOnUnwindOnly)
+                        displaceHeld({d});
+        return;
+    }
     // fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): an owned
     // local whose DECLARED type is `Object` / an interface was classified
     // owned by its INITIALIZER (`var o: Object? := new Foo(k);`), but §5.1
@@ -10051,33 +10105,7 @@ void Emitter::disposeDisplacedOwnedClassLocal(const ast::Expr* target,
     // A slot whose declared type is a CLASS cannot hold a runtime-managed
     // value, so it keeps the plain class protocol below unchanged.
     // // per §28.7, §28.1, §8.6, §28.9, v0.361, #10035, #10068
-    const bool objectTypedSlot = ownedClassLocalSlotIsObjectTyped(ld);
-    llvm::Value* heldElsewhere = nullptr;
-    if (objectTypedSlot) {
-        if (auto* slotAlloca = localSlot(*target))
-            heldElsewhere = objectSlotHeldByRuntimeRelease(slotAlloca, nullptr);
-    }
-    // Null-guard (a moved-out slot holds null) AND identity-guard (a self-
-    // assignment `c := c` would otherwise dispose the value being stored → UAF).
-    llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
-    llvm::Value* live = builder_.CreateICmpNE(old, nullp, "reassign.live");
-    llvm::Value* doDispose = live;
-    if (newVal && newVal->getType()->isPointerTy())
-        doDispose = builder_.CreateAnd(
-            live, builder_.CreateICmpNE(old, newVal, "reassign.diff"));
-    if (heldElsewhere)
-        doDispose = builder_.CreateAnd(
-            doDispose, builder_.CreateNot(heldElsewhere, "reassign.notheld"));
-    auto* dispBB = llvm::BasicBlock::Create(llvm_, "reassign.dispose", currentFn_);
-    auto* contBB = llvm::BasicBlock::Create(llvm_, "reassign.cont", currentFn_);
-    builder_.CreateCondBr(doDispose, dispBB, contBB);
-    builder_.SetInsertPoint(dispBB);
-    if (objectTypedSlot)
-        emitObjectSlotDisposal(old);
-    else
-        emitDisposeAndReclaim(old);
-    builder_.CreateBr(contBB);
-    builder_.SetInsertPoint(contBB);
+    displace(ownedClassLocalSlotIsObjectTyped(ld));
 }
 
 

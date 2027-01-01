@@ -11133,6 +11133,11 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         llvm::AllocaInst* slot = entryAlloca(ev->getType());
         builder_.CreateStore(ev, slot);
         builder_.CreateCall(addFn, {arr, slot, builder_.getInt64(esz)});
+        // The array owns the element from here. Where a later element throws, the
+        // cleanup above disposes it, so its binding must not (§38.4 K7.4).
+        const auto index = static_cast<std::size_t>(&elemPtr - cl->elements.data());
+        if (index < cl->elementsConsumed.size() && cl->elementsConsumed[index])
+            nullTransferredOwnedLocalSlot(elemPtr.get());
         // #9543 lane C (§28.9, v0.361): a fresh producer's reference becomes
         // the stamped `Array<Object>` slot's.
         emitSeqObjFnStoreHandoff(arr, followManaged(ManagedValue{}, ev), collTy, elemPtr.get());

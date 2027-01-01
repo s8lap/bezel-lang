@@ -1503,6 +1503,132 @@ void MethodOwnership::recordMovesInMaybeEvaluated(Walk&& walk, bool absorbing,
     flagPerPathDisposal(skipped);
 }
 
+static bool isPlainLocalTarget(sema::SemaContext& ctx, const ast::Expr& target) {
+    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&target);
+    const auto* const local =
+        name ? dynamic_cast<const sema::LocalSymbol*>(ctx.exprSymbol(*name)) : nullptr;
+    // LOCALDECL-ONLY: a `const` local is no assignment target (§21.1).
+    return local && dynamic_cast<const ast::LocalDecl*>(local->decl);
+}
+
+// A plain read of a parameter of an owning choice type moves it (§35.9, §15.3).
+sema::ParameterSymbol* MethodOwnership::owningChoiceParameterRead(const ast::Expr& e) const {
+    const auto* const id =
+        dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(&e));
+    auto* const parameter =
+        id ? dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id)) : nullptr;
+    if (!parameter || lambdaCapturedSyms_.count(parameter)) return nullptr;
+    const auto kind = common::classifyChoiceType(ctx_.exprType(*id), ctx_);
+    return kind && *kind == common::ChoiceClassification::Owning ? parameter : nullptr;
+}
+
+void MethodOwnership::recordMovesAtCoalesce(const ast::Expr& value) {
+    const auto* const marker = dynamic_cast<const ast::UnaryExpr*>(&value);
+    const auto* const id =
+        marker && marker->op == "move"
+            ? dynamic_cast<const ast::IdentifierExpr*>(
+                  lookThroughForceUnwrap(marker->operand.get()))
+            : nullptr;
+    auto* const parameter =
+        id ? dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id)) : nullptr;
+    const bool keptSlotBefore = ownedParamNonNullingTransferSyms_.count(parameter);
+    recordMovesIn(value);
+    // The store empties the slot of the parameter that it moves (§38.4 K7.4). One of a
+    // declared class type has the disposal that `flagPerPathDisposal` gives it.
+    if (parameter && !keptSlotBefore && !isPerPathOwnedParam(*parameter) &&
+        ownedParamNonNullingTransferSyms_.erase(parameter))
+        ownedParamFieldStoreTransfers_.insert(parameter);
+}
+
+bool MethodOwnership::recordCoalesceMoves(const ast::AssignmentStmt& as) {
+    const ast::Expr& value = *as.value;
+    const bool slot = targetIsOwningInlineArraySlot(*as.target);
+    const bool owns = targetIsOwnedField(*as.target) || indexerSetterTakesOwned(*as.target) ||
+                      propertySetterTakesOwned(*as.target);
+    const bool local = isPlainLocalTarget(ctx_, *as.target);
+    if (owns || local) recordOwningLiteralConsumesAt(&value, ctx_.exprType(*as.target));
+    recordMovesAtCoalesce(value);
+    const auto* const choice = owningChoiceParameterRead(value);
+    if (!slot && !owns && !(local && choice)) {
+        if (local) noteOwningChoiceWholeMoveRead(value);
+        return false;
+    }
+    // A closure cannot consume what it captures (§38.1).
+    const auto* const source =
+        dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(&value));
+    if (!source || lambdaCapturedSyms_.count(ctx_.exprSymbol(*source))) return false;
+    LocalOwnership* const held = lookupStateFor(*source);
+    if (!held || (held->state != OwnershipState::Owned &&
+                  !(choice && held->state == OwnershipState::Borrowed) &&
+                  !isMaterializerCarveOutBorrow(*source)))
+        return false;
+    markMovedByName(source->name, source->span.begin, source, /*nullsSourceSlot=*/true);
+    return held->state == OwnershipState::MovedFrom;
+}
+
+bool MethodOwnership::checkCoalesceStoreEscape(const ast::AssignmentStmt& as) {
+    // What the store takes is no borrow, as at `:=`, where the moves come first.
+    const BlockState before = states_;
+    const auto marked = owningLiteralStateMarked_;
+    const bool quiet = std::exchange(suppressDiag_, true);
+    recordCoalesceMoves(as);
+    suppressDiag_ = quiet;
+    const bool flagged = checkBorrowStoreEscape(as);
+    states_ = before;
+    owningLiteralStateMarked_ = marked;
+    return flagged;
+}
+
+void MethodOwnership::recordCoalesceStore(const ast::AssignmentStmt& as,
+                                          bool borrowAlreadyFlagged) {
+    const ast::Expr& value = *as.value;
+    const bool slot = targetIsOwningInlineArraySlot(*as.target);
+    // A borrow is refused there as at `:=` (§37.3).
+    if (slot || targetIsOwnedField(*as.target))
+        handleOwnedFieldAssignment(as, borrowAlreadyFlagged, slot);
+    if ((indexerSetterTakesOwned(*as.target) || propertySetterTakesOwned(*as.target)) &&
+        (callResultIsAnnouncedBorrow(value) || storesProvenBorrow(value))) {
+        reportBorrowAtOwnedSink(value.span.begin);
+        return;
+    }
+    sema::ParameterSymbol* const choice = owningChoiceParameterRead(value);
+    if (choice && !states_.count(choice)) {
+        LocalOwnership live;
+        live.state = OwnershipState::Borrowed;
+        states_.emplace(choice, live);
+    }
+    const BlockState before = states_;
+    bool taken = false;
+    recordMovesInMaybeEvaluated([&] { taken = recordCoalesceMoves(as); },
+                                isAbsorbingOperand(value), value.span.begin);
+    if (choice && taken) states_.at(choice).maybeConsumed = true;
+    noteEmptiedWhereStored(value, before);
+    // Codegen empties the slot of the source where the store happens, so that its
+    // disposal at the end of the scope is per path.
+    const auto* const marker = dynamic_cast<const ast::UnaryExpr*>(&value);
+    if (!suppressDiag_ && (taken || (marker && marker->op == "move")))
+        const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
+}
+
+void MethodOwnership::noteEmptiedWhereStored(const ast::Expr& value,
+                                             const BlockState& before) {
+    const auto* const marker = dynamic_cast<const ast::UnaryExpr*>(&value);
+    const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(
+        marker && marker->op == "move" ? marker->operand.get() : &value));
+    const sema::Symbol* const stored = id ? ctx_.exprSymbol(*id) : nullptr;
+    for (auto& [sym, st] : states_) {
+        const auto pre = before.find(sym);
+        if (!st.maybeConsumed || pre == before.end() || pre->second.maybeConsumed) continue;
+        // `move` empties the slot of a binding that is disposed per path.
+        const auto* const ps = dynamic_cast<const sema::ParameterSymbol*>(sym);
+        const auto* const ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+        // LOCALDECL-ONLY: a `const` binds no owned value (§21.1).
+        const auto* const ld = ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
+        st.emptiedWhereMoved = sym == stored || (ps && ps->dischargedByArmTransfer) ||
+                               (ld && ld->dischargedByArmTransfer);
+    }
+}
+
 static bool isDeclaredClassOrInterface(const sema::TypeRef* t) {
     return t && t->kind == sema::TypeRef::Kind::Named && t->declaration &&
            (t->declaration->kind == ast::TypeDeclKind::Class ||
@@ -9420,7 +9546,9 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // `owned` parameter / local is not captured, so it stays admitted.
         // per §28.3 K3.1, §28.3 *Captured owned bindings*, §28.11
         const bool reported =
-            insideLambda && as->op == ":=" && as->target && as->value &&
+            insideLambda &&
+            (as->op == ":=" || (as->op == "??=" && !as->storeNeverHappens)) && as->target &&
+            as->value &&
             (as->valueHasOwnedMarker || indexerSetterTakesOwned(*as->target) ||
              propertySetterTakesOwned(*as->target) ||
              targetIsOwningInlineArraySlot(*as->target)) &&
@@ -9430,7 +9558,9 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         if (insideLambda && as->value && !reported)
             reportMoveOnlyChoiceMoveInClosure(*as->value);
         // fix #9724: `xs := [p]` — the literal's target type is the target's.
-        if (insideLambda && as->op == ":=" && as->target && as->value)
+        if (insideLambda &&
+            (as->op == ":=" || (as->op == "??=" && !as->storeNeverHappens)) && as->target &&
+            as->value)
             if (const sema::TypeRef* tt = ctx_.exprType(*as->target))
                 reportCapturedOwnedConsumeInLiteralAt(as->value.get(), tt);
         if (as->target) scanCapturedOwnedConsumeExpr(*as->target, insideLambda);
@@ -18950,7 +19080,9 @@ static bool isSameMemberPath(const ast::Expr& a, const ast::Expr& b) {
 // §36.3's state match, for a move-only target: a borrowed-state local takes a
 // borrow (or `null`), an owned location takes an owned value. #11477
 void MethodOwnership::noteStorageReadStore(const ast::AssignmentStmt& as) {
-    if (markOnlyCaseWalk_ || as.op != ":=" || !as.target || !as.value) return;
+    if (markOnlyCaseWalk_ || (as.op != ":=" && as.op != "??=") || !as.target ||
+        !as.value || as.storeNeverHappens)
+        return;
     const char* what = "a slot store through it";
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get()))
         if (const auto* q = ix->target ? storageReadLocal(*ix->target)
@@ -21462,7 +21594,7 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
 
 bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
                                              EscapeScope scope) {
-    if (as.op != ":=") return false;
+    if (as.op != ":=" && (as.op != "??=" || as.storeNeverHappens)) return false;
     if (!as.target || !as.value) return false;
     const char* kind = nullptr;
     if (common::isMoveOnlyValueType(ctx_.exprType(*as.value), ctx_, kind) &&
@@ -22053,8 +22185,13 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // recognizer consults no `states_` / `localDepth_` entry (mirrors the
     // §9.7 record/span/choice leg above, fix #3701/#3800).
     if (dest == Dest::Field) {
+        const auto* const named =
+            dynamic_cast<const ast::IdentifierExpr*>(as.value.get());
+        const LocalOwnership* const held = named ? lookupStateFor(*named) : nullptr;
+        // What an owning place took from the local is no borrow (§7.7).
+        const bool taken = as.op == "??=" && held && held->state == OwnershipState::MovedFrom;
         if (sema::LocalSymbol* arrSrc =
-                borrowingArrayLiteralLocalFieldStoreSource(*as.value)) {
+                taken ? nullptr : borrowingArrayLiteralLocalFieldStoreSource(*as.value)) {
             report(
                 Severity::Error, as.span.begin,
                 std::string("collection literal local `") +
@@ -24749,6 +24886,7 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             std::vector<LocalOwnership::HeldBorrow> merged;
             bool named = false;
             bool inRecord = false;
+            bool emptied = false;
             // K7.2: what the value borrows from on either path.
             std::vector<sema::Symbol*> sources;
             std::vector<sema::Symbol*> stored;
@@ -24760,8 +24898,14 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
                 st.heldBorrowsInRecord = !merged.empty() && inRecord;
                 st.heldBorrows = std::move(merged);
                 st.heldBorrowsNamed = named;
+                st.emptiedWhereMoved = emptied;
             }
-        } heldBorrowJoin{st, {}, false, false, {}, o.storedSources, {}};
+        } heldBorrowJoin{st, {}, false, false, false, {}, o.storedSources, {}};
+        for (const LocalOwnership* side : {&std::as_const(st), &o})
+            if (side->state == OwnershipState::MovedFrom || side->maybeConsumed) {
+                heldBorrowJoin.emptied = side->emptiedWhereMoved;
+                if (!side->emptiedWhereMoved) break;
+            }
         heldBorrowJoin.stored.insert(heldBorrowJoin.stored.end(),
                                      st.storedSources.begin(),
                                      st.storedSources.end());
@@ -28948,6 +29092,7 @@ void MethodOwnership::markMovedByName(std::string_view name, SourceLocation loc,
                        "` was already moved out at this point (§28.3)");
         return;
     }
+    st->emptiedWhereMoved = false;
     st->state = OwnershipState::MovedFrom;
     // §29.8 (#945): record the discharge so the iterator owned-param auto-dispose
     // check skips a parameter the body moves out on some path.
@@ -35870,8 +36015,7 @@ void MethodOwnership::handleOwnedFieldAssignment(const ast::AssignmentStmt& as,
         }
         return;
     }
-    // The transfer of a named binding by `??=` happens on one path only
-    // (§6.6) and is not recorded here.
+    // `recordCoalesceStore` records the transfer that `??=` makes (§7.7).
     if (coalesceStore) return;
     // The RHS is a legal owned value — record the ownership transfer INTO the
     // field. `move x` / `move obj.f` / `f(owned z)` / `new T(owned z)` side-

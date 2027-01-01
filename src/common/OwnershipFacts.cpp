@@ -3837,10 +3837,30 @@ struct FrameNullableParamScan {
             for (auto& part : is->parts) expr(part.expr.get());
             return;
         }
+        // An element that is the parameter itself stays refused.
+        if (auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            for (auto& key : literal->keys) expr(key.get());
+            for (auto& element : literal->elements) expr(element.get());
+            return;
+        }
         // Anything else (lambdas, `case`/`when` expressions, binding atoms,
-        // marked transfers, collection literals, `with`, …) uses the parameter
-        // in a position that this scan does not model.
+        // marked transfers, `with`, …) uses the parameter in a position
+        // that this scan does not model.
         ok = false;
+    }
+
+    // What `??=` stores. `taken`: an owning slot takes the value of `e` there.
+    void storedValue(const ast::Expr* e, bool taken) {
+        const ast::Expr* source = e;
+        while (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(source))
+            source = bang->operand.get();
+        if (taken && (isParamRef(source) || isParamMoveTransfer(source))) return;
+        const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(source);
+        if (!literal) return expr(e);
+        for (const auto& key : literal->keys) expr(key.get());
+        for (std::size_t i = 0; i < literal->elements.size(); ++i)
+            storedValue(literal->elements[i].get(),
+                        i < literal->elementsConsumed.size() && literal->elementsConsumed[i]);
     }
 
     void stmt(const ast::Stmt* s) {
@@ -3880,7 +3900,13 @@ struct FrameNullableParamScan {
                 // target distinct from the parameter.
                 return;
             }
-            expr(as->target.get()); expr(as->value.get()); return;
+            expr(as->target.get());
+            // `f ??= p` and `f ??= [p]` null the frame's slot where they store (§7.7).
+            if (as->op == "??=") {
+                storedValue(as->value.get(), as->rhsOwnedAtStore);
+                return;
+            }
+            expr(as->value.get()); return;
         }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
             expr(inc->target.get()); return;

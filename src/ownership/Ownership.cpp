@@ -1772,6 +1772,13 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
                 if (auto* ldAt = dynamic_cast<const ast::LocalDecl*>(lsAt->decl)) {
                     if (ldAt->dischargedByArmTransfer) continue;
                 }
+                // The variable of an `out var x` that `??=` may have stored (§7.7).
+                if (st.maybeConsumed && st.emptiedWhereMoved &&
+                    dynamic_cast<const ast::IdentifierExpr*>(lsAt->decl) &&
+                    loopCondOutOwnedSyms_.count(sym) == 0) {
+                    lsAt->autoDropAtScopeEnd = true;
+                    continue;
+                }
             } else if (auto* psAt = dynamic_cast<sema::ParameterSymbol*>(sym)) {
                 if (psAt->dischargedByArmTransfer) continue;  // #8457
             }
@@ -4359,15 +4366,15 @@ void MethodOwnership::checkRedundantMoveOnOwnedFieldStore(
     // owning-collection slot): the declared slot announces the consume
     // (consume table K3.1 row, Spelling column = "none — the declared slot
     // announces (marker-free)"). A marker on the RHS of such a store is
-    // rejected as redundant. Limited to assignment (`:=`) — compound
-    // assignments (`+=`, `??=`, etc.) don't enter this consume position.
+    // rejected as redundant. A `??=` store is such a store too, where the target can be
+    // null (§7.7).
     //
     // Bounded to LOCAL or PARAMETER RHS sources. A field-to-field store
     // `_ownedA := move _ownedB;` is NOT redundant — both fields' K9.2
     // restoration rules need the explicit marker on the RHS to track the
     // moved-from slot.
-    if (as.op == ":=" && as.target && as.value &&
-        exprIsOwnedFieldRead(*as.target)) {
+    if ((as.op == ":=" || (as.op == "??=" && !as.storeNeverHappens)) && as.target &&
+        as.value && exprIsOwnedFieldRead(*as.target)) {
         if (auto* ue =
                 dynamic_cast<const ast::UnaryExpr*>(as.value.get())) {
             if (ue->op == "move") {
@@ -8970,7 +8977,9 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
             }
             consumedHere.insert(sym);
             if (!owningLiteralStateMarked_.insert(el).second) return;
-            markMovedByName(id.name, id.span.begin, &id);
+            // The literal empties the slot of a parameter (§38.4 K7.4).
+            markMovedByName(id.name, id.span.begin, &id,
+                            /*nullsSourceSlot=*/dynamic_cast<sema::ParameterSymbol*>(sym));
         },
         /*nameInlineElements=*/true);
 }
@@ -10499,6 +10508,72 @@ bool enumeratorFamilyRhsIsBorrow(const ast::Expr& rhs, sema::SemaContext& ctx,
 }
 
 }  // namespace
+
+bool MethodOwnership::refuseUnmarkedBindingAtOwnedState(const ast::AssignmentStmt& as,
+                                                        const ast::IdentifierExpr& target) {
+    // A binding that is named as the body of a binding atom is the same unmarked
+    // read (§17.15).
+    const auto* const read = dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(
+        common::peelBindAtomToBody(lookThroughForceUnwrap(as.value.get()))));
+    if (!read || !holdsClassifiedValue(*read)) return false;
+    const sema::Symbol* const sym = ctx_.exprSymbol(*read);
+    if (!dynamic_cast<const sema::LocalSymbol*>(sym) &&
+        !dynamic_cast<const sema::ParameterSymbol*>(sym))
+        return false;
+    const bool owned = namesOwnedBinding(*read);
+    if (!owned && !ownedArgSourceIsBorrow(*read)) return false;
+    report(Severity::Error, read->span.begin,
+           assignBorrowToOwnedLocalMessage(std::string(target.name), std::string(read->name),
+                                           owned));
+    return true;
+}
+
+bool MethodOwnership::refusesBindingAtCoalesce(const ast::AssignmentStmt& as,
+                                               const ast::IdentifierExpr& target,
+                                               sema::Symbol* sym,
+                                               const LocalOwnership& st) {
+    const auto* const read =
+        dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(as.value.get()));
+    // An owned value and a kept borrow do not meet (§38.4 K7.3).
+    if ((as.valueHasOwnedMarker || producerState(*as.value) == OwnershipState::Owned) &&
+        holdsBorrowWithSource(target, sym, st)) {
+        report(Severity::Error, as.value->span.begin,
+               ownedIntoBorrowedStateMessage(std::string(target.name)));
+        return true;
+    }
+    const char* kind = nullptr;
+    return st.state == OwnershipState::Owned && !as.valueHasOwnedMarker &&
+           !(read && refersTo(sym, *read)) &&
+           !common::isMoveOnlyValueType(ctx_.exprType(target), ctx_, kind) &&
+           refuseUnmarkedBindingAtOwnedState(as, target);
+}
+
+bool MethodOwnership::holdsBorrowWithSource(const ast::IdentifierExpr& target,
+                                            sema::Symbol* sym,
+                                            const LocalOwnership& st) {
+    if (st.state != OwnershipState::Borrowed) return false;
+    const sema::TypeRef* const slot = ctx_.exprType(target);
+    const bool enumerator = isEnumeratorHeadType(slot);
+    // An interface local with no source may hold a boxed record, which is
+    // runtime-managed and so no borrow (§8.6, §37.8).
+    const bool sourced = st.source || !st.otherSources.empty();
+    const bool isClass = slot && slot->declaration &&
+                         slot->declaration->kind == ast::TypeDeclKind::Class;
+    if (!enumerator && !isClass && !sourced && !st.holdsLoan && !st.elementReadBorrow)
+        return false;
+    // `Make() ?? throw …` and a join of such values are owned (§36.4),
+    // though the state does not say so.
+    const auto* const local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    // LOCALDECL-ONLY: a `const` is never assigned.
+    const auto* const declared =
+        local ? dynamic_cast<const ast::LocalDecl*>(local->decl) : nullptr;
+    if (declared && declared->initializer && !sourced &&
+        valueOwnership(*declared->initializer) == ValueOwnership::Owned)
+        return false;
+    return enumerator ||
+           (isBorrowableOwnedSinkType(slot) && !isOwnedCollectionLiteralLocal(sym) &&
+            !holdsOwnedCollectionLiteral(sym, states_));
+}
 
 bool MethodOwnership::refuseBorrowAtOwnedState(const ast::AssignmentStmt& as,
                                                const ast::IdentifierExpr& target,
@@ -12551,7 +12626,8 @@ bool MethodOwnership::holdsClassifiedValue(const ast::IdentifierExpr& read) {
 // tracks none of them, and no store changes their state.
 bool MethodOwnership::refuseOwnedIntoIntroducedBorrow(const ast::AssignmentStmt& as) {
     const auto* const id = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
-    if (!id || !as.value || as.op != ":=" || as.valueHasOwnedMarker) return false;
+    const bool stores = as.op == ":=" || (as.op == "??=" && !as.storeNeverHappens);
+    if (!id || !as.value || !stores || as.valueHasOwnedMarker) return false;
     const sema::Symbol* const target = ctx_.exprSymbol(*id);
     if (!target) return false;
     const auto* const parameter = dynamic_cast<const sema::ParameterSymbol*>(target);
@@ -12711,53 +12787,43 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             return;
         }
         // `??=` arm. Read-checks for target + value already ran above.
-        // fix #11263 (§6.6, §37.3, v0.376): an `owned` field and an owning
-        // inline-array slot refuse a borrow here as they do at `:=`.
-        if (const bool slot = targetIsOwningInlineArraySlot(*as.target);
-            slot || targetIsOwnedField(*as.target))
-            handleOwnedFieldAssignment(as, /*borrowAlreadyFlagged=*/false,
-                                       slot);
-        // fix #9269 (§6.6, §9.7, §37.3): and what `:=` refuses of a fresh value.
-        refuseStoreFromTemporary(as, /*borrowAlreadyFlagged=*/false);
-        // The same at the slot or the property that `:=` gives an owned value.
-        if ((indexerSetterTakesOwned(*as.target) ||
-             propertySetterTakesOwned(*as.target)) &&
-            (callResultIsAnnouncedBorrow(*as.value) ||
-             storesProvenBorrow(*as.value)))
-            reportBorrowAtOwnedSink(as.value->span.begin);
-        // Where the store happens it takes the variable of an owning `for`, which is
-        // maybe-consumed after it (F.1 K1 state 4). Codegen empties the variable's slot
-        // on that path (`rhsOwnedAtStore`), so the disposal at the end of the iteration
-        // or of a displaced value skips it.
-        if (const auto* const element = dynamic_cast<const ast::IdentifierExpr*>(
-                lookThroughForceUnwrap(as.value.get()));
-            element && !as.storeNeverHappens &&
-            (targetIsOwningInlineArraySlot(*as.target) ||
-             targetIsOwnedField(*as.target) || indexerSetterTakesOwned(*as.target) ||
-             propertySetterTakesOwned(*as.target))) {
-            LocalOwnership* const held = lookupStateFor(*element);
-            const sema::Symbol* const sym = ctx_.exprSymbol(*element);
-            const auto* const loop =
-                sym ? dynamic_cast<const ast::ForStmt*>(sym->decl) : nullptr;
-            if (held && held->state == OwnershipState::Owned && loop &&
-                iterableIsOwningEnumerable(*loop)) {
-                held->maybeConsumed = true;
-                if (!suppressDiag_)
-                    const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
-            }
-        }
+        // "Over a target of non-nullable type nothing is ever stored, and `y` keeps its
+        // state" (§7.7).
+        if (as.storeNeverHappens) return;
+        // fix #9269 (§6.6, §9.7, §37.3): a fresh value that nothing would own is
+        // refused as at `:=`.
+        if (refuseOwnedIntoIntroducedBorrow(as)) return;
+        const bool borrowAlreadyFlagged = checkCoalesceStoreEscape(as);
+        refuseStoreFromTemporary(as, borrowAlreadyFlagged);
+        // The store happens on one path only, unless the target is a local that is null.
+        bool storeIsCertain = false;
         if (const auto* id =
                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
             for (auto& [sym, st] : states_) {
                 if (!refersTo(sym, *id)) continue;
-                if (refuseBorrowAtOwnedState(as, *id, sym, st)) break;
+                if (refusesBindingAtCoalesce(as, *id, sym, st) ||
+                    refuseBorrowAtOwnedState(as, *id, sym, st))
+                    break;
                 if (st.state == OwnershipState::PolyNull) {
+                    storeIsCertain = true;
+                    sema::Symbol* const target = sym;
                     // The assignment provably occurs; mirror the `:=` path's
                     // bare-identifier arm (§28.3, §28.7). recordMovesIn runs
                     // first so a `move`d source is no longer Owned before the
                     // local adopts its producer state (matches the order in
                     // the `:=` branch).
+                    recordOwningLiteralConsumesAt(as.value.get(),
+                                                  ctx_.exprType(*as.target));
                     recordMovesIn(*as.value);
+                    noteOwningChoiceWholeMoveRead(*as.value);
+                    // These may have replaced `states_`.
+                    LocalOwnership& now = states_.at(target);
+                    // State transition, mirroring the `:=` path's
+                    // bare-identifier arm at lines below: the local adopts
+                    // the RHS's ownership state and any conditional-
+                    // discharge / await-spend markers from prior joins are
+                    // cleared. // per §28.3, §7.7 K7, #3980
+                    adoptStoredValue(now, *as.value);
                     // §28.7 / §28.3 (#1625): the null-INIT flag, set by the
                     // `:=` path on the first Owned reassignment of a null-
                     // initialized plain local so codegen treats it as an
@@ -12772,7 +12838,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // initializer, which for a PolyNull local is `null` —
                     // i.e. exactly the case the flag is for. // per §28.7,
                     // §28.3, #1625
-                    if (producerState(*as.value) == OwnershipState::Owned) {
+                    if (now.state == OwnershipState::Owned) {
                         // LOCALDECL-DEBT: #3980 — the `??=` rhs-prod path only
                         // ever fires for an Owned RHS assigned into a
                         // null-init plain local; a `const` local cannot be
@@ -12780,7 +12846,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                         // initializer that would admit it), so the missing
                         // LocalConstDecl arm is unreachable here.
                         if (auto* lsym =
-                                dynamic_cast<sema::LocalSymbol*>(sym)) {
+                                dynamic_cast<sema::LocalSymbol*>(target)) {
                             if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(
                                     lsym->decl))
                                 if (ld2->initializer &&
@@ -12789,28 +12855,22 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                                         ->becomesOwnedViaReassign = true;
                         }
                     }
-                    // State transition, mirroring the `:=` path's
-                    // bare-identifier arm at lines below: the local adopts
-                    // the RHS's ownership state and any conditional-
-                    // discharge / await-spend markers from prior joins are
-                    // cleared. // per §28.3, §7.7 K7, #3980
-                    adoptStoredValue(st, *as.value);
-                    st.obligationOrigin = &as;
-                    st.maybeConsumed = false;
-                    st.disposedOnSomePath = false;
-                    st.awaitSpent = false;
+                    now.obligationOrigin = &as;
+                    now.maybeConsumed = false;
+                    now.disposedOnSomePath = false;
+                    now.awaitSpent = false;
                     // fix #4603 (§28.11, v0.330): element-borrow use-after-removal lint B.
                     // A reassignment severs the element-borrow relationship — the new
                     // value has no connection to the old one.
-                    st.elementBorrowSourceColl = nullptr;
-                    st.elementBorrowKilledByRemoval = false;
+                    now.elementBorrowSourceColl = nullptr;
+                    now.elementBorrowKilledByRemoval = false;
                     // §28.3 (#1900): the scope-end auto-drop's "definitely
                     // holds a fresh value" marker, used by the
                     // consume-and-restore idiom. // per §28.3, #1900
-                    if (st.state == OwnershipState::Owned)
-                        definitelyRestoredLocals_.insert(sym);
+                    if (now.state == OwnershipState::Owned)
+                        definitelyRestoredLocals_.insert(target);
                     // The local held null, so it borrows what this value does.
-                    setBorrowSources(st, borrowSourcesForExpr(*as.value), sym);
+                    setBorrowSources(now, borrowSourcesForExpr(*as.value), target);
                 } else if (st.state == OwnershipState::Borrowed &&
                            storeLeavesLoan(*as.value)) {
                     // The local keeps its value or takes this one (§6.6).
@@ -12821,6 +12881,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 break;
             }
         }
+        if (!storeIsCertain) recordCoalesceStore(as, borrowAlreadyFlagged);
         return;
     }
     if (!as.target || !as.value) return;
@@ -13415,8 +13476,10 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // class dispatch and so cannot double-free) is unaffected and
             // keeps whatever verdict it already had. // per §28.3 K1.4, §28.7,
             // v0.295, #3950
+            // Where each consume emptied the slot, the store disposes what is left
+            // in it on the other paths (§36.3 clause 4).
             if (st.state == OwnershipState::Owned && st.maybeConsumed &&
-                localDropOnOverwriteCovered(sym)) {
+                !st.emptiedWhereMoved && localDropOnOverwriteCovered(sym)) {
                 report(Severity::Error, as.target->span.begin,
                        std::string("cannot reassign `") +
                            std::string(id->name) +
@@ -13656,29 +13719,12 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 // different spelling (#4846) and is not widened here.
                 // A binding named as the body of a binding atom is the same
                 // unmarked read. // per §17.15, v0.376 (#11263)
-                const auto* bid = dynamic_cast<const ast::IdentifierExpr*>(
-                    lookThroughForceUnwrap(common::peelBindAtomToBody(rhs)));
-                if (!selfRead && !moveOnlyTarget && bid &&
-                    holdsClassifiedValue(*bid)) {
-                    sema::Symbol* rsym = ctx_.exprSymbol(*bid);
-                    const bool isBinding =
-                        dynamic_cast<sema::LocalSymbol*>(rsym) ||
-                        dynamic_cast<sema::ParameterSymbol*>(rsym);
-                    const bool rhsOwnedUnmarked = isBinding && namesOwnedBinding(*bid);
-                    const bool rhsBorrow =
-                        isBinding && !rhsOwnedUnmarked &&
-                        ownedArgSourceIsBorrow(*bid);
-                    if (isBinding && (rhsBorrow || rhsOwnedUnmarked)) {
-                        report(Severity::Error, bid->span.begin,
-                               assignBorrowToOwnedLocalMessage(
-                                   std::string(id->name),
-                                   std::string(bid->name), rhsOwnedUnmarked));
-                        // fix #8328 (§28.3 *State match on reassignment*,
-                        // v0.355): the store is REJECTED, so it never happens
-                        // — see the flag's own comment.
-                        stateMatchRejected = true;
-                    }
-                }
+                if (!selfRead && !moveOnlyTarget &&
+                    refuseUnmarkedBindingAtOwnedState(as, *id))
+                    // fix #8328 (§28.3 *State match on reassignment*,
+                    // v0.355): the store is REJECTED, so it never happens
+                    // — see the flag's own comment.
+                    stateMatchRejected = true;
             }
             // fix #9762 (§28.3 *State match on reassignment* item 1, §28.3.4
             // *Producers* "Any call", §28.3.5 row 4, §28.6, v0.360): the CALL
@@ -13834,30 +13880,10 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // rc=0 with zero ownership diagnostics, and the local then
             // disposes a frame it does not own.
             //
-            // The rule is the same at every class or interface type (#9707). An
-            // interface local with no source may hold a boxed record, which is
-            // runtime-managed and so no borrow (§8.6, §37.8).
+            // The rule is the same at every class or interface type (#9707).
             // // per §36.3, v0.377
-            const sema::TypeRef* const slot = ctx_.exprType(*id);
-            const bool mayHoldBox =
-                !(slot && slot->declaration &&
-                  slot->declaration->kind == ast::TypeDeclKind::Class) &&
-                !st.source && st.otherSources.empty() && !st.holdsLoan &&
-                !st.elementReadBorrow;
-            // `Make() ?? throw …` and a join of such values are owned (§36.4),
-            // though the state does not say so.
-            // LOCALDECL-ONLY: a `const` is never assigned.
-            const auto* const declared = dynamic_cast<const ast::LocalDecl*>(sym->decl);
-            const bool ownsItsInitializer =
-                declared && declared->initializer && !st.source &&
-                st.otherSources.empty() &&
-                valueOwnership(*declared->initializer) == ValueOwnership::Owned;
-            if (st.state == OwnershipState::Borrowed && !as.valueHasOwnedMarker &&
-                as.op == ":=" && !ownsItsInitializer &&
-                (isEnumeratorHeadType(ctx_.exprType(*id)) ||
-                 (isBorrowableOwnedSinkType(ctx_.exprType(*id)) && !mayHoldBox &&
-                  !isOwnedCollectionLiteralLocal(sym) &&
-                  !holdsOwnedCollectionLiteral(sym, states_))) &&
+            if (!as.valueHasOwnedMarker && as.op == ":=" &&
+                holdsBorrowWithSource(*id, sym, st) &&
                 producerState(*as.value) == OwnershipState::Owned) {
                 report(Severity::Error, as.value->span.begin,
                        ownedIntoBorrowedStateMessage(std::string(id->name)));
@@ -14036,7 +14062,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             const bool recordOwnedAtStore =
                 !suppressDiag_ && !lambdaCapturedSyms_.count(sym);
             if (recordOwnedAtStore && st.state == OwnershipState::Owned &&
-                !st.maybeConsumed && !st.disposedOnSomePath &&
+                (!st.maybeConsumed || st.emptiedWhereMoved) && !st.disposedOnSomePath &&
                 !st.awaitSpent && !st.explicitlyDisposed)
                 const_cast<ast::AssignmentStmt&>(as).lhsOwnedAtStore = true;
             // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half
@@ -18907,7 +18933,8 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         if (as->value && !as->valueHasOwnedMarker &&
             !isTopLevelConsumingForm(*as->value))
             checkRead(*as->value, /*selfTarget=*/false);
-        if (as->value) recordMovesIn(*as->value);
+        // What `??=` moves is moved on one path only; its arm below records it.
+        if (as->value && as->op != "??=") recordMovesIn(*as->value);
         // fix #4187 / #3972 (§28.3 K1.3, v0.295): the TARGET side of a plain
         // `:=` reassignment inside a lambda body. Everything above this point
         // in this arm (#3951) only ever touches `states_` for the
@@ -19036,7 +19063,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 for (auto& [sym, st] : states_) {
                     if (!refersTo(sym, *tid)) continue;
                     if (st.state == OwnershipState::Owned && st.maybeConsumed &&
-                        localDropOnOverwriteCovered(sym)) {
+                        !st.emptiedWhereMoved && localDropOnOverwriteCovered(sym)) {
                         report(Severity::Error, as->target->span.begin,
                                std::string("cannot reassign `") +
                                    std::string(tid->name) +
@@ -19350,12 +19377,16 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // assignment). Run BEFORE the nested-lambda collection below, matching
         // this arm's existing ordering. // per §28.3, §7.7, §28.7, #1625,
         // #3980, v0.298, #4273
-        if (as->op == "??=" && as->target) {
+        // Over a target of non-nullable type nothing is ever stored (§7.7).
+        if (as->op == "??=" && as->target && as->value && !as->storeNeverHappens) {
+            bool storeIsCertain = false;
             if (const auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
                     as->target.get())) {
                 for (auto& [sym, st] : states_) {
                     if (!refersTo(sym, *tid)) continue;
-                    if (refuseBorrowAtOwnedState(*as, *tid, sym, st)) break;
+                    if (refusesBindingAtCoalesce(*as, *tid, sym, st) ||
+                        refuseBorrowAtOwnedState(*as, *tid, sym, st))
+                        break;
                     // It may keep the older value, or store what is lent. // per §37.3
                     if (as->value && initIsMoveBorrowBinding(*as->value))
                         st.elementReadBorrow = true;
@@ -19365,7 +19396,20 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                         // runs first so a `move`d source is no longer Owned
                         // before the local adopts its producer state (matches
                         // the order in the `:=` branch).
-                        if (as->value) recordMovesIn(*as->value);
+                        storeIsCertain = true;
+                        sema::Symbol* const target = sym;
+                        recordOwningLiteralConsumesAt(as->value.get(),
+                                                      ctx_.exprType(*as->target));
+                        recordMovesIn(*as->value);
+                        noteOwningChoiceWholeMoveRead(*as->value);
+                        // These may have replaced `states_`.
+                        LocalOwnership& now = states_.at(target);
+                        // State transition, mirroring the `:=` path's
+                        // bare-identifier arm: the local adopts the RHS's
+                        // ownership state and any conditional-discharge /
+                        // await-spend markers from prior joins are cleared.
+                        // // per §28.3, §7.7 K7, #3980
+                        adoptStoredValue(now, *as->value);
                         // §28.7 / §28.3 (#1625): the null-init flag, set on
                         // the first Owned reassignment of a null-init plain
                         // local so codegen treats it as an owned class local
@@ -19379,9 +19423,9 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                         // is a property of the LocalDecl's initializer, which
                         // for a PolyNull local is `null` — i.e. exactly the
                         // case the flag is for. // per §28.7, §28.3, #1625
-                        if (producerState(*as->value) == OwnershipState::Owned) {
+                        if (now.state == OwnershipState::Owned) {
                             if (auto* lsym =
-                                    dynamic_cast<sema::LocalSymbol*>(sym)) {
+                                    dynamic_cast<sema::LocalSymbol*>(target)) {
                                 if (auto* ld2 = dynamic_cast<const ast::LocalDecl*>(
                                         lsym->decl))
                                     if (ld2->initializer &&
@@ -19390,29 +19434,24 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                                                 ->becomesOwnedViaReassign = true;
                             }
                         }
-                        // State transition, mirroring the `:=` path's
-                        // bare-identifier arm: the local adopts the RHS's
-                        // ownership state and any conditional-discharge /
-                        // await-spend markers from prior joins are cleared.
-                        // // per §28.3, §7.7 K7, #3980
-                        adoptStoredValue(st, *as->value);
-                        st.obligationOrigin = as;
-                        st.maybeConsumed = false;
-                        st.disposedOnSomePath = false;
-                        st.awaitSpent = false;
+                        now.obligationOrigin = as;
+                        now.maybeConsumed = false;
+                        now.disposedOnSomePath = false;
+                        now.awaitSpent = false;
                         // §28.3 (#1900): the scope-end auto-drop's "definitely
                         // holds a fresh value" marker, used by the
                         // consume-and-restore idiom. // per §28.3, #1900
-                        if (st.state == OwnershipState::Owned)
-                            definitelyRestoredLocals_.insert(sym);
+                        if (now.state == OwnershipState::Owned)
+                            definitelyRestoredLocals_.insert(target);
                         // §28.9 / §9.7 indirect-escape tracking: `??=` writes
                         // a fresh value, so any prior borrow source is cleared
                         // — the local no longer aliases the old referent.
-                        st.clearSources();
+                        now.clearSources();
                     }
                     break;
                 }
             }
+            if (!storeIsCertain) recordCoalesceStore(*as, /*borrowAlreadyFlagged=*/false);
         }
         // fix #8813 (§28.8.1 / §28.3 K3.1 / §28.3 K7.4, v0.359): the
         // OWNED-FIELD STORE consume — the lambda-body twin of the method-level
@@ -19452,7 +19491,8 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // bindings*: "a captured owned binding … is uniformly in borrow
         // state") and is the #8797 channel's business, not this consume;
         // `lambdaCapturedSyms_` names exactly the captured symbols.
-        if (as->target && as->value && targetIsOwnedField(*as->target)) {
+        if (as->op != "??=" && as->target && as->value &&
+            targetIsOwnedField(*as->target)) {
             // §17.8: `x!` classifies exactly as `x` at a marker-free position,
             // so peel a single `!` to the underlying identifier — the same peel
             // `handleOwnedFieldAssignment` performs on the RHS.

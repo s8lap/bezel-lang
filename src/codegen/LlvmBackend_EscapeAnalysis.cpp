@@ -999,6 +999,20 @@ void Emitter::collectPlainMoveOnlyForwardSites() {
             // 9fbdc5699: heap-use-after-free), and the assignment's mark sits
             // behind lowering arms this scan does not mirror.
             walkExpr(as->target.get());
+            // `x ??= o` at a local or a field is lowered in one place, which zero-stores
+            // the source where it stores (§7.7). Over a non-nullable target it
+            // evaluates nothing.
+            if (as->op == "??=" && as->storeNeverHappens) return;
+            const auto* const place = ctx_.exprSymbol(*as->target);
+            const bool direct = dynamic_cast<const sema::LocalSymbol*>(place) ||
+                                dynamic_cast<const sema::FieldSymbol*>(place);
+            if (const auto* id = as->op == "??=" && direct
+                                     ? provedSource(as->value.get(), Form::LocalInit)
+                                     : nullptr) {
+                newUnit();
+                noteIdentifier(*id, Pos::Proved, {}, /*moved=*/true);
+                return;
+            }
             walkExpr(as->value.get());
             return; }
         if (auto* is = dynamic_cast<const ast::IncrementStmt*>(s)) {
@@ -2086,8 +2100,13 @@ struct UnwindIneligibleWalker {
                         ownedFieldStoreNulls(*as->target);
                 }
             }
+            // `k.F ??= y` empties the slot of `y` where the field takes it (§7.7).
+            const bool coalescedSource =
+                as->op == "??=" && as->rhsOwnedAtStore && as->value &&
+                dynamic_cast<const ast::IdentifierExpr*>(
+                    expr_queries::peelMoveAndBang(as->value.get()));
             bool eligibleSource = markedEligibleSource || indexerSetEligibleSource ||
-                                  fieldStoreEligibleSource;
+                                  fieldStoreEligibleSource || coalescedSource;
             expr(as->value.get(), /*consuming=*/!eligibleSource);
             return;
         }
@@ -2581,7 +2600,10 @@ struct MoveOnlyArrayTransferWalker {
             // receiver's own disposal cascade (§28.4) still runs. The #747 walk
             // keeps the marking verbatim — the array case is unchanged.
             if (auto* ixt = dynamic_cast<const ast::IndexExpr*>(as->target.get())) {
-                if (!isSafeOwnedSlotRhs(as->value.get()) && !cdFreeEligibilityWalk)
+                // `a[i] ??= y` empties `y` where the slot takes the value (§7.7).
+                const bool taken = as->op == "??=" && as->rhsOwnedAtStore;
+                if (!taken && !isSafeOwnedSlotRhs(as->value.get()) &&
+                    !cdFreeEligibilityWalk)
                     markIdent(ixt->target.get());
             }
             // #4602: a reassigned local may hold a slot-derived value.
@@ -11598,6 +11620,12 @@ struct StringEscapeWalker {
             expr(ts->value.get(), /*safeRead=*/false); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // `f ??= xs` takes the array on one path and nulls the slot there (§7.7).
+            if (pathSensitiveBranchMode && as->op == "??=" && as->rhsOwnedAtStore &&
+                isTargetIdent(expr_queries::peelMoveAndBang(as->value.get()))) {
+                expr(as->target.get(), /*safeRead=*/true);
+                return;
+            }
             // fix #10660 / #10255: record a write rooted in the tracked local
             // (targetWrittenOut, above). Recording only; the arm below decides.
             if (targetWrittenOut && !(recordDeclareThenAssignSet &&

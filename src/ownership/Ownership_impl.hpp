@@ -2857,6 +2857,19 @@ private:
     // borrowed arm counts unless an arm is owned: that join is mixed, and the
     // mixed-meet rule (K7.3) reports it.
     bool storesProvenBorrow(const ast::Expr& value);
+    // §36.3 *State match on reassignment*: is `as` the store of an unmarked binding read,
+    // which is a borrow, into the local `target` that owns its value? Reports it.
+    bool refuseUnmarkedBindingAtOwnedState(const ast::AssignmentStmt& as,
+                                           const ast::IdentifierExpr& target);
+    // Does the local `sym`, named by `target`, hold a borrow with a source, so that an
+    // owned value may not be stored in it (§36.3)?
+    bool holdsBorrowWithSource(const ast::IdentifierExpr& target, sema::Symbol* sym,
+                               const LocalOwnership& st);
+    // The state match for `??=` over the local `sym`, whose kept value and the stored one meet
+    // as the operands of `??` do (§7.7).
+    bool refusesBindingAtCoalesce(const ast::AssignmentStmt& as,
+                                  const ast::IdentifierExpr& target,
+                                  sema::Symbol* sym, const LocalOwnership& st);
     // Refuse the store of a borrow by `as` into `target`, a local in an owned
     // state (§36.3). True if the store is refused.
     bool refuseBorrowAtOwnedState(const ast::AssignmentStmt& as,
@@ -3138,6 +3151,16 @@ private:
     // maybe-consumed (Ownership_Checks.cpp). // per §28.3 K7.4, v0.359
     bool isPerPathOwnedParam(const sema::ParameterSymbol& ps) const;
     void flagPerPathDisposal(const BlockState& before);
+    // §7.7 *Ownership of `??=`*: what the store takes and what `as.value` moves is
+    // consumed on the path that stores, so it is maybe-consumed after it (K7.4).
+    void recordCoalesceStore(const ast::AssignmentStmt& as, bool borrowAlreadyFlagged);
+    // Those moves, where the store happens. True if the store took a named owner.
+    bool recordCoalesceMoves(const ast::AssignmentStmt& as);
+    void recordMovesAtCoalesce(const ast::Expr& value);
+    sema::ParameterSymbol* owningChoiceParameterRead(const ast::Expr& e) const;
+    void noteEmptiedWhereStored(const ast::Expr& value, const BlockState& before);
+    // `checkBorrowStoreEscape` with the state that those moves leave.
+    bool checkCoalesceStoreEscape(const ast::AssignmentStmt& as);
     void recordMovesInBinaryOperands(const ast::BinaryExpr& be,
                                      bool skipBareMoves);
     // fix #9716 (§28.3's consume table K3.1 / K3.3 / K7.4, v0.360): the

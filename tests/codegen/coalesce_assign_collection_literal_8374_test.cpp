@@ -60,15 +60,16 @@
 // that spells the `??` (non-compound) twin — therefore spells its meet with an
 // OWNED left arm, and still measures what it measured before.
 //
-// The `??=` COMPOUND form (the rows above) is a DIFFERENT meet site and is
-// NOT touched by the #8371 closure: `a ??= [1];` still assigns the literal
-// into the borrowed target, and those rows still pass.
+// The `??=` COMPOUND form (T1-T5, T12 and T13) stores into an `owned`
+// parameter since #11644: a plain one holds a borrow, and section 36.3 says
+// "a borrowed-state LHS requires a borrow (or `null`) RHS".
 //
 // These rows assert the IR-validity and the ASSIGNED VALUE, which is what
 // #8374 is about; the ownership classification of the `??` non-compound meet
 // was a separate defect in a separate pass, and that pass now rejects it.
 //
-//   T1 — the issue's own repro, VERBATIM: `a ??= [1];` over `Array<int>?`.
+//   T1 — the issue's own repro over an `owned` target: `a ??= [1];` over
+//        `Array<int>?`.
 //        RED on the base: the program returned 0 (the assignment was dropped).
 //        NEW: the program runs and returns 1 (`a.Count`).
 //   T2 — the ALREADY-NON-NULL target: the right-hand side is NOT evaluated and
@@ -103,14 +104,14 @@ using bezel::test::runAot;
 
 namespace {
 
-// The issue's own repro, VERBATIM.
+// The issue's own repro. Its parameter is `owned`, as section 36.3 requires.
 constexpr const char* kRepro =
     "module M; import System;\n"
     "public class C\n"
-    "  public static method Bad(a: Array<int>?): int\n"
+    "  public static method Bad(owned a: Array<int>?): int\n"
     "    a ??= [1];\n"
     "    if a = null then return 0; end if;\n"
-    "    return a.Count;\n"
+    "    var n := a.Count; a.Dispose(); return n;\n"
     "  end Bad;\n"
     "  public static method Main(): int\n"
     "    return C.Bad(null);\n"
@@ -131,7 +132,7 @@ std::size_t internalDiagnosticCount(const bezel::DiagnosticEngine& diags) {
 }  // namespace
 
 // ===========================================================================
-// T1 — the issue's own repro, verbatim. RED on the base: the program RAN and
+// T1 — the issue's own repro, `owned` target. RED on the base: it RAN and
 // returned 0 (`a` was still null — the assignment never happened), with the
 // #3025 "??= short-circuit RHS expression failed to lower" warning.
 // ===========================================================================
@@ -155,10 +156,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = runAot(
         "module M8374b; import System;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int>?): int\n"
+        "  public static method Bad(owned a: Array<int>?): int\n"
         "    a ??= [1];\n"
         "    if a = null then return -1; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "  public static method Main(): int\n"
         "    return C.Bad([7,8,9]);\n"
@@ -177,10 +178,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = runAot(
         "module M8374c; import System;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int>?): int\n"
+        "  public static method Bad(owned a: Array<int>?): int\n"
         "    a ??= [1,2,3];\n"
         "    if a = null then return -1; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "  public static method Main(): int\n"
         "    return C.Bad(null);\n"
@@ -200,10 +201,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = runAot(
         "module M8374d; import System;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int>?): int\n"
+        "  public static method Bad(owned a: Array<int>?): int\n"
         "    a ??= [];\n"
         "    if a = null then return -1; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "  public static method Main(): int\n"
         "    return C.Bad(null);\n"
@@ -222,10 +223,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = runAot(
         "module M8374e; import System;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int>?): int\n"
+        "  public static method Bad(owned a: Array<int>?): int\n"
         "    a ??= new Array<int>();\n"
         "    if a = null then return -1; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "  public static method Main(): int\n"
         "    return C.Bad(null);\n"
@@ -369,9 +370,8 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
 // (the `??` twin still lowers to a terminated join and still yields the
 // literal) on a shape that compiles on both arms.
 //
-// NOTE: the `??=` COMPOUND form is a different meet site and is NOT touched
-// by the #8371 closure — its rows above (T1–T5, T9, T12) still spell the
-// borrowed target `a ??= [1];` and still pass.
+// NOTE: the `??=` COMPOUND form is no meet of two arms; its rows above store
+// into an owned target.
 // ===========================================================================
 BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
            coalesce_twin_stays_fixed_sec_7_7) {
@@ -403,10 +403,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = runAot(
         "module M8374l; import System;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int?>?): int\n"
+        "  public static method Bad(owned a: Array<int?>?): int\n"
         "    a ??= [1];\n"
         "    if a = null then return -1; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "  public static method Main(): int\n"
         "    return C.Bad(null);\n"
@@ -426,10 +426,10 @@ BEZEL_TEST(codegen_coalesce_assign_collection_literal_8374,
     auto r = emitAndVerify(
         "module M8374m;\n"
         "public class C\n"
-        "  public static method Bad(a: Array<int>?): int\n"
+        "  public static method Bad(owned a: Array<int>?): int\n"
         "    a ??= [1];\n"
         "    if a = null then return 0; end if;\n"
-        "    return a.Count;\n"
+        "    var n := a.Count; a.Dispose(); return n;\n"
         "  end Bad;\n"
         "end C;\n");
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());

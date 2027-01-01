@@ -6576,7 +6576,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // One of an owning choice type is enrolled whatever the body does with
             // it: a path that moves it clears its slot (§38.4, #7904).
             if (par && par->modifier == "owned" &&
-                (par->autoDropAtScopeEnd ||
+                (par->autoDropAtScopeEnd || par->dischargedByArmTransfer ||
                  isOwningChoiceTypeRef(parameterTypeOf(*par))))
                 lambdaOwnedParams.push_back({psym, slot});
         }
