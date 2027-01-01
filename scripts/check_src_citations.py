@@ -6,9 +6,8 @@ A citation is how a reader finds the authority for what the code does
 claims an authority and spends the reader's time proving the claim false.
 
 Three defect classes were found the first time this ran, at 298 sites:
-  * 165 cited §24.1-§24.7. Spec §24 is now a tombstone -- "Events (retired
-    member kind)" -- whose own text keeps its anchor "for citation stability"
-    but which has no subsections at all.
+  * 165 cited §24.1-§24.7. Spec §24 (Events) says that there is no such
+    member kind, and it has no subsections.
   * 113 were ISSUE numbers wearing a section sigil: `§2923's fix` means #2923.
   * 20 named sections no document has (§35.4.1-.3, §17.1.1, §18.9, §20.5).
 
@@ -152,10 +151,10 @@ def build_section_items_map(root='.'):
     return section_items
 
 # A section that has moved keeps its old heading, followed by one line that
-# says where it is now: `Now [§37.4](#...)`, possibly with a second place
+# says where it is now: `Stated in [§37.4](#...)`, possibly with a second place
 # for a part of it.  A clause citation of the old number is held to the
 # clauses of the places the line names.
-MOVED = re.compile(r'(?m)^#{2,4}\s+(\d+(?:\.\d+)*)\.?\s.*\n+Now (\[.*)$')
+MOVED = re.compile(r'(?m)^#{2,4}\s+(\d+(?:\.\d+)*)\.?\s.*\n+Stated in (\[.*)$')
 MOVED_TO = re.compile(r'\[(?:§|Appendix )([A-Z]?\.?\d+(?:\.\d+)*)\]\(#')
 
 def follow_moved_sections(section_items, root='.'):
@@ -447,8 +446,8 @@ def selftest():
         def put(rel, text): io.open(os.path.join(d, rel), 'w', encoding='utf-8').write(text)
         put('docs/Bezel_Language_Spec.md',
             "# S\n\n**Version 0.375 — x**\n\n"
-            "### 28.2 Contract\n\nNow [§37.1](#a); *Use after* is in [§39.3](#b).\n\n"
-            "#### 28.3.1 Kernel\n\nNow [Appendix F.1](#k).\n\n"
+            "### 28.2 Contract\n\nStated in [§37.1](#a); *Use after* is in [§39.3](#b).\n\n"
+            "#### 28.3.1 Kernel\n\nStated in [Appendix F.1](#k).\n\n"
             "### 28.10 Not a pointer\n\nText.\n\n"
             "### 37.1 Contract\n\n1. First\n2. Second\n\n### 39.3 After\n\n1. A\n2. B\n3. C\n\n"
             "### F.1 Kernel\n\n1. A\n")

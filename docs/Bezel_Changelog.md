@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.388 — December 2026**
+**Companion to the Bezel Language Specification, v0.390 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17600,5 +17600,65 @@ Lambdas and enumerators:
   Implementation, measured on the prerelease `r48-25714df8`: it admits loops over literals and the elements of `xs.ToArray()[0]` and `xs.Where(p).First()`, refuses the element of a collection that a call returns (`s41_1_7983`) and a clause of an atom that binds such a collection (`s17_15_7984`), and has no `owned` in an ascription (`s27_3_7982`). Of the new rejections it follows only a few: 23 of the 29 new `reject` cases still compile there. It types `[1, 2L]` in a loop by its first element (`s29_2_7983`). In six programs that are legal an object is not disposed: `s9_5_7981`, `s15_4_7982`, `s15_4_7983`, `s17_15_7980`, `s17_15_7981` and `s39_2_7982`. The same holds for an owned lambda result in `s27_3_7980` and `s27_3_7985` ([#11323](https://github.com/s8lap/bezel-lang/issues/11323)).
 
   Rule corpus: 54 new cases, numbered from 7980 in the sections 9.5, 15.4, 17.15, 27.3, 29.2, 31.2, 39.2, 39.3 and 41.1. No older case changes its verdict. Requoted: `s28_3_9_0147`, `s39_3_7953`, `s41_1_7998` and `s41_1_8005`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.389 changelog (v0.388 → v0.389)
+
+**Six rulings on borrow sources (2026-12-31).** They concern `??=` into an owned place, borrows in generic bodies, a borrow found `null`, captured locals, and the call of a function value with a `ref` or `out` argument.
+
+- **§7.7, §36.4, Appendix F: the right side of `x ??= e` stands where the right side of `x := e` stands (ruling; [#11644](https://github.com/s8lap/bezel-lang/issues/11644)).** At an `owned` field, an owning slot or a `set(owned)` accessor the store transfers without a marker, where the target is `null`, and the source is maybe-consumed after it. At a local the kept value and the stored one meet. Over a non-nullable target the source keeps its state. Declined: reading the right side as an operand of `??`.
+- **§39.2, §3.6, §14.2, §36.2: in a generic body the use of a borrow is judged at each instantiation (ruling; [#11645](https://github.com/s8lap/bezel-lang/issues/11645)).** This holds for the freeze and for §39.3, where the type of the value turns on a type parameter. Declined: one check at the declaration for every type argument, and no check in generic bodies.
+- **§39.3: a borrow that a test found `null` has no source until it is assigned again (ruling; [#11646](https://github.com/s8lap/bezel-lang/issues/11646)).** No rule of §39.3 rejects a use of it, and it freezes nothing. Declined: treating a write to the field as the end of such a borrow.
+- **§39.2: an assignment to a captured local does not end the borrow that it held before (ruling; [#11647](https://github.com/s8lap/bezel-lang/issues/11647)).** Declined: ending it, for every read or for a direct read only.
+- **§39.3: a holder with several sources, of which only some were disposed, is left to the run-time check (ruling; [#11648](https://github.com/s8lap/bezel-lang/issues/11648)).** A captured local is included. Declined: refusing the use, and ordering the assignments against it.
+- **§39.1: at the call of a function value, a `ref` or plain `out` location receives the borrows that the function value carries (ruling; [#11649](https://github.com/s8lap/bezel-lang/issues/11649)).** Declined: reading the body of the lambda.
+
+**Classification.** Kernel: the K3.1 row names `??=`. No axiom changes. Body-locality: all rulings are local. The rulings on #11644 and #11649 each close a read of freed memory.
+
+**Interface deltas (Appendix E).** No new row. The requirement summary of a public generic declaration can hold the requirement of §39.2 *In a generic body*, and the rows for a gained and a lost requirement read it.
+
+**Documents touched.** Spec §3.6, §7.7, §14.2, §36.2, §36.4, §39.1, §39.2, §39.3, Appendix C and Appendix F (K3.1). Rationale §3.13 and §5.31. Guide 1. The code-generation reference. Six rows in the decline index.
+
+**Migration.**
+
+  Newly rejected: a transfer of `x` while a local that a function value reached through `ref` or `out` is used later, where the function value captures `x` or a borrow of it (transfer after the last use, or make the store in the declaring body); and such a call with a location in which a captured borrow may not be stored, as in `set(ref _field);` over a lambda that captures a local. The same local may not be used after an explicit disposal of `x` where `x` is its only source, as after an `out` argument, and may not be returned or stored where a borrow of `x` may not.
+
+  Newly admitted: a use of a borrow after its field was written, or after its source was disposed or transferred, on a path where a test found the borrow `null`.
+
+  Decided between two readings of the older text. Rejected: a read of `y` after `k.F ??= y;`, and `k.F ??= move y;` (write it without the marker); a transfer of `x` where a captured local that once borrowed `x` is read later, whatever it was assigned in between (use a second local); and a generic body that uses a `T` value after the transfer of the object it was read from, or after an overwrite of the field, at a class. Admitted: a lambda that stores a borrow of a captured local in its own `ref` or `out` parameter; that generic body at `int`; `k.F ??= y;` itself; `z ??= move y;` over a local `z` that owns its value; and a read of a captured local after only one of its sources was disposed.
+
+  Implementation: measured on the prerelease `r48-25714df8`, which is older than `main`: 15 of the 18 new cases that must be rejected still compile. Among them are a read of `y` after `k.F ??= y;`, `k.F ??= move y;`, and a borrow stored through a function value by `ref` or by `out`. It also refuses three programs that are admitted: a new assignment to a local that no lambda captures (`s39_2_7994`), a lambda that stores a borrow of a captured `using var` through its `ref` parameter (`s39_1_7982`), and a transfer beside a borrow that was found `null` (`s39_3_7993`).
+
+  Rule corpus: 34 new cases, numbered from 7980 in the sections 7.7 and 39.1, from 7984 in 39.2 and from 7990 in 39.3. No older case changes its verdict. Requoted: `s15_4_9753` and `s15_4_9754`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.390 changelog (v0.389 → v0.390)
+
+**Remarks on earlier revisions removed (2026-12-31).** An editorial revision: no rule changes. The specification and the standard library state the rules in force. What an earlier text said is recorded here and in the rationale.
+
+- **§28.** The opening no longer tells when the ownership rules left the chapter. It says that other documents cite them by the numbers 28.1 to 28.15. The list of those numbers has a new title, *The section numbers 28.1 to 28.15*, and each entry reads "Stated in §36.2" in place of "Now §36.2".
+- **§22.11 and §24.** Both say that the construct does not exist and what to write in its place. Their titles lose the word "retired", and the remarks on why the section numbers are kept are gone. The `event` member kind was removed at v0.187 and the object-initializer block at v0.188.
+- **§14.4.** The subsection *Historical references* is removed. Its anchor stays.
+- **§22.4 and §27.7.** One remark of the same kind is gone from each.
+- **Appendix F.2.** The rows of A1, A2, A8, A13 and A15 read "Not in use". Rationale §5.26 records each of those axioms.
+- **Standard library §3.4 and §4.16.** Both say that the type does not exist and what to use. Their titles lose the word "retired". `ReadOnlyAsciiByteSpan` was removed at v0.188, and `IReadOnlySpan<TElement>` at v0.336.
+- **Standard library §1.** The failure-signal rule spoke of conditions "declared or re-ruled from this revision forward". It says instead what holds: where a member has a spelling that the rule would place in another band, the entry of the member says so, and the declared spelling holds.
+- **Standard library, elsewhere.** About forty remarks on an earlier text, a removed form or the date of a change are gone or reworded.
+
+`scripts/check_docs.sh` has a new check, HISTORY. It fails when the specification or the standard library names a revision below its version line, or uses one of a few phrases that tell of an earlier text.
+
+**Classification.** Editorial. No rule is added, removed or changed.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** The spec and the standard library. The rationale (§5.26 and one pointer to it), the index of `DECLINED.md`, and the pins of the code-generation reference. `scripts/check_docs.sh`, three scripts that read the entries of §28, and the coverage matrix.
+
+**Migration.**
+
+  Newly rejected: nothing. Newly admitted: nothing.
+
+  Rule corpus: no change to a case.
 
   Doc-example corpus: not regenerated (#1380).
