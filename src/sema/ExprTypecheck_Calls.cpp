@@ -50420,8 +50420,13 @@ TypeRef* ExprTC::substituteReturnType(
         // §28.1 owned-marker erasure (v0.196, #1817 E2): the same rule for a
         // function-type RETURN slot — `() -> owned T` at `T = int` *is*
         // `() -> int`. Same strict gate: the return slot was substituted AND the
-        // substituted return type is value/runtime-managed.
-        bool retOwnedErased = declared->funcReturnOwned &&
+        // substituted return type is value/runtime-managed. `Object` is a class
+        // (§3.1): `() -> owned T` at `T = Object` hands over what it returns.
+        // per §36.2 clause 3, v0.390, #11640
+        const bool isObject = newRet &&
+                              newRet->kind == TypeRef::Kind::Primitive &&
+                              newRet->primitive == PrimitiveType::Object;
+        bool retOwnedErased = declared->funcReturnOwned && !isObject &&
                               newRet != declared->funcReturn &&
                               ownedMarkerErasedAtSubstitutedType(newRet);
         if (!changed) return declared;

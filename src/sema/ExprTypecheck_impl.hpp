@@ -1771,6 +1771,10 @@ private:
     // slot, or a record/enum/choice/builtin value type.
     bool isConcreteSlotReturnType(const TypeRef* t) const;
 
+    // §27.3 *Inferring `owned`*: one path of `lam` returns an owned value and
+    // another a borrow, with no type to decide.
+    void reportMixedLambdaReturns(const ast::LambdaExpr& lam);
+
     // fix #9127 / fix #9146 (§27.1.1 fourth bullet, §28.3.5 rows 1 and 4,
     // v0.359): the ONE definition of the "a plain function value may not be
     // passed where the target's return slot is `owned`" rule, shared by the
@@ -8275,8 +8279,6 @@ private:
     void checkRedundantMoveOnLambdaReturns(const ast::LambdaExpr& lam,
                                            bool returnsOwned,
                                            const TypeRef* declaredRet);
-    // A lambda may be typed more than once.
-    std::unordered_set<const ast::Expr*> redundantLambdaMovesReported_;
 
     // fix #2758 (§23.5, v0.241): "Index arguments are **positional-only**. The
     // named-argument form (`Identifier :=`, §22.5) is not admitted at an index

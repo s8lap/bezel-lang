@@ -44,10 +44,9 @@
 // repro and asserts the FINAL `Res.live == 0`. ASan is on (`runAotChecked`)
 // so a real double-free aborts before the assertion is reached.
 //
-// #11621 (§38.1, v0.387): under a declared `owned` return `return move x;` is
-// the redundant-marker error. The first two rows keep the marker, at a lambda
-// whose return is inferred; the call-argument and returned-lambda rows have an
-// `owned` slot and return `x` bare.
+// #11621 (§38.1, v0.387) and #11640 (§27.3, v0.388): under a declared and under
+// an inferred `owned` return `return move x;` is the redundant-marker error, so
+// every row returns `x` bare.
 //
 // per §28.3, §28.8, v0.294
 
@@ -102,7 +101,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "    while i < 500 do "
         "      const mk := lambda() => do "
         "        var x := new Res(9); "
-        "        return move x; "
+        "        return x; "
         "      end; "
         "      do using var c := mk(); end; "
         "      i := i + 1; "
@@ -129,7 +128,7 @@ BEZEL_TEST(lambda_return_move_own_local_double_free_4049,
         "      var mk: () -> owned Res := lambda() => do "
         "        const inner := lambda() => do "
         "          var y := new Res(7); "
-        "          return move y; "
+        "          return y; "
         "        end; "
         "        do using var d := inner(); end; "
         "        return new Res(8); "

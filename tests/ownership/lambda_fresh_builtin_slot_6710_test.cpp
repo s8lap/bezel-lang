@@ -43,12 +43,13 @@ std::string program(const std::string& members, const std::string& body) {
            "end Program;\n";
 }
 
-void expectFreshBodyRejected(const std::string& members,
-                             const std::string& body) {
+void expectFreshBodyRejected(
+        const std::string& members, const std::string& body,
+        const char* needle =
+            "a lambda body's return path produces a fresh owned value") {
     const JitResult r = bezel::test::runAot(program(members, body));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "a lambda body's return path produces a fresh owned value"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, needle));
 }
 
 }  // namespace
@@ -164,12 +165,14 @@ BEZEL_TEST(lambda_fresh_builtin_slot_6710, every_owned_body_36_4) {
         bezel::test::diagnosticMessageContains(r, "LeakSanitizer"));
 }
 
-// One path hands over, the other lends: no slot fits both (§36.5 rows 1 and 4).
+// One path hands over, the other lends: no slot fits both (§36.5 rows 1 and 4),
+// and with nothing that gives the type the error asks for one (§27.3, v0.388).
 BEZEL_TEST(lambda_fresh_builtin_slot_6710, mixed_paths_have_no_slot_36_5) {
     expectFreshBodyRejected("  public property Pw: W => _w;\n"
                             "  private owned _w: W := new W();\n",
                             "      var f := lambda() => do\n"
                             "        if n > 0 then return new W(); end if;\n"
                             "        return u.Pw;\n      end;\n"
-                            "      n := n + f().N;\n");
+                            "      n := n + f().N;\n",
+                            "its return type cannot be inferred to be `owned` or not");
 }

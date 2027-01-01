@@ -837,11 +837,12 @@ std::unique_ptr<ast::Expr> Parser::parsePrimaryExpressionImpl() {
                     "expected ')' to close lambda parameter list");
             }
         }
-        // §27.3 (v0.217): the optional return-type ascription `":" Type`
+        // §27.3 (v0.217): the optional return-type ascription `":" "owned"? Type`
         // between the parameter list and `=>`. No Type production contains
         // `=>` (function types use `->`, A.5), so the ascription ends
         // deterministically before the arrow.
         if (consumePunctuator(":")) {
+            lam->retOwned = consumeKeyword("owned");  // per §27.3, v0.388
             lam->retType = parseType();
         }
         if (!consumePunctuator("=>")) {

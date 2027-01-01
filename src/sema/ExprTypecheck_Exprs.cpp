@@ -1766,9 +1766,9 @@ void ExprTC::checkIndexArgTypes(const ast::IndexExpr& ix, const ast::Expr& e,
 // unsubstituted callee type parameter).
 // fix #11621 (§38.1, v0.387): the marker rule of a method's return, at a
 // lambda "with such a return". `declaredRet` is the lambda's ascription or the
-// return slot of its target; an inferred return announces nothing. A captured
-// binding is left to the ownership pass, which refuses its transfer whatever
-// the spelling (§38.1 *Captured owned bindings*).
+// return slot of its target; an inferred `owned` return counts as written
+// (§27.3, v0.388). A captured binding is left to the ownership pass, which
+// refuses its transfer whatever the spelling (§38.1 *Captured owned bindings*).
 void ExprTC::checkRedundantMoveOnLambdaReturns(const ast::LambdaExpr& lam,
                                                bool returnsOwned,
                                                const TypeRef* declaredRet) {
@@ -1787,11 +1787,17 @@ void ExprTC::checkRedundantMoveOnLambdaReturns(const ast::LambdaExpr& lam,
                         local->decl->span.end.offset <= lam.span.end.offset
                   : std::any_of(lam.params.begin(), lam.params.end(),
                                 [&](const auto& p) { return p.name == id->name; });
-        if (own && redundantLambdaMovesReported_.insert(value).second)
-            ctx_.diagnostics().report(
-                Severity::Error, value->span.begin,
-                common::redundantReturnMarkerMessage(id->name,
-                                                     !lam.isBlockBody));
+        if (!own) return;
+        // A lambda is typed more than once. An earlier report may have been taken
+        // back with an overload candidate, so ask the engine for it.
+        const std::string message =
+            common::redundantReturnMarkerMessage(id->name, !lam.isBlockBody);
+        const auto& reported = ctx_.diagnostics().diagnostics();
+        if (std::none_of(reported.begin(), reported.end(), [&](const auto& d) {
+                return d.location.offset == value->span.begin.offset &&
+                       d.message == message;
+            }))
+            ctx_.diagnostics().report(Severity::Error, value->span.begin, message);
     });
 }
 
@@ -24185,10 +24191,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // the only way past it. The accepted forms are exactly the
         // programs issue #9040's family needs rejected: their lambda
         // mints a fresh frame into a slot the caller reads as a borrow.
-        // (The legal spelling is `() -> owned W` on the TARGET — a
-        // lambda ascription cannot carry an `owned` marker at all: the
-        // grammar's `owned` appears only in a function type's return
-        // slot, a parameter modifier, and an inline-array element.)
+        // (The legal spelling is `() -> owned W` on the target.)
         //
         // An `owned`-marked TARGET is unaffected: `lamTargetRetOwned`
         // suppresses the check there (§28.8's transferring slot), so the
@@ -24946,7 +24949,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // classes included): a record/struct/enum/value-builtin return
             // carries no heap obligation. // per §36.4, #4027, #10903
             if (!hasAscription && !lamTargetRetOwned && !lamTargetRet &&
-                isConcreteSlotReturnType(inferredReturn)) {
+                (isConcreteSlotReturnType(inferredReturn) ||
+                 (inferredReturn &&
+                  isInScopeTypeParam(inferredReturn->headName()) &&
+                  isInScopeTypeParamRef(inferredReturn) &&
+                  !typeParamGuaranteesValue(inferredReturn->headName())))) {
                 bool sawFresh = false;
                 bool allFresh = true;
                 bool allKnown = true;
@@ -24973,10 +24980,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     *inferredReturnCell_ = true;
                 // One path lends, so the slot is plain and a fresh value on
                 // another path would have no owner. // per §36.5 row 4 (v0.371)
-                if (sawFresh && !allFresh)
-                    checkConcreteSlotLambdaBody(*lam, inferredReturn,
-                                                /*targetOwnedMarker=*/false,
-                                                /*savedCurrentReturnType=*/nullptr);
+                if (sawFresh && !allFresh) reportMixedLambdaReturns(*lam);
             } else if (!lamTargetRetOwned && inferredReturnCell_ &&
                        isConcreteSlotReturnType(inferredReturn)) {
                 // A literal at a plain slot whose type may be an inferred one.
@@ -24987,8 +24991,12 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         *inferredReturnCell_ = true;
                 });
             }
+            if (hasAscription) lamTy->funcReturnOwned = lam->retOwned;
+            // An inferred `owned` return announces the transfer like a written
+            // one. // per §27.3, §38.1, #11640
             checkRedundantMoveOnLambdaReturns(
-                *lam, lamTargetRetOwned, ascribedRet ? ascribedRet : lamTargetRet);
+                *lam, lamTargetRetOwned || lamTy->funcReturnOwned,
+                ascribedRet ? ascribedRet : lamTargetRet);
             ctx_.setExprType(lam, lamTy);
         }
     } else if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&e)) {

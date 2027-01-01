@@ -21798,8 +21798,11 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
                 "return a query such as `xs.Where(...)` or take the parameter `owned`");
         report(
             Severity::Error, re.span.begin,
-            "a borrow cannot be returned as an `owned` value: the lambda is "
-            "checked against a target function type whose return is "
+            std::string("a borrow cannot be returned as an `owned` value: ") +
+            (expectedFnType && expectedFnType != lamTy
+                 ? "the lambda is checked against a target function "
+                   "type whose return is "
+                 : "the return type of the lambda is ") +
             "`owned`, telling the caller it receives a value it must "
             "dispose, but this return expression is a borrow, or a captured "
             "variable from an enclosing scope (a plain parameter, a "

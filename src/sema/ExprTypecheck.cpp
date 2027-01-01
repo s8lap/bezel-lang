@@ -6762,7 +6762,7 @@ void ExprTC::checkAscribedLambdaInitializer(const ast::Expr* init) {
         if (!lam) return;
         if (lam->retType)
             checkConcreteSlotLambdaBody(*lam, ctx_.resolvedType(*lam->retType),
-                                        /*targetOwnedMarker=*/false,
+                                        /*targetOwnedMarker=*/lam->retOwned,
                                         /*savedCurrentReturnType=*/nullptr);
         else
             forEachLambdaReturnValue(*lam, [&](const ast::Expr* returned) {
@@ -6844,6 +6844,21 @@ void ExprTC::checkConcreteSlotLambdaBody(
                     "borrowed source (a captured local/parameter read, "
                     "static storage, or `null` for a nullable slot)");
         }
+    });
+}
+
+void ExprTC::reportMixedLambdaReturns(const ast::LambdaExpr& lam) {
+    producerRowCheckedLambdas_.insert(&lam);
+    forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+        if (!value || dynamic_cast<const ast::NullLiteralExpr*>(value) ||
+            !lambdaReturnIsFreshOwned(lam, *value))
+            return;
+        ctx_.diagnostics().report(
+            Severity::Error, value->span.begin,
+            "this path of the lambda returns a fresh owned value and another path "
+            "returns a borrow, so its return type cannot be inferred to be `owned` or "
+            "not; write one, such as `lambda(): owned T => …`, or give the lambda a "
+            "target type (§27.3)");
     });
 }
 
@@ -14741,8 +14756,9 @@ void ExprTC::checkAssignableRows(
                 producerRowCheckedLambdas_.erase(lamFrom);
             }
             if (lamFrom && lamFrom->retType && from->funcReturn &&
-                !functionSlotConvertible(from->funcReturn, to->funcReturn,
-                                         isSubtype, "")) {
+                (!functionSlotConvertible(from->funcReturn, to->funcReturn,
+                                          isSubtype, "") ||
+                 (lamFrom->retOwned && !to->funcReturnOwned))) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
                     std::string("the ") + what + " is a lambda whose "

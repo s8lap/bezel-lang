@@ -9950,6 +9950,11 @@ void Resolver::resolveTypesInExpr(const ast::Expr& e, Scope* scope) {
         // Type too — resolve it so ExprTypecheck can read it via
         // resolvedType() and treat it as the lambda's declared return type.
         if (lam->retType) resolveType(*lam->retType, scope);
+        // per §27.3 (v0.388): an `owned` ascription is "under the rules for a
+        // method's return type".
+        if (lam->retOwned && lam->retType)
+            checkOwnedDeclType(ctx_.resolvedType(*lam->retType),
+                               lam->span.begin, "a lambda's return type");
         // fix #5111 (§14.6, v0.307): a lambda is ITS OWN function — locals
         // are function-scoped (§21.1), and a lambda body's own locals must
         // not leak into the enclosing method's `currentAnnotatedLocals_`

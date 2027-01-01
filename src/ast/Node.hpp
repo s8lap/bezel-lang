@@ -1498,6 +1498,7 @@ struct LambdaExpr : Expr {
     // parameter list and `=>`. Null when absent (all pre-v0.217 inference
     // unchanged); a Unit type here declares a procedure lambda.
     std::unique_ptr<Type> retType;
+    bool retOwned = false;  // `lambda(…): owned T => …` (§27.3, v0.388)
     bool isBlockBody = false;
     std::unique_ptr<Expr> exprBody;  // populated when !isBlockBody
     std::vector<std::unique_ptr<Stmt>> stmts; // populated when isBlockBody

@@ -1144,19 +1144,24 @@ const BuiltinOwnedReturn* builtinOwnedReturnOf(const ast::CallExpr& call,
     // `SharedEventSource`. There the row alone decides: the one name that also
     // has an overload without `owned` (`Encoding.GetBytes`) is always typed.
     const sema::TypeRef* rt = ctx.exprType(call);
+    // `Object` "is a class" (§3.1), which its TypeRef records as a primitive.
+    const bool isObject = rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+                          rt->primitive == sema::PrimitiveType::Object;
     const std::string_view result = rt ? headOf(*rt) : std::string_view();
-    if (rt && result.empty()) return nullptr;
+    if (rt && result.empty() && !isObject) return nullptr;
     // A row that names its result (`Subscription`, `Shared`) is decided by
     // that name. One whose result is a type parameter (`Pop(): owned T`) owns
-    // only what `T` is here.
+    // only what `T` is here. Where that is a type parameter of the code around
+    // the call, the declared mode stands, as it does at a call of a method that
+    // the program declares. // per §36.4, §36.6, §27.3, v0.390, #11640
     const auto admitted =
         [&](const BuiltinOwnedReturn* row) -> const BuiltinOwnedReturn* {
         if (!row || !row->result.empty()) return row;
         const bool ownable =
             rt &&
-            (isClassLikeResult(rt) ||
+            (isObject || isClassLikeResult(rt) ||
              (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
-              (isTaskFamilyHead(rt->headName()) ||
+              (rt->isResolvedTypeParam() || isTaskFamilyHead(rt->headName()) ||
                isIterableInterfaceHead(rt->headName()))));
         return ownable ? row : nullptr;
     };
