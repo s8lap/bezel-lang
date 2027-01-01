@@ -25678,6 +25678,38 @@ static bool holdsLoopJump(const ast::Stmt& s) {
     return jumps;
 }
 
+void MethodOwnership::noteFinallyOfJump(const ast::TryStmt& statement) {
+    if (statement.finallyBody.empty()) return;
+    std::vector<std::pair<const ast::Stmt*, std::string_view>> loops;
+    std::vector<std::pair<const ast::Stmt*, std::string_view>> jumps;
+    const auto note = [&](const ast::Stmt& part) {
+        if (const auto* each = dynamic_cast<const ast::ForStmt*>(&part))
+            loops.emplace_back(each, each->label);
+        else if (const auto* loop = dynamic_cast<const ast::WhileStmt*>(&part))
+            loops.emplace_back(loop, loop->label);
+        else if (const auto* out = dynamic_cast<const ast::BreakStmt*>(&part))
+            jumps.emplace_back(out, out->label);
+        else if (const auto* next = dynamic_cast<const ast::ContinueStmt*>(&part))
+            jumps.emplace_back(next, next->label);
+    };
+    const auto none = [](const ast::Expr&) {};
+    for (const auto& s : statement.body)
+        if (s) walkStmtDeep(*s, none, note);
+    for (const auto& arm : statement.catches)
+        if (arm.body) walkStmtDeep(*arm.body, none, note);
+    // One whose loop is inside the `try` does not leave it.
+    const bool leaves = std::any_of(jumps.begin(), jumps.end(), [&](const auto& jump) {
+        return std::none_of(loops.begin(), loops.end(), [&](const auto& loop) {
+            const std::uint32_t at = jump.first->span.begin.offset;
+            return at > loop.first->span.begin.offset && at < loop.first->span.end.offset &&
+                   (jump.second.empty() || jump.second == loop.second);
+        });
+    });
+    if (leaves)
+        finallyOfJump_.emplace_back(statement.finallyBody.front()->span.begin.offset,
+                                    statement.finallyBody.back()->span.end.offset);
+}
+
 bool MethodOwnership::throwSkips(const LoopBodyScan& loop, std::uint32_t site) const {
     const TryBody* around = nullptr;
     for (std::uint32_t inner = UINT32_MAX;; inner = around->begin) {
@@ -26619,6 +26651,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     if (auto* ts = dynamic_cast<const ast::TryStmt*>(&s)) {
         // §28.3 (#1741): try / catch / finally bodies may execute partially or
         // not at all — conditional, so raise the depth (sound over-rejection).
+        noteFinallyOfJump(*ts);
         ++borrowUseCondDepth_;
         ++borrowUseTryDepth_;
         if (!ts->body.empty())
@@ -27498,7 +27531,7 @@ sema::LocalSymbol* MethodOwnership::borrowingRefOutLocal(
 void MethodOwnership::collectRefOutLocationSources(const ast::CallExpr& call) {
     // An `out` argument ends the borrow that the local held, where the call is
     // sure to run (§39.2). The call that throws leaves it, so only outside a `try`.
-    const bool runs = &call == borrowUseStatementCall_;
+    const bool runs = &call == borrowUseStatementCall_ && !behindNullTest(call);
     for (const ast::CallArgument& arg : call.args) {
         if (const auto* id =
                 dynamic_cast<const ast::IdentifierExpr*>(arg.value.get());
@@ -28027,7 +28060,16 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         });
     };
     // Whether every path from the consume reaches an assignment of `rebinds`, which
-    // stand at one nesting around it: no `break` or `continue` is in between.
+    // stand at one nesting around it: no `break` or `continue` is in between, and none
+    // runs a `finally` that holds the consume and then goes past the assignment (§31.2).
+    const auto jumpsPast = [&](const BorrowRebind& r) {
+        return std::any_of(finallyOfJump_.begin(), finallyOfJump_.end(),
+                           [&](const auto& block) {
+                               return consumeOffset >= block.first &&
+                                      consumeOffset <= block.second &&
+                                      r.end > block.second;
+                           });
+    };
     const auto reboundAfter = [&](const auto& rebinds,
                                   std::uint32_t before = UINT32_MAX) {
         const auto of = rebinds.find(holder);
@@ -28036,6 +28078,7 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
                            [&](const BorrowRebind& r) {
                                return r.end >= consumeOffset && r.end < before &&
                                       (!r.joined || r.begin >= consumeOffset) &&
+                                      !jumpsPast(r) &&
                                       std::none_of(borrowJumps_.begin(),
                                                    borrowJumps_.end(),
                                                    [&](std::uint32_t jump) {

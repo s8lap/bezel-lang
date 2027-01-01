@@ -2287,6 +2287,10 @@ private:
     // the loop catches it and goes on there, and no loop comes back to it.
     bool throwSkips(const LoopBodyScan& loop, std::uint32_t site) const;
     std::vector<std::uint32_t> borrowJumps_;  // every `break` and `continue`
+    // The `finally` blocks, by begin and end, that a `break` or `continue` of their `try`
+    // runs on its way to another place than the code after them.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> finallyOfJump_;
+    void noteFinallyOfJump(const ast::TryStmt& statement);
     // Every expression that may throw, `return` and `yield return`: each may leave a
     // loop for a `catch` or a `finally`.
     std::vector<std::uint32_t> borrowThrows_;
