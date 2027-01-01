@@ -3541,9 +3541,7 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // rejected at the store site. See the declaration comment for the
         // full rule; independent of the §28.6 capability check above.
         checkCollectionBorrowStoreEscape(*call);
-        // fix #6630 (§28.3 sink rule, v0.340): a receiver-capturing lambda
-        // stored into any builtin collection.
-        checkReceiverCaptureCollectionStore(*call);
+        checkFunctionValueSlots(e);
         // fix #5145 (§28.3 *A `ref` or plain `out` location outlives the
         // call*, v0.330): the CALLER's half of the rule that
         // checkBorrowStoreEscape's `Dest::OutParam` leg enforces inside the
@@ -6254,6 +6252,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
         // is a store position too; the statement walk reaches only a call
         // that is a statement. Once per call node. // per §15.4
         checkSec154FreshStoreCall(*call);
+        checkFunctionValueSlots(e);
         // Treat the callee as a member-access-target for discharge
         // tolerance (so `x.M(x)` doesn't flag x).
         if (call->callee) checkRead(*call->callee, true);
@@ -6551,6 +6550,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
     // and every binding path already runs `recordMovesIn` for exactly that, so
     // reusing it would double-process each of those. // per §28.8, §22.10
     if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        checkFunctionValueSlots(e);
         const CalleeFormals ctorParams = resolveCtorParams(*ne, ctx_);
         std::size_t pos = 0;
         for (const auto& a : ne->args) {
@@ -6601,6 +6601,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
     // §15.4: a collection literal's elements (and a dict literal's keys) are
     // ordinary read positions. // per §15.4
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        checkFunctionValueSlots(e);
         for (const auto& k : cl->keys) readOperand(k.get());
         for (const auto& el : cl->elements) {
             readOperand(el.get());
@@ -6634,6 +6635,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
         return;
     }
     if (auto* ncc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        checkFunctionValueSlots(e);
         if (ncc->callee && !isTopLevelConsumingForm(*ncc->callee))
             checkRead(*ncc->callee, /*selfTarget=*/true);
         std::size_t pos = 0;
@@ -11282,6 +11284,15 @@ bool MethodOwnership::isRefOutParam(sema::Symbol* sym) const {
 
 // fix #4709 (§27.5 / §28.3, v0.298/v0.307): see the declaration in
 // Ownership_impl.hpp.
+bool MethodOwnership::isPlainBorrowParamOfALambda(const sema::Symbol& sym) const {
+    const auto* parameter = dynamic_cast<const sema::ParameterSymbol*>(&sym);
+    return parameter && parameter->modifier.empty() &&
+           !methodParamSet_.count(const_cast<sema::Symbol*>(&sym)) &&
+           isBorrowableOwnedSinkType(parameter->declType
+                                         ? ctx_.resolvedType(*parameter->declType)
+                                         : parameter->resolvedDeclType);
+}
+
 bool MethodOwnership::isPlainBorrowParam(sema::Symbol* sym) {
     if (!sym) return false;
     auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
@@ -11945,7 +11956,8 @@ void MethodOwnership::checkRefOutLambdaCaptureOnStore(
         // `obj.Prop := …`; the bare-IdentifierExpr arm above handles
         // `Prop := …` (field, property, out-param). This arm handles
         // `Items[i] := …`, whatever holds the collection.
-        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get())) {
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get());
+            ix && !isCollectionSlot(*as.target)) {
             if (const auto* base = dynamic_cast<const ast::IdentifierExpr*>(
                     ix->target.get())) {
                 dest = Dest::Field;
@@ -13678,6 +13690,7 @@ void MethodOwnership::checkReceiverCaptureOnStore(
     // fix #9710: no receiver needed — the pattern-binding leg of
     // checkReceiverCaptureAtSink judges every body.
     if (as.op != ":=" || !as.target || !as.value) return;
+    if (isCollectionSlot(*as.target)) return;  // checkFunctionValueSlotStore
     // §28.3 *Function-typed holders* (v0.339): "a field (a `scoped` field
     // excepted)" — a `scoped` field stores under §28.14's storage-bounded
     // admission instead, judged by that section's own checks.
@@ -13708,43 +13721,96 @@ void MethodOwnership::checkReceiverCaptureOnStore(
     checkReceiverCaptureAtSink(*as.value, what);
 }
 
-void MethodOwnership::checkReceiverCaptureCollectionStore(
-    const ast::CallExpr& call) {
-    // fix #9710: no receiver needed (see checkReceiverCaptureOnStore).
-    if (!call.callee) return;
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
-    if (!ma || !ma->target) return;
-    const std::string_view m = ma->member;
-    const bool storing = m == "Add" || m == "Insert" || m == "TryAdd" ||
-                         m == "AddFirst" || m == "AddLast" ||
-                         m == "AddBefore" || m == "AddAfter" || m == "Push" ||
-                         m == "Enqueue";
-    // (`GetOrAdd`'s factory is invoked, not stored: its RESULT is the stored
-    // value, so a receiver-capturing factory lambda is not this leg's.)
-    if (!storing) return;
-    // A builtin collection (a Named TypeRef with no user declaration, cf.
-    // checkCollectionBorrowStoreEscape). "Any collection" — a local one
-    // included — is a function-typed holder (§28.3), so the receiver's own
-    // scope is not consulted.
-    const sema::TypeRef* tt = ctx_.exprType(*ma->target);
-    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
+// The event types of stdlib §6.5.
+static bool isEventHead(std::string_view head) {
+    return head == "IEvent" || head == "EventSource" || head == "IAsyncEvent" ||
+           head == "AsyncEventSource" || head == "ISharedEvent" ||
+           head == "SharedEventSource";
+}
+
+// §39.1, *Function-typed holders*: see the header.
+void MethodOwnership::checkFunctionValueSlots(const ast::Expr& e,
+                                              bool fromLambdaBody) {
+    const auto element = [&](const ast::Expr* value, const std::string& what) {
+        if (value) refuseFunctionValueInSlot(*value, what, fromLambdaBody);
+    };
+    if (const auto* literal =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        const sema::TypeRef* type = ctx_.exprType(e);
+        const std::string what =
+            type && type->kind == sema::TypeRef::Kind::InlineArray
+                ? "stored in an inline-array slot (`[...]`)"
+                : "stored in a collection (`[...]`)";
+        for (const auto& key : literal->keys) element(key.get(), what);
+        for (const auto& value : literal->elements) element(value.get(), what);
         return;
-    for (const ast::CallArgument& a : call.args) {
-        if (!a.value) continue;
-        const std::string what = std::string("stored in a collection (`.") +
-                                 std::string(m) + "(...)`)";
-        // The receiver leg, the #9710 pattern-binding leg, and #6767's
-        // per-instantiation record (a generic record's capture is decided at
-        // each instantiation). One diagnostic per call.
-        if (checkReceiverCaptureAtSink(*a.value, what)) return;
-        bool reported = false;
-        forEachSinkCapture(*a.value, [&](const ast::IdentifierExpr& id,
-                                         sema::Symbol* sym) {
-            reported = reported ||
-                       reportParameterCaptureInCollection(id, sym, what);
-        });
-        if (reported) return;
     }
+    if (const auto* made = dynamic_cast<const ast::NewExpr*>(&e)) {
+        for (std::size_t i = 0; i < made->args.size(); ++i)
+            if (collectionFillHolderIsFunctionTyped(*made, &made->args, i))
+                element(made->args[i].value.get(),
+                        "stored in a collection (the `fill` argument)");
+        return;
+    }
+    const ast::Expr* callee = nullptr;
+    const std::vector<ast::CallArgument>* args = nullptr;
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+        callee = call->callee.get();
+        args = &call->args;
+    } else if (const auto* call =
+                   dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        callee = call->callee.get();
+        args = &call->args;
+    }
+    const std::string_view m = functionSlotStoreMember(callee);
+    if (m.empty()) return;
+    const std::string what =
+        "stored in a collection (`." + std::string(m) + "(...)`)";
+    for (const ast::CallArgument& a : *args) element(a.value.get(), what);
+}
+
+std::string_view MethodOwnership::functionSlotStoreMember(
+    const ast::Expr* callee) const {
+    const ast::Expr* receiver = nullptr;
+    std::string_view m;
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+        receiver = ma->target.get();
+        m = ma->member;
+    } else if (const auto* nm =
+                   dynamic_cast<const ast::NullCondMemberExpr*>(callee)) {
+        receiver = nm->target.get();
+        m = nm->member;
+    }
+    if (!receiver) return {};
+    // A builtin collection (a Named TypeRef with no user declaration, cf.
+    // checkCollectionBorrowStoreEscape). "Any collection slot" is a holder, one
+    // of a local collection included, so the receiver's own scope is not
+    // consulted. An event is no collection: its `Add` takes a `scoped` handler
+    // (§40.1).
+    const sema::TypeRef* type = ctx_.exprType(*receiver);
+    if (!type || type->kind != sema::TypeRef::Kind::Named ||
+        type->declaration || isEventHead(type->headName()))
+        return {};
+    // `Fill` of a span view copies its argument into every slot (stdlib §4.14,
+    // §4.15).
+    if (isBorrowingCollectionElementStoreMember(m) ||
+        (m == "Fill" && common::isBuiltinSpanViewType(type)))
+        return m;
+    // `GetOrAdd` stores what its factory returns, which carries the factory's
+    // own source set (§39.1, *Provenance* clause 4; stdlib §4.8).
+    const bool functionValues =
+        type->genericArgs.size() == 2 && type->genericArgs[1] &&
+        type->genericArgs[1]->kind == sema::TypeRef::Kind::Function;
+    return m == "GetOrAdd" && functionValues ? m : std::string_view{};
+}
+
+bool MethodOwnership::isCollectionSlot(const ast::Expr& target) const {
+    const auto* ix = dynamic_cast<const ast::IndexExpr*>(&target);
+    const sema::TypeRef* type =
+        ix && ix->target ? ctx_.exprType(*ix->target) : nullptr;
+    return type && (type->kind == sema::TypeRef::Kind::InlineArray ||
+                    (type->kind == sema::TypeRef::Kind::Named &&
+                     !type->declaration));
 }
 
 bool MethodOwnership::isFunctionValue(const ast::Expr& value) const {
@@ -13758,6 +13824,78 @@ bool MethodOwnership::isFunctionValue(const ast::Expr& value) const {
                    methodReferenceCaptureId(*peeled);
     });
     return function;
+}
+
+void MethodOwnership::checkFunctionValueSlotStore(const ast::AssignmentStmt& as,
+                                                  bool fromLambdaBody) {
+    if (!as.target || !as.value || !isCollectionSlot(*as.target)) return;
+    const auto& ix = static_cast<const ast::IndexExpr&>(*as.target);
+    const sema::TypeRef* type = ctx_.exprType(*ix.target);
+    const bool inlineArray = type->kind == sema::TypeRef::Kind::InlineArray;
+    const std::string what = inlineArray
+                                 ? "stored in an inline-array slot (`[i] := ...`)"
+                                 : "stored in a collection (`[i] := ...`)";
+    // The key of a dictionary is stored as its value is.
+    if (!inlineArray)
+        for (const ast::CallArgument& key : ix.indices)
+            if (key.value)
+                refuseFunctionValueInSlot(*key.value, what, fromLambdaBody);
+    refuseFunctionValueInSlot(*as.value, what, fromLambdaBody);
+}
+
+bool MethodOwnership::refuseFunctionValueInSlot(const ast::Expr& value,
+                                                const std::string& what,
+                                                bool fromLambdaBody) {
+    if (slotValuesRefused_.count(&value)) return true;
+    // The receiver leg, the #9710 pattern-binding leg, and #6767's
+    // per-instantiation record (a generic record's capture is decided at
+    // each instantiation). One diagnostic per value.
+    bool refused = checkReceiverCaptureAtSink(value, what);
+    const auto refuse = [&](const ast::Expr& at, const std::string& captures) {
+        refused = true;
+        report(Severity::Error, at.span.begin,
+               "closure " + what + " " + captures +
+                   "and a function value with a source may not be stored in any "
+                   "collection or inline array (§39.1, the sink rule; copy the "
+                   "data the closure needs into a local and capture that)");
+    };
+    forEachSinkCapture(value, [&](const ast::IdentifierExpr& id,
+                                  sema::Symbol* sym) {
+        if (refused || !sym || lambdaInDeclares(value, *sym)) return;
+        if (reportParameterCaptureInCollection(id, sym, what)) {
+            refused = true;
+        } else if (isRefOutParam(sym)) {
+            refuse(id, "captures `" + std::string(sym->name) +
+                           "`, a `ref` or `out` parameter, whose location lasts "
+                           "for this call, ");
+        } else if (fromLambdaBody &&
+                   (isOwnedTrackedLocalInEnclosingFrame(sym) ||
+                    (dynamic_cast<sema::ParameterSymbol*>(sym) &&
+                     symbolIsOwnedObligation(sym)))) {
+            refuse(id, "captures `" + std::string(sym->name) +
+                           "`, whose value ends with its scope, ");
+        } else if (fromLambdaBody && isPlainBorrowParamOfALambda(*sym)) {
+            refuse(id, "captures `" + std::string(sym->name) +
+                           "`, a plain (borrowing) parameter — its source is this "
+                           "call, ");
+        }
+    });
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        if (refused) return;
+        const ast::Expr* function = peelTopCastBang(&arm);
+        if (!isFunctionValue(*function)) return;
+        const sema::Symbol* source = ownedLocalBorrowSource(
+            *function, OwnedSourceKinds::LocalOrOwnedParam);
+        if (!source && fromLambdaBody)
+            source = enclosingFrameOwnedLocalBorrowSource(
+                *function, OwnedSourceKinds::LocalOrOwnedParam);
+        if (source)
+            refuse(*function, "carries a borrow of `" +
+                                  std::string(source->name) +
+                                  "`, whose value ends with its scope, ");
+    });
+    if (refused && !suppressDiag_) slotValuesRefused_.insert(&value);
+    return refused;
 }
 
 bool MethodOwnership::reportParameterCaptureInCollection(
@@ -17348,9 +17486,8 @@ MethodOwnership::owningMatchOuterCollectionRoot(
 // A receiver declared INSIDE the construct (an arm-local collection, a
 // pattern binding) dies with the arm, so this leg does not judge a store
 // into it: for a borrow (`gs.Add(b)`) §28.11 admits it, and for a closure
-// the §28.3.8 *Function-typed holders* rule ("any collection slot") rejects
-// it, which is open issue #9358's business, not this leg's. Any other receiver (`this`, a field, a parameter, a local declared before
-// the `case`) outlives the arm's own block.
+// checkFunctionValueSlots refuses it. Any other receiver (`this`, a field, a
+// parameter, a local declared before the `case`) outlives the arm's own block.
 bool MethodOwnership::checkOwningMatchArmCollectionStore(
         const ast::CallExpr& call, const OwningMatchArmEscapeCtx& cx) {
     if (cx.silent || !cx.transferred || !cx.aliases || !cx.construct)
@@ -17406,6 +17543,9 @@ bool MethodOwnership::checkOwningMatchArmCollectionStore(
         }
         if (!root) continue;
         const std::string name(root->name);
+        // Reported here: checkFunctionValueSlots skips the value.
+        if (viaCapture && !suppressDiag_)
+            slotValuesRefused_.insert(a.value.get());
         report(
             Severity::Error, a.value->span.begin,
             std::string("this `.") + std::string(ma->member) + "(...)` " +
@@ -23596,6 +23736,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
 
     for (const ast::CallArgument& a : call.args) {
         if (!a.value) continue;
+        if (isFunctionValue(*a.value)) continue;  // checkFunctionValueSlots
 
         // §9.7 (v0.180, #1540): a borrow-bearing record copied into a
         // collection that ESCAPES this method (the receiver is `this`/
@@ -24681,6 +24822,8 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     // outlives this method (`this`/`base`, a field, a parameter, or a chain
     // reachable through a field); `Local` defers to the declaring-block depth
     // comparison. An unrooted/complex root is conservatively left unclassified.
+    if (isFunctionValue(*as.value)) return false;  // checkFunctionValueSlotStore
+
     enum class RecvKind { Unknown, Escapes, Local };
     RecvKind kind = RecvKind::Unknown;
     sema::LocalSymbol* recvLocal = nullptr;
@@ -45879,8 +46022,8 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
     });
     if (arms) return ofArm;
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
-        // A local collection literal holding the callback is a local binding;
-        // the CARRIER classification makes its later escape the sink.
+        // The element itself is refused (`callBoundedWalkExpr`); the CARRIER
+        // classification serves an element that is a task or a frame.
         for (const auto& k : cl->keys)
             if (k)
                 if (sema::ParameterSymbol* s = callBoundedSourceOf(*k))
@@ -45932,8 +46075,8 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
 // mere alias of the parameter: it is a NEW runtime-managed value that
 // CARRIES the parameter's reference (the caller's closure cell).
 //
-// WHY THE MIXED MERGE IS THE SINK AND THE ALL-BORROW MERGE IS NOT. The
-// merge's own reference makes it an owned value, and §28.3.8's *sink rule*
+// WHY THE MIXED MERGE IS A SINK OF ITS OWN. The merge's own reference makes it
+// an owned value, and §28.3.8's *sink rule*
 // (v0.360) reads the SOURCE SET of a function value placed in an
 // announcement-erasing position: "While its source set is non-empty, a
 // function value may not be stored in a field, in any collection, in a
@@ -45944,12 +46087,8 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
 // (§28.11's element-slot policy: a runtime-managed-reference element in a
 // borrowing collection is a shared-reference slot) may not receive it.
 //
-// The ALL-BORROW merge (`if c then g else g`) is a BORROW of the parameter
-// (§28.3.4's meet: borrowed ⊓ borrowed = borrowed), so its store is
-// §28.11's *borrowing collections* rule — "stores the borrow; the element's
-// source must outlive the collection's use of it" — which a purely local
-// collection satisfies; and the DIRECT spelling (the parameter itself stored
-// in a collection) is #5518's open question, which this lane does not decide.
+// The ALL-BORROW merge (`if c then g else g`) is the parameter itself, which
+// `callBoundedSourceOf` follows as it follows the direct spelling.
 sema::ParameterSymbol* MethodOwnership::callBoundedMixedMergeSource(
     const ast::Expr& e) {
     // No call-bounded parameter in this body: no merge can carry one.
@@ -46593,6 +46732,12 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
                         a.value->span.begin, src->name,
                         "stored into a collection reachable beyond the call");
                     continue;
+                } else if (!functionSlotStoreMember(callee).empty() &&
+                           isFunctionValue(*a.value)) {
+                    // §40.1: "stored into any collection, a local one included".
+                    reportCallBoundedHolderStore(*a.value, src->name,
+                                                 "stored into a collection");
+                    continue;
                 } else if (mergeSrc && builtinCollectionStoreCallee(callee)) {
                     // fix #9506 (§28.3.8 *sink rule* / §28.14, v0.360): the
                     // MIXED conditional's MERGE stored into a collection. The
@@ -46702,10 +46847,19 @@ void MethodOwnership::callBoundedWalkExpr(const ast::Expr& e) {
         return;
     }
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
-        for (const auto& k : cl->keys)
-            if (k) callBoundedWalkExpr(*k);
-        for (const auto& el : cl->elements)
-            if (el) callBoundedWalkExpr(*el);
+        // An element is a store in a collection or inline-array slot (§39.1,
+        // *Function-typed holders*).
+        for (const auto* part : {&cl->keys, &cl->elements})
+            for (const auto& el : *part) {
+                if (!el) continue;
+                const sema::ParameterSymbol* src =
+                    isFunctionValue(*el) ? callBoundedSourceOf(*el) : nullptr;
+                if (src)
+                    reportCallBoundedHolderStore(*el, src->name,
+                                                 "stored into a collection");
+                else
+                    callBoundedWalkExpr(*el);
+            }
         return;
     }
     if (auto* isx = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {

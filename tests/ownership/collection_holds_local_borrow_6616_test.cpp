@@ -83,8 +83,6 @@ BEZEL_TEST(collection_holds_local_borrow_6616,
              {"record in an entry",
               made("var a := new Dictionary<int, W>(); a[1] := new W(d); return a;",
                    "Dictionary<int, W>")},
-             {"closure", made("var a: Array<() -> int> := [lambda() => d.N]; return a;",
-                              "Array<() -> int>")},
              {"ToArray", made("var a: Array<C> := [d]; return a.ToArray();")},
              {"ToArray of a query",
               made("var a: Array<C> := [d]; var b := a.Where(lambda(x) => x.N > 1)"
@@ -102,6 +100,15 @@ BEZEL_TEST(collection_holds_local_borrow_6616,
              {"field, Add", stored("var a := new Array<C>(); a.Add(d); L := a;")}},
             "borrow of `"),
         std::string{});
+    // A closure is refused where it is stored as well (§39.1, the sink rule).
+    const auto closure = bezel::test::runAot(
+        made("var a: Array<() -> int> := [lambda() => d.N]; return a;",
+             "Array<() -> int>"));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(closure));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        closure, "returned collection holds a borrow of `d`"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        closure, "closure stored in a collection (`[...]`) carries a borrow of `d`"));
 }
 
 // The collection "is a transit point, not a source" (§41.1): what it holds is judged

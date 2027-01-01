@@ -322,23 +322,24 @@ BEZEL_TEST(codegen_1073_closure_arg, sync_iterator_callee_no_double_release_spec
 }
 
 // ===========================================================================
-// F — §28.14's admitted "purely local collection" sink: the callee stores the
-// callback in a local Array and invokes it through the collection. The local
-// collection holds no independent +1, so the caller's post-call release is the
-// only drop — and must still be exactly one.
+// F — the closure a local collection holds is passed as the argument and bound to
+// a local of the callee: the slot's reference and the call's must each be given
+// back exactly once. (The collection is the caller's: a callee may not store a
+// plain function-typed parameter in "any collection, a local one included",
+// §40.1, v0.388.)
 // ===========================================================================
 BEZEL_TEST(codegen_1073_closure_arg, local_collection_sink_released_once_spec_28_14) {
     auto r = runAotChecked(
         "module M; "
         "class C "
         "  public static method Run(f: () -> int): int "
-        "    using var xs: Array<() -> int> := []; "
-        "    xs.Add(f); "
         "    var g := f; "
-        "    return xs[0]() + g(); "
+        "    return f() + g(); "
         "  end Run; "
         "  public static method Main(): int "
-        "    return C.Run(lambda () => 3); "
+        "    using var xs: Array<() -> int> := []; "
+        "    xs.Add(lambda () => 3); "
+        "    return C.Run(xs[0]); "
         "  end Main; "
         "end C;");
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));

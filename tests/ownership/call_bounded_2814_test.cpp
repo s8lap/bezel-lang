@@ -1,19 +1,15 @@
-// Ownership tests for §28.14's CALL-BOUNDED DEFAULT (v0.177, #1419).
+// Ownership tests for §40.1's *The call-bounded default* (v0.388, #1419).
 //
 // "A function-typed parameter declared without `scoped` is call-bounded: the
-// callee receives the callback for the duration of the call only. Within the
+// callee receives the callback for the duration of the call only … Within the
 // callee the callback may be invoked, bound to locals, and passed on as an
-// argument to another call-bounded parameter; it may not be stored in a field
-// of any object, stored into any collection that is itself reachable beyond
-// the call (a parameter, a borrow, or a field — a purely local collection is
-// a local binding), returned, captured by a closure that itself escapes the
-// callee (judged by these same rules, applied transitively), or forwarded
-// into a `scoped` parameter position. … These obligations are
-// compiler-verified for user-authored callees."  — §28.14, v0.177
+// argument to another call-bounded parameter … It may not be: stored in a field
+// of any object …; stored into any collection, a local one included …; returned;
+// captured by a closure that itself escapes the callee (judged by these same
+// rules, applied transitively); forwarded into a `scoped` parameter position."
 //
-// "The caller side is correspondingly unrestricted: any closure —
-// capture-bearing or not — may be passed to a call-bounded parameter, since
-// every captured source trivially outlives the call."  — §28.14, v0.177
+// The caller side is unrestricted: any closure may be passed to a call-bounded
+// parameter, since every captured source outlives the call.
 
 #include <string>
 
@@ -85,9 +81,9 @@ BEZEL_TEST(call_bounded_2814, plain_to_plain_forwarding_clean) {
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// §28.14 v0.177: storing into a PURELY LOCAL collection is a local binding —
-// clean.
-BEZEL_TEST(call_bounded_2814, store_into_local_collection_clean) {
+// §40.1, v0.388: a plain function-typed parameter may not be "stored into any
+// collection, a local one included".
+BEZEL_TEST(call_bounded_2814, store_into_local_collection_rejected) {
     auto r = parseAndCheckOwnership(
         "module M; class C "
         "  public static method Run(f: () -> int): int "
@@ -96,7 +92,10 @@ BEZEL_TEST(call_bounded_2814, store_into_local_collection_clean) {
         "    return xs[0](); "
         "  end Run; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagContains(
+        r, "may not be stored into a collection — a function-typed holder "
+           "admits only a capture-free value"));
 }
 
 // §28.14 v0.177: a closure capturing the callback that is itself only invoked

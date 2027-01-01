@@ -48,13 +48,6 @@ BEZEL_TEST(closure_over_disposed_escapes_8611,
                       "public owned L: Array<() -> int> := new Array<() -> "
                       "int>(); public method Go() var d := new R(3); "
                       "d.Dispose(); F := lambda() => d.N; end Go; end S;")},
-             {"collection in a field",
-              program("using var s := new S(); s.Go(); "
-                      "Console.WriteLine(s.L[0]());",
-                      "public class S public F: (() -> int)? := null; "
-                      "public owned L: Array<() -> int> := new Array<() -> "
-                      "int>(); public method Go() var d := new R(3); "
-                      "d.Dispose(); L.Add(lambda() => d.N); end Go; end S;")},
              {"through a local",
               program("using var s := new S(); s.Go(); "
                       "Console.WriteLine(s.F!());",
@@ -63,7 +56,16 @@ BEZEL_TEST(closure_over_disposed_escapes_8611,
                       "int>(); public method Go() var d := new R(3); "
                       "d.Dispose(); var h := lambda() => d.N; F := h; end "
                       "Go; end S;")}},
-            "would outlive its source"),
+            "would outlive its source") +
+            notRefused(
+                {{"collection in a field",
+                  program("using var s := new S(); s.Go(); "
+                          "Console.WriteLine(s.L[0]());",
+                          "public class S public F: (() -> int)? := null; "
+                          "public owned L: Array<() -> int> := new Array<() -> "
+                          "int>(); public method Go() var d := new R(3); "
+                          "d.Dispose(); L.Add(lambda() => d.N); end Go; end S;")}},
+                "carries a borrow of `d`, whose value ends with its scope"),
         std::string{});
 }
 

@@ -442,8 +442,8 @@ BEZEL_TEST(owning_match_arm_collection_store_9723, copy_then_capture_added_to_co
 // Boundary control (green on the base): a BORROW of the binding stored into a
 // collection declared inside the arm. The collection dies with the arm, so
 // §28.11's store rule admits it. (The closure twin, `gs.Add(lambda() =>
-// b.v)`, is rejected by §28.3.8 *Function-typed holders*, "any collection
-// slot"; that gap is open issue #9358, so it is not pinned here.)
+// b.v)`, is refused, §39.1 *Function-typed holders*, "any collection
+// slot": function_value_slot_10699_test.cpp.)
 // per §28.11 (v0.360) borrowing-collection store rule, §35.5
 BEZEL_TEST(owning_match_arm_collection_store_9723, arm_local_collection_borrow_store_accepted) {
     std::string src =

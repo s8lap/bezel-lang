@@ -150,13 +150,16 @@ const std::string kForInOverTemp =
 // survive, or the read of `keeper[0](1)` is a use-after-free. It is the
 // direction a plausible wrong fix (releasing the element unconditionally, or
 // releasing it twice) fails in.
+// The temporary takes the closure from `keeper`: a plain function-typed parameter
+// may not be "stored into any collection" (§40.1, v0.388), and a function value
+// read from a collection may (§39.1, *Provenance* clause 5).
 // 200 iterations: 200 counts + 200 x (1 + 1) = 600.
 const std::string kElementAlsoStoredElsewhere =
     "module M;\n"
     "public class Program\n"
-    "  public static method MkWith(g: (int) -> int): owned Array<(int) -> int>\n"
+    "  public static method MkWith(from: Array<(int) -> int>): owned Array<(int) -> int>\n"
     "    var arr: Array<(int) -> int> := [];\n"
-    "    arr.Add(g);\n"
+    "    arr.Add(from[0]);\n"
     "    return arr;\n"
     "  end MkWith;\n"
     "  public static method Main(): int\n"
@@ -165,7 +168,7 @@ const std::string kElementAlsoStoredElsewhere =
     "    for var i in 0 ..< 200 do\n"
     "      var g := lambda(x: int) => x + 1;\n"
     "      keeper.Add(g);\n"
-    "      t := t + MkWith(g).Count;\n"
+    "      t := t + MkWith(keeper).Count;\n"
     "      t := t + keeper[0](1);\n"
     "    end for;\n"
     "    Console.WriteLine(t);\n"

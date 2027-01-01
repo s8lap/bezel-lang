@@ -6,7 +6,7 @@
 //!   through an `out` or `ref` parameter
 //! cites: 28.3.8
 //! expect: reject
-//! diagnostic: passed to
+//! diagnostic: stored in a collection
 module Conf;
 import System;
 import System.Collections.Generic;

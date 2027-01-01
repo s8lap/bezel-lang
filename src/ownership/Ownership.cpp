@@ -13207,6 +13207,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // fix #6630 / #6634 (§28.3 sink rule, §9.4, v0.340): the receiver-capture
     // twin — a lambda capturing `this` stored into a function-typed holder.
     checkReceiverCaptureOnStore(as);
+    checkFunctionValueSlotStore(as, /*fromLambdaBody=*/false);
     // fix #10681 (§28.3.8 *Function-typed holders*, §28.3, v0.361): the store
     // of a FUNCTION value into a PROPERTY or INDEXER slot — a holder the
     // field twin of this rule already judges. Runs after the legs above, whose
@@ -17246,6 +17247,9 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
     // value carrying the invoked value's set" is not read at an invocation,
     // so a reference a lambda returns leaves its receiver's scope unseen
     // (`var mk := lambda() => c.Cancel; f := mk();`).
+    const auto judgeSlots = [this](const ast::Expr& e) {
+        checkFunctionValueSlots(e, /*fromLambdaBody=*/true);
+    };
     const std::string_view returned = "the value a lambda returns";
     if (lam.exprBody) {
         checkBuiltinMethodReferenceOperand(lam.exprBody.get(), returned);
@@ -17256,6 +17260,7 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
         checkMoveOnlyArraySlotMovesInExpr(*lam.exprBody, lam);
         const ExprBodyAsBlock block(*lam.exprBody, /*returnsValue=*/false);
         scanLambdaBodyBorrowStores(*block.stmts.front());
+        common::forEachSyncSubExpr(lam.exprBody.get(), judgeSlots);
         states_ = std::move(savedStates);
         localDepth_ = std::move(savedDepths);
         return;
@@ -17274,6 +17279,11 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
         if (s) scanCatchBorrowClosureReturns(*s);
     for (const auto& s : lam.stmts)
         if (s) scanLambdaBodyBorrowStores(*s);
+    for (const auto& s : lam.stmts)
+        if (s)
+            visitStmtExprSites(*s, [&](const ast::Expr& e, bool) {
+                common::forEachSyncSubExpr(&e, judgeSlots);
+            });
     // fix #4628 (§28.9 / §15.3): reject `move X[i]` through a captured
     // borrow of a move-only inline-array local — see the declaration
     // comment in Ownership_impl.hpp.
@@ -17455,6 +17465,7 @@ void MethodOwnership::scanLambdaBodyBorrowStores(const ast::Stmt& s) {
             // receiver (the lambda-body pre-pass runs on the method's own
             // instance, so `receiverType_` is the method's).
             checkReceiverCaptureOnStore(*as);
+            checkFunctionValueSlotStore(*as, /*fromLambdaBody=*/true);
         }
         // §28.11 storing-method-CALL sink — see fix #3799 above. Walk the
         // statement's expression-bearing positions and call the check on every
@@ -17463,7 +17474,6 @@ void MethodOwnership::scanLambdaBodyBorrowStores(const ast::Stmt& s) {
         // same reason as above.
         forEachBorrowStoreCallInStmt(cur, [this](const ast::CallExpr& call) {
             checkCollectionBorrowStoreEscape(call, /*fromLambdaBody=*/true);
-            checkReceiverCaptureCollectionStore(call);  // fix #6630, see above
             // fix #5145 (§28.3, v0.330): the call-site `ref` / plain-`out`
             // recipient check, reachable from inside a lambda body for the same
             // reason as its two siblings above — the statement walks do not

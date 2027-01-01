@@ -7054,6 +7054,9 @@ private:
     // `states_`), so this predicate must do its own filtering — as
     // #2342/#2527 already settled for the §28.14 capture walk.
     bool isPlainBorrowParam(sema::Symbol* sym);
+    // The same question about a parameter of a lambda. The caller has ruled out
+    // the parameters of the closure it judges.
+    bool isPlainBorrowParamOfALambda(const sema::Symbol& sym) const;
 
     // fix #8849 (§28.3 *Provenance* clause 1, v0.359): the PLAIN (borrowing)
     // PARAMETER of the analysed body that the captured binding `sym` is an
@@ -7288,8 +7291,23 @@ private:
     void reportReceiverCaptureAtSink(const ast::IdentifierExpr& id,
                                      const ast::IdentifierExpr* holder,
                                      const std::string& what);
-    // The collection channel: `.Add`/`.Insert`/… on any builtin collection.
-    void checkReceiverCaptureCollectionStore(const ast::CallExpr& call);
+    // §39.1, *Function-typed holders*: "any collection slot" and an inline-array
+    // slot admit "a capture-free value" only. Judges the function values that `e`
+    // itself stores in such slots: the elements of a literal, the arguments of a
+    // storing method and the `fill` argument of an `Array`.
+    void checkFunctionValueSlots(const ast::Expr& e, bool fromLambdaBody = false);
+    // The same for `a[i] := f`.
+    void checkFunctionValueSlotStore(const ast::AssignmentStmt& as,
+                                     bool fromLambdaBody);
+    // Reports `value` when it is a function value whose source set is not empty
+    // (§39.1, *Provenance*). `what` names the slot.
+    bool refuseFunctionValueInSlot(const ast::Expr& value, const std::string& what,
+                                   bool fromLambdaBody);
+    // The method `callee` names when it stores its arguments in the slots of a
+    // built-in collection, else empty.
+    std::string_view functionSlotStoreMember(const ast::Expr* callee) const;
+    bool isCollectionSlot(const ast::Expr& target) const;
+    std::unordered_set<const ast::Expr*> slotValuesRefused_;
     // The assignment channel: a field / property / indexer / collection-slot
     // store, or a write through an `out`/`ref` parameter.
     void checkReceiverCaptureOnStore(const ast::AssignmentStmt& as);
@@ -10167,9 +10185,9 @@ private:
     // A PLAIN (no-modifier) function-typed parameter is CALL-BOUNDED in this
     // callee: it may be invoked, bound to locals, and passed to another plain
     // function-typed parameter; it may NOT be stored in a field of any object,
-    // stored into a collection reachable beyond the call (parameter-, field-,
-    // or borrow-reachable — a purely local collection is a local binding),
-    // returned (including a `yield return` or a write through an out/ref
+    // stored into any collection, a local one included (§40.1; a task or a frame
+    // that carries it may be held in a purely local one), returned (including a
+    // `yield return` or a write through an out/ref
     // parameter, both of which hand the value beyond the call), captured by a
     // closure that itself escapes by these same rules (transitively, followed
     // through local bindings), or forwarded into a `scoped` parameter position

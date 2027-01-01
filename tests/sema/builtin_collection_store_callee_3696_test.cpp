@@ -16,11 +16,9 @@
 // their borrowing names; owning collection `Add` takes OWNED §28.8
 // transfer and is gated by `builtinOwnedSinkArg`).
 //
-// AUTHORITY. Spec §28.14 (v0.177 / v0.196 with deferred-activation), v0.286:
-// "the callback may … not … be stored into any collection that is itself
-// reachable beyond the call (a parameter, a borrow, or a field — a purely
-// local collection is a local binding) … These obligations are
-// compiler-verified for user-authored callees." stdlib §4.18 (v0.286):
+// AUTHORITY. Spec §40.1, *The call-bounded default* (v0.388): the callback may
+// not be "stored into any collection, a local one included: a function value
+// read from a collection carries the empty set". stdlib §4.18 (v0.286):
 // `SortedSet<T>` carries the same borrowing-family value semantics as
 // §4.17 / `SortedDictionary`.
 //

@@ -55,12 +55,9 @@
 // THE BOUNDARY. The ALL-OWNED merge (`if c then P else Q`) carries no source
 // at all (§28.3.8's Provenance clause 2: "a static method reference carries
 // the empty set") and stays admitted. The ALL-BORROW merge (`if c then g else
-// g`) is a BORROW of the parameter (§28.3.4's meet: borrowed ⊓ borrowed =
-// borrowed), and a borrow's store is §28.11's *borrowing collections* rule —
-// "stores the borrow; the element's source must outlive the collection's use
-// of it" — which a purely local collection satisfies; whether the DIRECT
-// spelling (the parameter itself stored in a collection) must also be
-// rejected is #5518's open question, which this lane does not decide.
+// g`) is the parameter itself, refused as the direct spelling is: a plain
+// function-typed parameter may not be "stored into any collection, a local one
+// included" (§40.1, v0.388).
 //
 // ORACLE. `runAot` — the program's own verdict is the thing under test: it
 // must be REJECTED at compile time with the §28.3.8 sink diagnostic. The
@@ -261,25 +258,11 @@ BEZEL_TEST(call_bounded_mixed_merge_collection_9506,
     expectAdmitted(r);
 }
 
-// ROW 6 — CONTROL (must stay admitted, on the base AND on the tip): the
-// ALL-BORROW merge. Both arms are the parameter, so the merge is a BORROW of
-// it (§28.3.4's meet: borrowed ⊓ borrowed = borrowed) and its store is
-// §28.11's *borrowing collections* rule — "stores the borrow; the element's
-// source must outlive the collection's use of it" — which a purely local
-// collection satisfies. (The DIRECT spelling — the parameter itself stored in
-// a collection — is #5518's open question, which this lane does not decide.)
-//
-// This row pins the SEMANTIC verdict only: the program is admitted on the
-// base AND on the tip. MEASURED: the program LEAKS on the base too (12800 B
-// over 200 iterations) — the same root cause as the direct spelling (the
-// local-collection exemption in the §28.14 sink check), filed as a separate
-// defect; it is not this lane's shape to decide.
-//
-// GREEN on the base and on the tip. RED under the plausible wrong fix that
-// rejects every merge that carries the parameter (the fix that reads the
-// conditional and treats every carrier as the mixed merge).
+// ROW 6 — the ALL-BORROW merge. Both arms are the parameter, so the merge is the parameter
+// (§39.1, *Provenance* clause 6), and a plain function-typed parameter may not be
+// "stored into any collection, a local one included" (§40.1, v0.388).
 BEZEL_TEST(call_bounded_mixed_merge_collection_9506,
-           all_borrow_merge_stored_in_a_local_array_stays_admitted_spec_28_3_8) {
+           all_borrow_merge_stored_in_a_local_array_is_refused_spec_40_1) {
     auto r = runAot(
         "module M; "
         "public class Program "
@@ -298,5 +281,5 @@ BEZEL_TEST(call_bounded_mixed_merge_collection_9506,
         "    return 0; "
         "  end Main; "
         "end Program;");
-    expectAdmitted(r);
+    expectReject(r);
 }

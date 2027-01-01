@@ -11,20 +11,17 @@
 //!   (K8); the function value carries no disposal obligation, so `g(1)` after them still works. Trace per
 //!   iteration with g = x + i: Count 1 + Count 1 + (Any true: 1) + g(1) = 1 + i; 4 + i. Sum over i in
 //!   0..199 = 4*200 + 19900 = 20700.
+//!   Corrected for #5518: each array was made by `MkWith(g: (int) -> int)`, which stored its plain parameter, and a
+//!   plain function-typed parameter may not be "stored into any collection, a local one included" (§40.1, v0.388).
+//!   `g` itself captures an `int`, which contributes no source (§39.1, *Provenance* clause 1).
 module Conf;
 
 public class Program
-  public static method MkWith(g: (int) -> int): owned Array<(int) -> int>
-    var arr: Array<(int) -> int> := [];
-    arr.Add(g);
-    return arr;
-  end MkWith;
-
   public static method Main()
     var t := 0;
     for var i in 0 ..< 200 do
       var g := lambda(x: int) => x + i;
-      t := t + Program.MkWith(g).Count + Program.MkWith(g).Count + (if Program.MkWith(g).Any() then 1 else 0) + g(1);
+      t := t + new Array<(int) -> int>(1, g).Count + new Array<(int) -> int>(1, g).Count + (if new Array<(int) -> int>(1, g).Any() then 1 else 0) + g(1);
     end for;
     Console.WriteLine(t);
   end Main;

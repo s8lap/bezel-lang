@@ -6,10 +6,10 @@
 // record's carried borrow of `local` dies at scope end (§28.3 auto-drop), so
 // invoking the stored closure later reads the dangling span. The closure's
 // element-store borrow source resolves through the captured record to `local`
-// (borrowSourceForExpr Shape 3), and the §28.11 escaping-collection element
-// store check rejects it.
+// (borrowSourceForExpr Shape 3), and §39.1's sink rule (v0.388) rejects it:
+// "a function value may not be stored in a field, in any collection".
 
 module M; record Holder(S: ArraySpan<int>); class C public owned cbs: Array<() -> int>; public constructor() cbs := new Array<() -> int>(); end constructor; public method Arm() var local := new Array<int>(); local.Add(7); var h := new Holder(local.AsSpan()); cbs.Add(lambda(): int => h.S[0]); end Arm; public static method Main(): int return 0; end Main; end C;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: borrow of `local` passed to `.Add(...)` on `cbs` would outlive its source
-// CHECK-SAME: (§28.11 borrowing-collection store rule
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: closure stored in a collection (`.Add(...)`) carries a borrow of `local`, whose value ends with its scope
+// CHECK-SAME: (§39.1, the sink rule

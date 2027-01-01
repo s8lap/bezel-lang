@@ -387,11 +387,11 @@ BEZEL_TEST(lambda_own_param_call_bounded_1432,
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// #1432 / §28.14 v0.177 ACCEPT: storing the lambda's own parameter into a
-// PURELY LOCAL collection (never itself stored beyond the call) is a local
-// binding — clean (mirrors call_bounded_2814.store_into_local_collection_clean).
+// #1432 / §40.1, v0.388: the lambda's own plain parameter may not be "stored
+// into any collection, a local one included" (mirrors
+// call_bounded_2814.store_into_local_collection_rejected).
 BEZEL_TEST(lambda_own_param_call_bounded_1432,
-          store_into_local_collection_accepted) {
+          store_into_local_collection_rejected) {
     auto r = parseAndCheckOwnership(
         "module M; class C "
         "  public method Run(f: () -> int): int "
@@ -403,7 +403,11 @@ BEZEL_TEST(lambda_own_param_call_bounded_1432,
         "    return apply(f); "
         "  end Run; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagContains(
+        r, "parameter `g` is call-bounded; a plain function-typed parameter "
+           "may be invoked, bound to locals, and passed to another plain "
+           "function-typed parameter, but may not be stored into a collection"));
 }
 
 // ===========================================================================

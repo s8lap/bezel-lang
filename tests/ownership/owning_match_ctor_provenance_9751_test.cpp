@@ -81,6 +81,7 @@ std::string armProgram(const std::string& body) {
     "    var outerS := new Snap(other);\n"
     "    var rs := new Array<R>();\n"
     "    var fs := new Array<() -> int>();\n"
+    "    var f: () -> int := lambda() => 0;\n"
     "    var i := 0;\n"
     "    var total := 0;\n"
     "    while i < 200 do\n"
@@ -403,11 +404,12 @@ BEZEL_TEST(owning_match_ctor_provenance_9751, arm_value_record_ctor) {
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "this arm's value borrows owning-match payload binding `b`"));
 }
 
-// CONTROL (base-green; red under a fix that follows every constructor argument whatever its type): `new RM(other, b.v)` reads `b` but its `int` argument is a copy, so the record carries only `other`'s borrow, which outlives `fs`. 200 iterations under ASan: sum of 7 + i.
+// CONTROL (base-green; red under a fix that follows every constructor argument whatever its type): `new RM(other, b.v)` reads `b` but its `int` argument is a copy, so the record carries only `other`'s borrow, whose scope encloses `f`'s. 200 iterations under ASan: sum of 7 + i.
+// The closure goes to a local: "While its source set is non-empty, a function value may not be stored in a field, in any collection" (§39.1, the sink rule, v0.388).
 // per §28.3 (v0.360) *The sources an argument contributes* item 5, §28.3.8 provenance clause 1, §35.5
 BEZEL_TEST(owning_match_ctor_provenance_9751, control_scalar_arg_of_payload_admitted) {
     auto r = runAotChecked(armProgram(
-        "var x := new RM(other, b.v); fs.Add(lambda() => x.I.v + x.N);"));
+        "var x := new RM(other, b.v); f := lambda() => x.I.v + x.N; total := total + f();"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("21307\n"));

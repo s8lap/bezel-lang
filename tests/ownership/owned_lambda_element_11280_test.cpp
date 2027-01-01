@@ -42,23 +42,26 @@ const std::string taker =
 
 }  // namespace
 
+// The borrow is one of static storage: a closure over a local may not be an element
+// at all (§39.1, the sink rule), which would be a second error.
 BEZEL_TEST(owned_lambda_element_11280,
            borrow_returning_element_is_refused_spec_15_4) {
+    const std::string held =
+        "public class S public static owned readonly W: R := new R(7); end S; ";
     BEZEL_EXPECT_EQ(
         notRefused(
             {{"array literal",
-              program("using var w := new R(7); var fs: Array<() -> owned R> := "
-                      "[lambda() => w]; Console.WriteLine(fs.Count);")},
+              program("var fs: Array<() -> owned R> := "
+                      "[lambda() => S.W]; Console.WriteLine(fs.Count);", held)},
              {"added",
-              program("using var w := new R(7); var fs := new Array<() -> owned "
-                      "R>(); fs.Add(lambda() => w); Console.WriteLine(fs.Count);")},
+              program("var fs := new Array<() -> owned "
+                      "R>(); fs.Add(lambda() => S.W); Console.WriteLine(fs.Count);", held)},
              {"dictionary value",
-              program("using var w := new R(7); var fs := new Dictionary<string, "
-                      "() -> owned R>(); fs.Add(\"a\", lambda() => w); "
-                      "Console.WriteLine(fs.Count);")},
+              program("var fs := new Dictionary<string, "
+                      "() -> owned R>(); fs.Add(\"a\", lambda() => S.W); "
+                      "Console.WriteLine(fs.Count);", held)},
              {"literal argument",
-              program("using var w := new R(7); "
-                      "Console.WriteLine(C.Run([lambda() => w]));", "public class C public static method Run(fs: Array<() -> owned R>): int => fs.Count; end C;")}},
+              program("Console.WriteLine(C.Run([lambda() => S.W]));", held + "public class C public static method Run(fs: Array<() -> owned R>): int => fs.Count; end C;")}},
             "a borrow cannot be returned as an `owned` value"),
         std::string{});
 }
