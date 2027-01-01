@@ -22780,11 +22780,14 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             !llvm::isa<llvm::ConstantPointerNull>(v)) {
             const sema::TypeRef* at = ctx_.exprType(*av);
             const sema::TypeRef* ft = ctx_.resolvedType(*params[idx].type);
-            auto isBuiltinArray = [&](const sema::TypeRef* t) {
+            // fix #8309: a set too.
+            auto isBuiltin = [&](const sema::TypeRef* t,
+                                 std::string_view head) {
                 return t && t->kind == sema::TypeRef::Kind::Named &&
-                       !t->declaration && builtinTypeName(t) == "Array";
+                       !t->declaration && builtinTypeName(t) == head;
             };
-            if (isBuiltinArray(at) && isBuiltinArray(ft) &&
+            if (((isBuiltin(at, "Array") && isBuiltin(ft, "Array")) ||
+                 (isBuiltin(at, "Set") && isBuiltin(ft, "Set"))) &&
                 (isFreshOwnerlessArrayMaterializerExpr(av) ||
                  isUnboundOwnedBorrowingArrayCallExpr(av))) {
                 llvm::AllocaInst* slot = allocCleanupSlot();

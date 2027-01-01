@@ -522,8 +522,12 @@ llvm::Value* Emitter::tryLowerSetAlgebra(std::string_view method,
     // Build the snapshot (keys: void**, n: i64) of `other`'s elements.
     auto* keysOutSlot = entryAlloca(ptrTy());
     auto* cntSlot     = entryAlloca(i64());
+    // fix #8309 (§37.8, §41.1, v0.390): a set of strings holds a reference to
+    // each of them, also of those that it takes from `other`.
+    const bool strElems = isStringTypeRef(resolveTypeParamRef(selfElemRef));
+    llvm::Value* otherTbl = nullptr;
     if (otherIsSet) {
-        llvm::Value* otherTbl = lowerExpr(otherExpr);
+        otherTbl = lowerExpr(otherExpr);
         if (!otherTbl) return nullptr;
         auto* keysFn = runtime_.declare("bz_dict_keys_gen", llvm::Type::getVoidTy(llvm_),
                                         {ptrTy(), ptrTy(), ptrTy()});
@@ -542,7 +546,8 @@ llvm::Value* Emitter::tryLowerSetAlgebra(std::string_view method,
         sema::TypeRef* enumElemRef = nullptr;
         llvm::Value* lazy = lowerToLazyEnumerator(otherExpr, enumElemRef);
         if (!lazy) return nullptr;
-        auto* collectFn = runtime_.declare("bz_set_collect_enumerator",
+        auto* collectFn = runtime_.declare(
+            strElems ? "bz_set_collect_strings" : "bz_set_collect_enumerator",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), ptrTy()});
         builder_.CreateCall(collectFn,
             {lazy, builder_.getInt64((int64_t)ksz), keysOutSlot, cntSlot});
@@ -557,10 +562,19 @@ llvm::Value* Emitter::tryLowerSetAlgebra(std::string_view method,
                : method == "IsSubsetOf"    ? 3
                : /* IsSupersetOf */          4;
     bool isQuery = (op == 3 || op == 4);
-    auto* foldFn = runtime_.declare("bz_set_algebra_gen", i32(),
-                                    {ptrTy(), ptrTy(), i64(), i32()});
-    llvm::Value* r = builder_.CreateCall(foldFn,
-        {selfTbl, keysArr, cnt, builder_.getInt32(op)}, "set.algebra");
+    std::vector<llvm::Value*> foldArgs{selfTbl, keysArr, cnt,
+                                       builder_.getInt32(op)};
+    std::vector<llvm::Type*> foldTys{ptrTy(), ptrTy(), i64(), i32()};
+    if (strElems) {  // the last one: does the snapshot hold references?
+        foldArgs.push_back(builder_.getInt32(otherIsSet ? 0 : 1));
+        foldTys.push_back(i32());
+    }
+    auto* foldFn = runtime_.declare(
+        strElems ? "bz_set_algebra_strings" : "bz_set_algebra_gen", i32(),
+        foldTys);
+    llvm::Value* r = builder_.CreateCall(foldFn, foldArgs, "set.algebra");
+    // A set that no name owns (`s.UnionWith(xs.ToSet())`) ends here.
+    if (otherTbl) freeUnboundOwnedBorrowingArrayTemp(&otherExpr, otherTbl, otherTy);
     if (isQuery)
         return builder_.CreateTrunc(r, i1(), "set.algebra.r");
     return llvm::ConstantInt::get(i32(), 0);  // unit result for mutators
@@ -3937,6 +3951,12 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
          genericBackingType(recvTy, 0, /*isSet=*/true, nullptr) != nullptr);
     const int64_t srcFreeKind =
         isLinkedListTypeName(recvTy) ? 2 : (srcFreeIsDict ? 3 : 1);
+    // fix #8309: the source that the enumerator `lazy` owns holds a reference
+    // to each of its strings, for a drain that takes its own (`ToSet`).
+    auto sourceHoldsStrings = [&](llvm::Value* lazy) -> llvm::Value* {
+        auto* fn = runtime_.declare("bz_lazy_source_strings", ptrTy(), {ptrTy()});
+        return builder_.CreateCall(fn, {lazy}, "lazy.srcstr");
+    };
     // Hand the wrap just built to the runtime as an owned source. No-op unless
     // the receiver is one of the unowned shapes above, so every borrowed
     // receiver keeps exactly the wrap it had.
@@ -3945,8 +3965,14 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
         if (!srcIsUnboundOwnedTemp || !lazy || !src) return lazy;
         auto* fn = runtime_.declare("bz_lazy_own_source", ptrTy(),
                                     {ptrTy(), ptrTy(), i32()});
-        return builder_.CreateCall(fn,
+        lazy = builder_.CreateCall(fn,
             {lazy, src, builder_.getInt32((int32_t)srcFreeKind)}, "lazy.osrc");
+        // fix #8309: a `Values` snapshot holds no reference to its strings.
+        const bool holdsStrings =
+            !srcIsDictValuesSnapshot && recvTy &&
+            recvTy->genericArgs.size() == 1 &&
+            isUnboundTempStringElement(recvTy, recvTy->genericArgs[0]);
+        return holdsStrings ? sourceHoldsStrings(lazy) : lazy;
     };
     // stdlib §5 (#752): a bare `GroupBy(...)` is IEnumerable<IGrouping<TKey,T>>
     // (so isLazyEnumerableType below is true), but lowerExpr cannot lower it to
@@ -4037,8 +4063,12 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
                 {matArr}, "lazy.ienum");
         auto* wrapFn =
             runtime_.declare("bz_lazy_from_owned_array", ptrTy(), {ptrTy(), i64()});
-        return builder_.CreateCall(wrapFn, {matArr, builder_.getInt64(esz)},
-                                   "lazy.ienum");
+        llvm::Value* owned = builder_.CreateCall(
+            wrapFn, {matArr, builder_.getInt64(esz)}, "lazy.ienum");
+        // fix #8309: the drain took a reference to each string.
+        return elemRef && isStringTypeRef(resolveTypeParamRef(elemRef))
+                   ? sourceHoldsStrings(owned)
+                   : owned;
     }
     // F5 #4694 (stdlib §5, §29.11, v0.360): a STORED GroupBy binding already
     // holds a lazy node. A for-in (ownFreshGroupings) reads each grouping only
@@ -5589,16 +5619,25 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         const sema::TypeRef* backingTy = recvTy;
         if (sema::userEnumerableClassElemType(recvTy) && elemRef)
             backingTy = elementArrayTypeRef(elemRef);
+        // fix #8309 (§37.8, §41.1, v0.390): a set of strings holds a reference
+        // to each of them, which its disposal gives back, so the runtime takes
+        // one for each string that it keeps.
+        llvm::Value* strElems = builder_.getInt64(
+            isStringTypeRef(resolveTypeParamRef(elemRef)) ? 1 : 0);
         if (!genericBackingType(backingTy, 0, /*isSet=*/true, nullptr)) {
-            auto* toSetArr = runtime_.declare("bz_lazy_to_set_arraybacked", ptrTy(),
-                                              {ptrTy(), i64(), ptrTy()});
+            auto* toSetArr = runtime_.declare(
+                "bz_lazy_to_set_arraybacked", ptrTy(),
+                {ptrTy(), i64(), ptrTy(), i64()});
             return builder_.CreateCall(toSetArr,
-                {lazy, builder_.getInt64(esz), eqTramp}, "linq.toset.arr");
+                {lazy, builder_.getInt64(esz), eqTramp, strElems},
+                "linq.toset.arr");
         }
-        auto* toSet = runtime_.declare("bz_lazy_to_set", ptrTy(),
-                                       {ptrTy(), i64(), ptrTy(), ptrTy()});
+        auto* toSet = runtime_.declare(
+            "bz_lazy_to_set", ptrTy(),
+            {ptrTy(), i64(), ptrTy(), ptrTy(), i64()});
         return builder_.CreateCall(toSet,
-            {lazy, builder_.getInt64(esz), hashTramp, eqTramp}, "linq.toset");
+            {lazy, builder_.getInt64(esz), hashTramp, eqTramp, strElems},
+            "linq.toset");
     }
 
     // ----- ToDictionary: materialize into an owned Dictionary<TKey, TValue> --

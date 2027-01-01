@@ -3848,16 +3848,32 @@ bool bz_array_drain_next_lifo(void* arrp, void** val_out) {
 // temporary membership table from the snapshot using self's own hash/eq/key_size
 // (so equality follows T's contract, §8.3), then compare; IntersectWith also
 // snapshots self's keys before removing, so it never mutates a table it iterates.
-int32_t bz_set_algebra_gen(void* selfp, void** keys, int64_t n, int32_t op) {
+//
+// fix #8309 (§37.8, §41.1, v0.390): `strs` is not 0 where the elements are
+// strings: `self` takes a reference to each string it inserts and releases each
+// string it removes. With 2 the snapshot holds a reference to each of its
+// strings (bz_set_collect_strings), released here.
+static int32_t set_algebra(void* selfp, void** keys, int64_t n, int32_t op,
+                           int32_t strs) {
     auto* self = (bz_dict_t*)selfp;
     int32_t result = 0;
+    auto stringOf = [](void* key) {
+        void* s = nullptr;
+        memcpy(&s, key, sizeof(void*));
+        return s;
+    };
+    auto removeKey = strs ? bz_dict_remove_set_string : bz_dict_remove_gen;
     if (!self || self->key_size <= 0) { /* fall through to free */ }
     else if (op == 0) {                 // UnionWith
-        for (int64_t i = 0; i < n; i++)
+        for (int64_t i = 0; i < n; i++) {
+            int64_t before = self->count;
             bz_dict_set_gen(self, keys[i], (void*)1);
+            if (strs && self->count != before)
+                if (void* s = stringOf(keys[i])) bz_string_retain(s);
+        }
     } else if (op == 1) {               // ExceptWith
         for (int64_t i = 0; i < n; i++)
-            bz_dict_remove_gen(self, keys[i]);
+            removeKey(self, keys[i]);
     } else {                            // IntersectWith / IsSubsetOf / IsSupersetOf
         // Build a temp membership set from the snapshot, keyed like self.
         auto* other = (bz_dict_t*)bz_dict_alloc_generic(
@@ -3870,7 +3886,7 @@ int32_t bz_set_algebra_gen(void* selfp, void** keys, int64_t n, int32_t op) {
             bz_dict_keys_gen(self, &selfKeys, &sn);
             for (int64_t i = 0; i < sn; i++) {
                 if (!bz_dict_contains_gen(other, selfKeys[i]))
-                    bz_dict_remove_gen(self, selfKeys[i]);
+                    removeKey(self, selfKeys[i]);
                 free(selfKeys[i]);
             }
             free(selfKeys);
@@ -3890,9 +3906,22 @@ int32_t bz_set_algebra_gen(void* selfp, void** keys, int64_t n, int32_t op) {
         }
         bz_dict_free(other, nullptr);   // sentinel values: nothing to dispose
     }
-    for (int64_t i = 0; i < n; i++) free(keys[i]);
+    for (int64_t i = 0; i < n; i++) {
+        if (strs == 2)
+            if (void* s = stringOf(keys[i])) bz_string_release(s);
+        free(keys[i]);
+    }
     free(keys);
     return result;
+}
+
+int32_t bz_set_algebra_gen(void* selfp, void** keys, int64_t n, int32_t op) {
+    return set_algebra(selfp, keys, n, op, 0);
+}
+
+extern "C" int32_t bz_set_algebra_strings(void* selfp, void** keys, int64_t n,
+                                          int32_t op, int32_t owned_keys) {
+    return set_algebra(selfp, keys, n, op, owned_keys ? 2 : 1);
 }
 
 // issue #429 / §28.9 / §4.10: release every live string element's +1.
@@ -4972,6 +5001,14 @@ struct bz_lazy_t {
     // fix #7215 / narrow #6626: a GROUPBY node whose key is `string`
     // (bz_lazy_groupby_str_keys): its groupings own their keys.
     int32_t  str_keys;
+    // fix #8309: `src_strs`: the source collection this node owns holds a
+    // reference to each of its strings (bz_lazy_source_strings). `own_strs`:
+    // the drain takes its own reference to every string it keeps, so this
+    // node gives its source's references back (bz_lazy_drain_owns_strings).
+    // `held_srcs`: sources of disposed sub-enumerators, as `held_views`.
+    int32_t  src_strs;
+    int32_t  own_strs;
+    std::vector<bz_lazy_t*>* held_srcs;
 };
 
 // Advance the upstream enumerator and return a pointer to its current element,
@@ -4991,6 +5028,10 @@ static void bz_lazy_release_str_dict_keys(void* arr, int64_t esz);  // #2544, de
 static int32_t bz_lazy_movenext(bz_lazy_t* e);
 static void*   bz_lazy_current(bz_lazy_t* e) { return e->cur; }
 static void    bz_lazy_dispose(bz_lazy_t* e);
+// fix #8309: what the free of this node's own source does with its elements.
+static void (*bz_lazy_source_disposer(const bz_lazy_t* e))(void*) {
+    return e->src_strs && e->own_strs ? bz_string_release : nullptr;
+}
 // Release everything a lazy node holds EXCEPT the node struct itself.
 // bz_lazy_dispose frees the struct after it; a stored GroupBy node (F5 #4694)
 // defers that free to its binding's scope-end owner (bz_lazy_groupby_owner).
@@ -5041,7 +5082,9 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     if (e->own_arr && e->arr) {
         if (e->arr_is_groupings) bz_groupby_free_groups(e->arr);
         if (e->arr_str_keys) bz_lazy_release_str_dict_keys(e->arr, e->esz);
-        bz_array_free(e->arr, nullptr);
+        // A node with a source of its own besides has only a copy here.
+        bz_array_free(e->arr, e->own_src_kind ? nullptr
+                                              : bz_lazy_source_disposer(e));
     }
     // #6380 (§28.3 K8, §28.9): reclaim the UNBOUND fresh `owned` collection
     // temporary this source WRAPS, if codegen marked it owned
@@ -5058,6 +5101,8 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     // result that aliased a slot. The cost is that an `Array<string>` source
     // leaves its per-element co-owned +1 unreleased — a bounded per-element leak
     // on a shape that leaked the whole array before this path existed.
+    // fix #8309: the strings are released when the drain that ends here took
+    // its own references (bz_lazy_source_disposer).
     //
     // Free AFTER the `own_arr` snapshot above: a Dictionary receiver owns both
     // its own table and the entry array materialized from it, and the entry
@@ -5068,10 +5113,14 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
     // table's `Keys` view (bz_dict_keys_view_t); dropping it frees the view
     // only when the table has already let go of it.
     if (e->own_src_kind && e->owned_src) {
-        if (e->own_src_kind == 2)      bz_llist_free(e->owned_src, nullptr);
-        else if (e->own_src_kind == 3) bz_dict_free(e->owned_src, nullptr);
+        auto* disposer = bz_lazy_source_disposer(e);
+        if (e->own_src_kind == 2)      bz_llist_free(e->owned_src, disposer);
+        else if (e->own_src_kind == 3) {
+            if (disposer) bz_set_string_keys_release(e->owned_src);
+            bz_dict_free(e->owned_src, nullptr);
+        }
         else if (e->own_src_kind == 4) bz_dict_keys_view_release(e->owned_src);
-        else                           bz_array_free(e->owned_src, nullptr);
+        else                           bz_array_free(e->owned_src, disposer);
         e->owned_src = nullptr;
         e->own_src_kind = 0;
     }
@@ -5082,6 +5131,11 @@ static void    bz_lazy_release_parts(bz_lazy_t* e) {
         for (void* v : *e->held_views) bz_dict_keys_view_release(v);
         delete e->held_views;
         e->held_views = nullptr;
+    }
+    if (e->held_srcs) {
+        for (bz_lazy_t* src : *e->held_srcs) bz_lazy_dispose(src);
+        delete e->held_srcs;
+        e->held_srcs = nullptr;
     }
     // #422 / §28.9 / §28.3: release the operator's closure ONLY when it was an
     // inline lambda we own (own_closure set by codegen). The closure BORROWS its
@@ -5309,6 +5363,55 @@ static void bz_lazy_adopt_results(bz_lazy_t* parent, bz_lazy_t* child) {
         if (c->down) bz_lazy_adopt_results(parent, c->down);
         if (c->inner && c->kind == BZ_LAZY_SELECTMANY)
             bz_lazy_adopt_results(parent, c->inner);
+    }
+}
+
+// fix #8309 (§37.3, §37.8, v0.390): the source `lazy` owns (bz_lazy_own_source,
+// bz_lazy_from_owned_array) holds a reference to each of its strings. Most
+// terminals hand out an element that only this reference keeps alive, so the
+// source's free leaves it; a drain that takes its own gives it back.
+extern "C" void* bz_lazy_source_strings(void* lazy) {
+    if (lazy) ((bz_lazy_t*)lazy)->src_strs = 1;
+    return lazy;
+}
+
+// fix #8309: called before a drain that takes its own reference to every string
+// it keeps: every source of the pipeline gives its references back.
+static void bz_lazy_drain_owns_strings(bz_lazy_t* e) {
+    for (; e; e = e->up) {
+        e->own_strs = 1;
+        if (e->held_srcs)
+            for (bz_lazy_t* src : *e->held_srcs) src->own_strs = 1;
+        if (e->down) bz_lazy_drain_owns_strings(e->down);
+    }
+}
+
+// fix #8309: `child` ends before `parent`, and copies of its strings may still
+// be in use downstream: its sources move to `parent`, which ends them.
+static void bz_lazy_adopt_sources(bz_lazy_t* parent, bz_lazy_t* child) {
+    for (bz_lazy_t* c = child; c; c = c->up) {
+        if (c->src_strs) {
+            bz_lazy_t* src = bz_lazy_new(c->kind, 0);
+            src->arr = c->arr;
+            src->own_arr = c->own_arr;
+            src->owned_src = c->owned_src;
+            src->own_src_kind = c->own_src_kind;
+            src->src_strs = 1;
+            src->own_strs = parent->own_strs;
+            c->own_arr = c->own_src_kind = c->src_strs = 0;
+            if (!parent->held_srcs)
+                parent->held_srcs = new std::vector<bz_lazy_t*>();
+            parent->held_srcs->push_back(src);
+        }
+        if (c->held_srcs) {
+            if (!parent->held_srcs)
+                parent->held_srcs = new std::vector<bz_lazy_t*>();
+            parent->held_srcs->insert(parent->held_srcs->end(),
+                                      c->held_srcs->begin(),
+                                      c->held_srcs->end());
+            c->held_srcs->clear();
+        }
+        if (c->down) bz_lazy_adopt_sources(parent, c->down);
     }
 }
 
@@ -5602,6 +5705,7 @@ static void bz_lazy_dispose_keeping_views(bz_lazy_t* parent, bz_lazy_t* child) {
     // `parent`, like its views.
     if (bz_lazy_yields_pooled_strings(child)) parent->str_results = 1;
     bz_lazy_adopt_results(parent, child);
+    if (parent->own_strs) bz_lazy_adopt_sources(parent, child);  // fix #8309
     bz_lazy_dispose(child);
 }
 
@@ -5896,6 +6000,7 @@ static void bz_lazy_setop_build_other(bz_lazy_t* e, bz_lazy_t* down) {
     while ((p = bz_lazy_up_next(down)) != nullptr)
         bz_dict_set_gen(e->sorted, p, (void*)1);
     // fix-forward #9376: the `other` dict keeps `down`'s slots; keep its views.
+    bz_lazy_adopt_sources(e, down);  // fix #8309: and its string sources
     bz_lazy_dispose_keeping_views(e, down);
     // Build the `seen` dedup dict (same hash/eq).
     e->seen = bz_dict_alloc_generic(e->esz,
@@ -6784,26 +6889,27 @@ extern "C" void* bz_lazy_to_array_str_dict_keys(void* lazy, int64_t esz) {
 // Set<T> is dict-backed (bz_dict_t); all elements use the generic-key path
 // (hash/eq trampolines). Consumes (drains + disposes) the pipeline.
 // `hashfn` and `eqfn` are the element-wise hash/equality trampolines.
-extern "C" void* bz_lazy_to_set(void* lazy, int64_t esz, void* hashfn, void* eqfn) {
+// fix #8309 (§37.8, §41.1, v0.390): `str_elems` says that the elements are
+// strings. The set's disposal releases each string it holds
+// (bz_set_string_keys_release), so it takes its own reference to each string
+// that it keeps, and none to a duplicate. Before the pipeline ends: that may
+// drop the last other reference.
+extern "C" void* bz_lazy_to_set(void* lazy, int64_t esz, void* hashfn,
+                                void* eqfn, int64_t str_elems) {
     auto* e = (bz_lazy_t*)lazy;
+    if (str_elems) bz_lazy_drain_owns_strings(e);
     void* set = bz_dict_alloc_generic(esz,
         (uint64_t(*)(const void*))hashfn,
         (bool(*)(const void*, const void*))eqfn);
     void** vt = (void**)e->vtable;
     typedef int32_t (*mn_t)(void*);
     typedef void*   (*cur_t)(void*);
-    // fix #7170 / #7215 (§28.9, v0.361): a set of strings the pipeline's
-    // SELECT/ZIP owns. The set releases every key it holds at its dispose
-    // (bz_set_string_keys_release) and the pipeline dispose below releases
-    // the pooled references, so each key the set keeps takes its own.
-    const bool pooled = esz == (int64_t)sizeof(void*) &&
-                        bz_lazy_yields_pooled_strings(e);
     auto* sd = (bz_dict_t*)set;
     while (((mn_t)vt[2])(e)) {
         void* item = ((cur_t)vt[3])(e);
         int64_t before = sd->count;
         bz_dict_set_gen(set, item, (void*)1);
-        if (pooled && sd->count != before) {
+        if (str_elems && sd->count != before) {
             void* ks = nullptr;
             memcpy(&ks, item, sizeof(void*));
             if (ks) bz_string_retain(ks);
@@ -6838,8 +6944,11 @@ extern "C" void* bz_lazy_to_set(void* lazy, int64_t esz, void* hashfn, void* eqf
 // the borrowed element's reference, the same contract `emitArrayBackedSet-
 // Insert` honours). Returns the array as `void*`, cast to the `Set<T>` it
 // shape-matches. Consumes (drains + disposes) the pipeline.
-extern "C" void* bz_lazy_to_set_arraybacked(void* lazy, int64_t esz, void* eqfn) {
+// `str_elems` as in bz_lazy_to_set: a `string?` element takes this path too.
+extern "C" void* bz_lazy_to_set_arraybacked(void* lazy, int64_t esz, void* eqfn,
+                                            int64_t str_elems) {
     auto* e = (bz_lazy_t*)lazy;
+    if (str_elems) bz_lazy_drain_owns_strings(e);
     void* set = bz_array_alloc(esz, 8);
     void** vt = (void**)e->vtable;
     typedef int32_t (*mn_t)(void*);
@@ -6854,7 +6963,9 @@ extern "C" void* bz_lazy_to_set_arraybacked(void* lazy, int64_t esz, void* eqfn)
             void* existing = bz_array_ptr_at(set, i, esz);
             if (eq(existing, item)) { found = true; break; }
         }
-        if (!found) bz_array_add(set, item, esz);
+        if (found) continue;
+        bz_array_add(set, item, esz);
+        if (str_elems) bz_string_retain(*(void**)item);
     }
     bz_lazy_dispose(e);
     return set;
@@ -7147,15 +7258,23 @@ extern "C" int32_t bz_lazy_single_or_null(void* lazy, int64_t esz, void* out) {
 // copy of one element. Used to feed a non-Set IEnumerable<T> `other` into
 // bz_set_algebra_gen. Disposes the drained enumerator. First materialize into a
 // growable array (count unknown up front), then repackage as pointer-per-element.
-extern "C" void bz_set_collect_enumerator(void* lazy, int64_t esz,
-                                          void*** keys_out, int64_t* n_out) {
+static void set_collect(void* lazy, int64_t esz, void*** keys_out,
+                        int64_t* n_out, bool str_elems) {
     auto* e = (bz_lazy_t*)lazy;
+    if (str_elems) bz_lazy_drain_owns_strings(e);
     auto* tmp = (bz_array_t*)bz_array_alloc(esz, 8);
     void** vt = (void**)e->vtable;
     typedef int32_t (*mn_t)(void*);
     typedef void*   (*cur_t)(void*);
-    while (((mn_t)vt[2])(e))
-        bz_array_add(tmp, ((cur_t)vt[3])(e), esz);
+    while (((mn_t)vt[2])(e)) {
+        void* item = ((cur_t)vt[3])(e);
+        bz_array_add(tmp, item, esz);
+        if (str_elems) {
+            void* s = nullptr;
+            memcpy(&s, item, sizeof(void*));
+            if (s) bz_string_retain(s);
+        }
+    }
     bz_lazy_dispose(e);
     int64_t n = tmp->count;
     auto** keys = (void**)malloc((size_t)(n > 0 ? n : 1) * sizeof(void*));
@@ -7167,6 +7286,18 @@ extern "C" void bz_set_collect_enumerator(void* lazy, int64_t esz,
     bz_array_free(tmp, nullptr);
     if (keys_out) *keys_out = keys; else free(keys);
     if (n_out)    *n_out    = n;
+}
+
+extern "C" void bz_set_collect_enumerator(void* lazy, int64_t esz,
+                                          void*** keys_out, int64_t* n_out) {
+    set_collect(lazy, esz, keys_out, n_out, false);
+}
+
+// fix #8309: the snapshot takes a reference to each string, which
+// bz_set_algebra_strings releases.
+extern "C" void bz_set_collect_strings(void* lazy, int64_t esz,
+                                       void*** keys_out, int64_t* n_out) {
+    set_collect(lazy, esz, keys_out, n_out, true);
 }
 
 // ---------------------------------------------------------------------------

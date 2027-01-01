@@ -9534,6 +9534,12 @@ bool Emitter::emitExplicitDisposeChain(const ast::Expr& spelled,
         // the retained header reachable. Unchecked mode keeps the immediate
         // free.
         if (checkedDisposal_) emitCdMarkEscaped(recv);
+        // fix #8309: the table's free does not release the string elements.
+        if (isStringElementSlotPaired(recvTy, recvTy->genericArgs[0]))
+            builder_.CreateCall(
+                runtime_.declare("bz_set_string_keys_release",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                {recv});
         auto* fn = runtime_.declare(checkedDisposal_ ? "bz_dict_mark_disposed"
                                                      : "bz_dict_free",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});

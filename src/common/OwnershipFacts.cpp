@@ -1274,6 +1274,12 @@ bool isBuiltinOwnedMaterializerCall(const ast::CallExpr& call,
             row->result == "Dictionary");
 }
 
+bool isBuiltinToSetCall(const ast::CallExpr& call,
+                        const sema::SemaContext& ctx) {
+    const BuiltinOwnedReturn* row = builtinOwnedReturnOf(call, ctx);
+    return row && !row->isStatic && row->result == "Set";
+}
+
 // fix #8165 (§28.3 *Producers*, §28.3.8, §28.3.9, stdlib §9.6 / §5 / §4.4 /
 // §2.6, v0.355): the stdlib members whose result is a FRESH OWNED borrowing
 // `Array<T>` the binding solely owns — the member list of the ONE authority

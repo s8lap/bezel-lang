@@ -2157,9 +2157,7 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
                 (builtinTypeName(it->collTy) == "Set" ||
                  builtinTypeName(it->collTy) == "SortedSet") &&
                 genericBackingType(it->collTy, 0, /*isSet=*/true, nullptr)) {
-                if (collElem && !collElem->nullable &&
-                    collElem->kind == sema::TypeRef::Kind::Primitive &&
-                    collElem->primitive == sema::PrimitiveType::String) {
+                if (isStringElementSlotPaired(it->collTy, collElem)) {
                     auto* relFn = runtime_.declare("bz_set_string_keys_release",
                                                    llvm::Type::getVoidTy(llvm_),
                                                    {ptrTy()});

@@ -1796,7 +1796,10 @@ bool Emitter::isStringElementTypeRefResolved(const sema::TypeRef* rt) const {
 // `using var` interface branch in LlvmBackend_Setup.cpp), which does not
 // resolve the element type.
 bool Emitter::isSlotReferencePairedCollectionName(std::string_view n) {
-    return n == "Array" || n == "LinkedList" || n == "FrozenArray";
+    // fix #8309: the sets. Every insert and `ToSet()` take the reference at the
+    // substituted type.
+    return n == "Array" || n == "LinkedList" || n == "FrozenArray" ||
+           n == "Set" || n == "SortedSet";
 }
 
 const sema::TypeRef* Emitter::slotStringTestElementType(

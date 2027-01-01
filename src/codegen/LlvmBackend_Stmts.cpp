@@ -12779,7 +12779,11 @@ bool Emitter::lowerDictBackedSetFor(const ast::ForStmt& fs) {
     llvm::Value* setObj = lowerExpr(*fs.iterable);
     if (!setObj) return false;
     bool sorted = (n == "SortedSet");
-    return emitGenericKeyTableFor(fs, setObj, elemTy, sorted);
+    if (!emitGenericKeyTableFor(fs, setObj, elemTy, sorted)) return false;
+    // fix #8309 (§37.3, v0.390): a set that no name owns (`for var x in
+    // xs.ToSet()`) is freed at the loop exit, like the array at #1055.
+    freeUnboundOwnedBorrowingArrayTemp(fs.iterable.get(), setObj, iterTy);
+    return true;
 }
 
 

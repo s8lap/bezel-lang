@@ -5891,16 +5891,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                 // (astNode-less, head in `importedName`) must match the same arm.
                 bool isSetNameD =
                     dt->headName() == "Set";
-                auto isStrKey = [&]() {
-                    if (dt->genericArgs.empty() || !dt->genericArgs[0]) return false;
-                    const sema::TypeRef* k = dt->genericArgs[0];
-                    if (k->nullable) return false;
-                    ElementPolicy p = elementPolicyFor(k, /*owning=*/false);
-                    return p.cat == ElementPolicy::Category::RuntimeManaged &&
-                           k->kind == sema::TypeRef::Kind::Primitive &&
-                           k->primitive == sema::PrimitiveType::String;
-                };
-                if (isSetNameD && isStrKey()) {
+                if (isSetNameD && isStringElementSlotPaired(dt, dt->genericArgs[0])) {
                     d.dictStringKeys = true;
                 } else {
                     // #602 / §28.11 v0.135: owning dict value disposer from policy.
@@ -6019,16 +6010,6 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             else if (const sema::TypeRef* collTy = collectionTypeOfLocal(ld)) {
                 if (isCollectionTypeName(collTy)) {
                     // #602: derive element category from elementPolicyFor.
-                    auto isStrElem = [&](const sema::TypeRef* ty, bool owning) {
-                        if (!ty || ty->genericArgs.empty() ||
-                            !ty->genericArgs[0]) return false;
-                        const sema::TypeRef* el = ty->genericArgs[0];
-                        if (el->nullable) return false;
-                        ElementPolicy p = elementPolicyFor(el, owning);
-                        return p.cat == ElementPolicy::Category::RuntimeManaged &&
-                               el->kind == sema::TypeRef::Kind::Primitive &&
-                               el->primitive == sema::PrimitiveType::String;
-                    };
                     // fix-forward #6776 (§2.5, v0.340): no astNode gate; an imported builtin
                     // (astNode-less, head in `importedName`) must match the same arm.
                     bool collIsOwning =
@@ -6044,7 +6025,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                     if (setDictBacked) {
                         Disposal d{it->second, nullptr};
                         d.dict = true;
-                        if (isStrElem(collTy, /*owning=*/false))
+                        if (isStringElementSlotPaired(collTy, collTy->genericArgs[0]))
                             d.dictStringKeys = true;
                         // fix #4091 / §28.11 / §28.9: OwningSet<T> with T a
                         // BORROWING built-in collection — set dictKeyDisposer
@@ -7115,15 +7096,6 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             // all Set<T> disposal (replacing bz_array_free with bz_dict_free) is a
             // broader correctness fix deferred to a separate lane.
             // #602 / §28.11 v0.135: derive element category from elementPolicyFor.
-            auto isStrElem = [&](const sema::TypeRef* ty, bool owning) {
-                if (!ty || ty->genericArgs.empty() || !ty->genericArgs[0]) return false;
-                const sema::TypeRef* el = ty->genericArgs[0];
-                if (el->nullable) return false;
-                ElementPolicy p = elementPolicyFor(el, owning);
-                return p.cat == ElementPolicy::Category::RuntimeManaged &&
-                       el->kind == sema::TypeRef::Kind::Primitive &&
-                       el->primitive == sema::PrimitiveType::String;
-            };
             // fix-forward #6776 (§2.5, v0.340): no astNode gate; an imported builtin
             // (astNode-less, head in `importedName`) must match the same arm.
             bool collIsOwning =
@@ -7153,7 +7125,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             if (setDictBacked) {
                 Disposal d{it->second, nullptr};
                 d.dict = true;
-                if (isStrElem(collTy, /*owning=*/false))
+                if (isStringElementSlotPaired(collTy, collTy->genericArgs[0]))
                     d.dictStringKeys = true;  // string keys: release +1 before free
                 // fix #4091 / §28.11 / §28.9: an OwningSet<T> whose T is itself a
                 // BORROWING built-in collection (Array / Stack / Queue /
@@ -7310,16 +7282,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
         // (astNode-less, head in `importedName`) must match the same arm.
         bool isSetNameD =
             dictTy->headName() == "Set";
-        auto isStrKey = [&]() {
-            if (dictTy->genericArgs.empty() || !dictTy->genericArgs[0]) return false;
-            const sema::TypeRef* k = dictTy->genericArgs[0];
-            if (k->nullable) return false;
-            ElementPolicy p = elementPolicyFor(k, /*owning=*/false);
-            return p.cat == ElementPolicy::Category::RuntimeManaged &&
-                   k->kind == sema::TypeRef::Kind::Primitive &&
-                   k->primitive == sema::PrimitiveType::String;
-        };
-        if (isSetNameD && isStrKey()) {
+        if (isSetNameD && isStringElementSlotPaired(dictTy, dictTy->genericArgs[0])) {
             d.dictStringKeys = true;
         } else {
             // #602 / §28.11 v0.135: owning dict value disposer from policy.
@@ -12243,7 +12206,7 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
     if (setDictBacked) {
         Disposal d{alloca, nullptr};
         d.dict = true;
-        if (isStrElem(el, /*owning=*/false)) d.dictStringKeys = true;
+        if (isStringElementSlotPaired(collTy, el)) d.dictStringKeys = true;
         return d;
     }
 

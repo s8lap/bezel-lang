@@ -27317,9 +27317,8 @@ bool Emitter::isFreshOwnerlessArrayMaterializerExpr(const ast::Expr* e) const {
 // name-head (declaration-less) and the `ToDictionary` method, mirroring the Array
 // recognizer's narrowness — a bound/`move`d/aliased receiver is not a `ToDictionary`
 // CallExpr → never matched → never freed (no UAF / double-free; that dict is freed
-// by its own owner / using-var disposal). `ToSet()` is intentionally NOT matched:
-// its temporary is already reclaimed on the existing path, so adding a second free
-// would double-free.
+// by its own owner / using-var disposal). `ToSet()` is not matched here but by
+// `isUnboundOwnedBorrowingArrayCallExpr`, which knows the set's two backings.
 bool Emitter::isFreshOwnerlessDictMaterializerExpr(const ast::Expr* e) const {
     if (!e) return false;
     const sema::TypeRef* rt = ctx_.exprType(*e);
@@ -27606,7 +27605,9 @@ bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(
     // once, with the backing.
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
-    return common::isBuiltinOwnedStaticFactoryCall(*call, ctx_);
+    // (3) fix #8309: `xs.ToSet()`.
+    return common::isBuiltinOwnedStaticFactoryCall(*call, ctx_) ||
+           common::isBuiltinToSetCall(*call, ctx_);
 }
 
 
@@ -28294,6 +28295,13 @@ void Emitter::collectBorrowingArrayFreeEligible(
     std::vector<const ast::Node*> takeCurrentDictCandidates;  // fix #3880
     std::vector<const ast::Node*> aggregateCandidates;    // #2660
     std::vector<const ast::Node*> flatValueCandidates;    // #5106
+    // fix #8309: `var s := xs.ToSet();`, a set that only this local holds.
+    auto isToSetLocal = [&](const LocalDeclInitView& v) {
+        auto* call = dynamic_cast<const ast::CallExpr*>(v.init);
+        return !v.isUsing && call && common::isBuiltinToSetCall(*call, ctx_) &&
+               (!v.type ||
+                builtinTypeName(ctx_.resolvedType(*v.type)) == "Set");
+    };
     // fix #2802: build the LocalDeclInitView from whichever AST node kind
     // the scanner hit — a plain `var` (LocalDecl) supplies initializer/type/
     // isUsing from its own fields; a §21.1 `const` (LocalConstDecl) supplies
@@ -28461,7 +28469,7 @@ void Emitter::collectBorrowingArrayFreeEligible(
             // Kept in its OWN candidates vector (not `candidates`) because it
             // frees via bz_dict_free, not bz_array_free — sharing `candidates`
             // would run the wrong runtime free over a `bz_dict_t*`.
-            else if (isFreshTakeCurrentDictBackedLocal(v))
+            else if (isFreshTakeCurrentDictBackedLocal(v) || isToSetLocal(v))
                 takeCurrentDictCandidates.push_back(node);
             // fix #3894 / §29.1 / §28.9 / §28.11: the ARRAY-BACKED-`Set<T>`
             // sibling of the two branches just above — a plain `const`/`var`
@@ -28883,9 +28891,11 @@ void Emitter::collectBorrowingArrayFreeEligible(
     // scope-end bz_dict_free runs exactly once (no UAF, no double-free).
     for (const ast::Node* ld : takeCurrentDictCandidates) {
         std::unordered_set<const void*> safeViews;
-        collectSafeViewAliases(body, ld, safeViews);
+        collectSafeViewAliases(body, ld, safeViews, lambdaCaptureBorrow);
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.borrowingArrayMode = true;
+        // fix #8309: as at #7558 for an array.
+        if (lambdaCaptureBorrow) w.captureNonEscaping = &captureNonEscaping;
         w.safeViewAliases = &safeViews;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)

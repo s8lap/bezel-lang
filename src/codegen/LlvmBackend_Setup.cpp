@@ -10086,6 +10086,7 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs,
     // function — same staleness discipline every method-body call applies.
     borrowingArrayFreeEligible_.clear();
     borrowingArrayFreeEligibleFn_ = fn;
+    takeCurrentDictFreeEligibleFn_ = fn;  // fix #8309
     collectBorrowingArrayFreeEligible(body, /*yieldIsBorrowIterYield=*/false,
                                       /*lambdaCaptureBorrow=*/true);  // fix #7558
 

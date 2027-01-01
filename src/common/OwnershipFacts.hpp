@@ -754,12 +754,16 @@ bool isOwningCollectionDrainAliasCall(const ast::CallExpr& call,
 // Deliberately NOT unified with codegen's same-named recognizers
 // (`isFreshBorrowingArrayMaterializerLocal` / `isFreshOwnerlessDictMaterializer
 // Expr`, LlvmBackend_Setup.cpp): those answer "must codegen free this
-// temporary?" and exclude `ToSet` on purpose (its temporary is reclaimed on
-// another path — a second free would double-free). This answers the different
+// temporary?" and leave `ToSet` to `isBuiltinToSetCall`. This answers the different
 // question "does the stdlib declare this return `owned`?", for which `ToSet`
 // belongs. Sharing one list would fuse two questions with different answers.
 bool isBuiltinOwnedMaterializerCall(const ast::CallExpr& call,
                                     const sema::SemaContext& ctx);
+
+// fix #8309 (stdlib §5): is `call` the library's `ToSet()`? Codegen frees the
+// set of an unbound call or of a plain local that does not escape.
+bool isBuiltinToSetCall(const ast::CallExpr& call,
+                        const sema::SemaContext& ctx);
 
 // fix #8165 (§28.3 *Producers*, §28.3.8, §28.3.9, stdlib §9.6 / §5 / §4.4 /
 // §2.6, v0.355): the stdlib members whose result is a FRESH OWNED borrowing

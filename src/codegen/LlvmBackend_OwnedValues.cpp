@@ -8872,13 +8872,18 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
     // scope-end arm does: release a string element's +1 (held as a KEY), then
     // bz_dict_free with no value disposer (a Set's values are sentinels). The
     // owning family and an array-backed Set keep the free below.
+    // fix #8309: outside a generic holder (`b.f := xs.ToSet()`) the target's
+    // own type names the element, the field's declared type only its `T`.
+    const sema::TypeRef* targetTy = ctx_.exprType(target);
+    const sema::TypeRef* setTy =
+        targetTy && !targetTy->genericArgs.empty() &&
+                slotCollectionHead(targetTy) == slotCollectionHead(collTy)
+            ? targetTy : collTy;
     bool setDictBacked = collTy && !isLL && !isDict &&
         (collTy->headName() == "Set" || collTy->headName() == "SortedSet") &&
-        genericBackingType(collTy, 0, /*isSet=*/true, nullptr) != nullptr;
+        genericBackingType(setTy, 0, /*isSet=*/true, nullptr) != nullptr;
     if (setDictBacked) {
-        if (collElem && !collElem->nullable &&
-            collElem->kind == sema::TypeRef::Kind::Primitive &&
-            collElem->primitive == sema::PrimitiveType::String) {
+        if (isStringElementSlotPaired(setTy, setTy->genericArgs[0])) {
             auto* relFn = runtime_.declare("bz_set_string_keys_release",
                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(relFn, {oldVal});
