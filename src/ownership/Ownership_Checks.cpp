@@ -28006,6 +28006,9 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
             if (sym->name == consumedName) { consumed = sym; break; }
     }
     if (!consumed) return;
+    // What a captured variable or a closure borrows here is read afterwards
+    // (checkCapturedSetFreeze; §27.5, §39.1, v0.388).
+    consumeSites_.emplace(consumeLoc.offset, ConsumeSite{consumed, consumeLoc});
     // Several locals can hold the borrow. The message names the one declared last,
     // whatever the order of the table is.
     const sema::Symbol* named = nullptr;

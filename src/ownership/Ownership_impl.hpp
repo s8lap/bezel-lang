@@ -4114,6 +4114,18 @@ private:
     // Whether an error whose text has `with` was reported there.
     bool refusedAt(SourceLocation loc, std::string_view with) const;
 
+    // §27.5, §39.1 provenance clause 1, §39.2 (v0.388): the consume sites the
+    // freeze was asked about, by the offset each is reported at, and the check
+    // that reads them for what a captured variable and a closure borrow
+    // (Ownership_CapturedSets.cpp).
+    struct ConsumeSite {
+        const sema::Symbol* consumed;
+        SourceLocation loc;
+    };
+    std::map<std::uint32_t, ConsumeSite> consumeSites_;
+    void checkCapturedSetFreeze(const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    friend class CapturedSets;
+
     // A returned value is only a *borrow* of its local root when it has
     // reference type; a value-typed projection (e.g. `r.V` where V is an
     // int, or `r.Size()` returning int) is a copy and cannot dangle.

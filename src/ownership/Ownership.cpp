@@ -2261,6 +2261,9 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // a `try`/`catch` nested in a lambda body is never reached by the
     // dataflow's ReturnStmt arm. // per §31.1 v0.283
     checkLambdaBodyEscapes(body);
+    // What a captured variable and a closure borrow at each consume site the
+    // dataflow met (§27.5, §39.1 provenance clause 1, §39.2, v0.388).
+    checkCapturedSetFreeze(body);
 }
 
 namespace {
