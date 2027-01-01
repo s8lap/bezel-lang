@@ -3474,12 +3474,24 @@ FlowState MethodOwnership::runDataflow(
             const BlockState* pePtr = &peBase;
             if (std::string_view nn = nullEdgeName(p, b); !nn.empty()) {
                 peGuard = peBase;
-                for (auto& [sym, lo] : peGuard)
-                    if (sym && sym->name == nn &&
-                        lo.state == OwnershipState::Owned) {
+                for (auto& [sym, lo] : peGuard) {
+                    if (!sym || sym->name != nn) continue;
+                    if (lo.state == OwnershipState::Owned) {
                         lo.state = OwnershipState::PolyNull;
                         lo.ownedNull = true;
+                    } else if (lo.state == OwnershipState::Borrowed &&
+                               !lo.implicitDischarge &&
+                               !capturedByAnyLambda_.count(sym)) {
+                        // "a borrow held by a local that is stable from the test to
+                        // the use ... refers to no value and has no source", and it
+                        // "freezes nothing" (§39.3 *A borrow found `null`*, #11646).
+                        // The join gives it the sources of the other paths again. A
+                        // local that a lambda captures may not be stable (§7.4).
+                        lo.clearSources();
+                        lo.heldBorrows.clear();
+                        lo.heldBorrowsInRecord = false;
                     }
+                }
                 pePtr = &peGuard;
             }
             // §28.3 / #1407: on the FALSE edge (succs[1]) of a non-loop
