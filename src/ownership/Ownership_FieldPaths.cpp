@@ -28,9 +28,14 @@
 // by the walk that the main pass has for a bare `T` return; and a closure passed to a
 // call is read where the main pass reads one (§39.3, a call-bounded formal).
 //
-// A transfer or an overwrite that the holder source already freezes is left to the main
-// pass: a source counts here only once the value has left the root it was read under, or
-// where a field is transferred directly.
+// THE BINDING ITSELF. A borrow whose source still names the binding it was read under is
+// frozen by the consume-site freeze of §39.2, which the main pass decides from the stores
+// it records. That record is by ranges of the text, and it drops a store that does not run
+// on every path into a local that holds borrows (a record, a choice, an inline array, a
+// span), and what is read out of such a local. Here the same local has the union over the
+// paths (*Field paths* clause 4), so a consume of the binding marks those sources too
+// (`consumed`), and the transfer is reported where the main pass has reported nothing for
+// the statement.
 //
 // CONTROL FLOW. `tries_` and `loops_` are stacks of what the walk is inside. A `break`,
 // `continue` or `return` runs the `finally` parts it leaves, each under the context of
@@ -700,6 +705,40 @@ private:
         });
     }
 
+    // A source that still names the binding the value was read under: the value itself,
+    // a field of it, or something inside either.
+    static bool underItsBinding(const Source& s) { return !s.origin || s.origin == s.root; }
+
+    // The owned binding `root` is consumed where the consume is frozen: a transfer of
+    // its value (K3.1-K3.4, K3.12) or an overwrite that disposes it (K3.11, K5.2). "A
+    // live local of a value type that holds borrows ... counts as a live local borrow of
+    // every held borrow's source" (§39.2), and what a local holds at a point is the union
+    // over the paths that reach it (*Field paths* clause 4; §9.7: "read with one source
+    // set"). So every borrow that may refer to the value on some path here is marked,
+    // whatever store gave it the source and wherever that store stands: in an arm, in a
+    // loop, at a call's result, a copy or a `with`. The main pass asks the same question
+    // of the stores it records, and its answer is reported where it has one (`report`).
+    void consumed(Root root, const std::string& by, SourceLocation loc, Flow& st) {
+        if (!isOwned(root, st)) return;
+        eachBorrow(st, [&](Root b, Local& l) {
+            const auto pin = pins_.find(b);
+            Sources out;
+            for (Source s : l.sources) {
+                if (s.kind == Source::Kind::Live && s.root == root && underItsBinding(s)) {
+                    s.kind = Source::Kind::Sent;
+                    s.by = by;
+                    s.at = loc;
+                    if (pin != pins_.end() && st.reachable)
+                        frozen_.push_back({loc, by, pin->second, s.read, s.readAt,
+                                           s.movedAt, loc, /*pinned=*/true,
+                                           /*whole=*/true});
+                }
+                out.insert(std::move(s));
+            }
+            l.sources = std::move(out);
+        });
+    }
+
     void transfer(const Value& v, SourceLocation loc, Flow& st) {
         if (!v.hidden) return;
         send(v.hidden, v.movedFrom, v.text, loc, st);
@@ -846,6 +885,7 @@ private:
         std::string transferred, borrow, read;
         SourceLocation readAt, movedAt, use;
         bool pinned = false;  // the borrow is a `using var`, live to the end of its scope
+        bool whole = false;   // the source is the consumed binding itself (`consumed`)
     };
     struct Dead {
         Root borrow;
@@ -871,7 +911,8 @@ private:
         for (const Source& from : l.sources)
             if (from.kind == Source::Kind::Sent)
                 frozen_.push_back({from.at, from.by, std::string(s.name), from.read,
-                                   from.readAt, from.movedAt, loc});
+                                   from.readAt, from.movedAt, loc, /*pinned=*/false,
+                                   underItsBinding(from)});
         // A path on which the borrow is `null` gives it no source: it "refers to no
         // value and has no source", and "Where paths join, the borrow has the sources
         // that it has on any of them" (§39.3, as #11646 ruled it).
@@ -927,12 +968,42 @@ private:
                        d.location.offset >= f.site.offset && d.message.rfind(consume, 0) == 0;
             });
         };
+        // Of a consume of the binding itself the main pass has the first word: where it
+        // refused the statement, by this rule or by another, nothing is added.
+        const auto refusedOnItsLine = [&](const Frozen& f) {
+            const auto& all = ctx_.diagnostics().diagnostics();
+            return std::any_of(all.begin(), all.end(), [&](const Diagnostic& d) {
+                return d.severity == Severity::Error && d.location.line == f.site.line;
+            });
+        };
         std::set<std::pair<std::size_t, std::string>> sites;
         for (const Frozen& f : frozen_) {
             if (!sites.insert({f.site.offset, f.borrow}).second || refusedAsConsume(f)) continue;
             const bool named = !f.read.empty();
             // An operand of the call that makes the transfer has no name.
             const bool operand = f.borrow.empty();
+            if (f.whole) {
+                if (refusedOnItsLine(f)) continue;
+                ctx_.diagnostics().report(
+                    Severity::Error, f.site,
+                    "cannot consume `" + f.transferred + "` here: " +
+                        (operand ? std::string("an earlier operand of the same call")
+                                 : "`" + f.borrow + "`") +
+                        " may hold a borrow of its value on a path to this point" +
+                        (f.pinned ? std::string(", and the `using var` keeps it live to "
+                                                "the end of its scope")
+                                  : (operand ? ", and the call uses it at line "
+                                             : ", and is used later at line ") +
+                                        std::to_string(f.use.line)) +
+                        " (§39.2: a local that holds borrows is a live borrow of every "
+                        "source it has, the union over the paths; consume-site freeze). " +
+                        (f.pinned ? std::string("Consume the value after that scope")
+                         : operand
+                             ? std::string("Consume the value in a statement of its own")
+                             : "Use `" + f.borrow + "` first, or give it another value "
+                                                     "before the consume"));
+                continue;
+            }
             ctx_.diagnostics().report(
                 Severity::Error, f.site,
                 "cannot transfer or overwrite `" + f.transferred + "`: " +
@@ -1008,6 +1079,10 @@ private:
             use(*s, from->span.begin, st);
             Local& l = localOf(*s, st);
             if (l.state == State::Borrow) return {};
+            // A move-only value also moves where no marker says so (§15.3), which this
+            // pass does not follow: what such a binding holds is not known here.
+            if (!isMoveOnly(ctx_.exprType(*from)))
+                consumed(rootOf(s), std::string(s->name), from->span.begin, st);
             Value v = fresh(e, l.exposed, st);
             handOver(v.hidden, rootOf(s), st);
             v.movedFrom = rootOf(s);
@@ -1218,7 +1293,8 @@ private:
                 for (const Source& from : at->second.sources)
                     if (from.kind == Source::Kind::Sent)
                         frozen_.push_back({from.at, from.by, "", from.read, from.readAt,
-                                           from.movedAt, loc});
+                                           from.movedAt, loc, /*pinned=*/false,
+                                           underItsBinding(from)});
                 Value* const v = index == kReceiver ? receiver : &args.values[index];
                 if (v) {
                     Sources now;
@@ -1434,11 +1510,18 @@ private:
         if (!e || !st.reachable) return {};
         Value v = evaluate(e, st);
         if (v.hidden || (v.sources.empty() && v.captures.empty())) return v;
-        if (!holdsBorrow(ctx_.exprType(*e))) {
+        if (!holdsBorrow(typeOf(*e))) {
             v.sources = {};
             v.captures.clear();
         }
         return v;
+    }
+
+    // The type that decides what the value of `e` can hold: for a literal that a
+    // location of type `[N]T` is given, that type (see `noteInlineArray`).
+    const sema::TypeRef* typeOf(const ast::Expr& e) const {
+        const auto noted = inlineArrays_.find(&e);
+        return noted != inlineArrays_.end() ? noted->second : ctx_.exprType(e);
     }
 
     Value evaluate(const ast::Expr* e, Flow& st) {
@@ -1478,11 +1561,16 @@ private:
             if (!runs) return {};
             expose(v, st);
             unseen(st);
+            // A Pattern B `await` takes the task it names (K3.5), an unfrozen kill:
+            // the binding owns nothing that a later store could dispose.
+            if (u->op == "await" && v.named && isOwned(v.named, st)) leave(v.named, st);
             return result(*e, allOf(v, st), st);
         }
         if (const auto* m = dynamic_cast<const ast::MarkedTransferExpr*>(e)) {
             const sema::Symbol* const s = ctx_.exprSymbol(*e);
             if (!rootOf(s) || localOf(*s, st).state == State::Borrow) return {};
+            if (!isMoveOnly(ctx_.exprType(*e)))
+                consumed(rootOf(s), std::string(m->name), e->span.begin, st);
             Value v = fresh(*e, isExposed(rootOf(s), st), st);
             handOver(v.hidden, rootOf(s), st);
             v.movedFrom = rootOf(s);
@@ -1563,7 +1651,14 @@ private:
             },
             [&](const ast::Stmt& s) { statement(s, st); });
         if (runs) unseen(st);
-        if (common::producesFreshOwnedValue(*e, ctx_)) return fresh(*e, runs, st);
+        // A literal typed as `[N]T` is a value that holds what its elements are borrows
+        // of, "its one source set" (§15.1.2), and no owner of them.
+        const sema::TypeRef* const t = ctx_.exprType(*e);
+        const bool holdsItsElements =
+            inlineArrays_.count(e) != 0 ||
+            (t && t->kind == sema::TypeRef::Kind::InlineArray && !t->arrayOwned);
+        if (!holdsItsElements && common::producesFreshOwnedValue(*e, ctx_))
+            return fresh(*e, runs, st);
         v.sources = insideOf(v.sources);
         if (v.sources.empty()) v.sources.insert(unknownSource());
         return v;
@@ -1779,6 +1874,7 @@ private:
         const Root root = &decl;
         const sema::TypeRef* type = written ? ctx_.resolvedType(*written) : nullptr;
         if (!type && init) type = ctx_.exprType(*init);
+        noteInlineArray(init, type);
         Value v = valueOf(init, marker, st);
         if (!v.hidden && type && !holdsBorrow(type)) {
             v.sources = {};
@@ -1790,6 +1886,23 @@ private:
         if (pins && st.locals[root].state == State::Borrow)
             pins_.emplace(root, std::string(name));
         scopes_.back().push_back({root, std::string(name), type});
+    }
+
+    // A literal that a local of type `[N]T` is given, written or as a branch of the
+    // value: the literal has no type of its own, the local says what it is.
+    void noteInlineArray(const ast::Expr* e, const sema::TypeRef* target) {
+        if (!e || !target || target->kind != sema::TypeRef::Kind::InlineArray ||
+            target->arrayOwned)
+            return;
+        if (const auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+            inlineArrays_[c] = target;
+            noteInlineArray(c->thenValue.get(), target);
+            noteInlineArray(c->elseValue.get(), target);
+        } else if (const auto* l = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            inlineArrays_[l] = target;
+            for (const auto& element : l->elements)
+                noteInlineArray(element.get(), target->arrayElement);
+        }
     }
 
     // The value of an initializer or a right-hand side. The transfer marker may stand
@@ -1834,6 +1947,7 @@ private:
 
     void assignLocal(const sema::Symbol& target, const ast::AssignmentStmt& as,
                      Flow& st) {
+        noteInlineArray(as.value.get(), ctx_.exprType(*as.target));
         const Value v = valueOf(as.value.get(), as.valueHasOwnedMarker, st);
         if (!st.reachable) return;
         const Root root = rootOf(&target);
@@ -1858,6 +1972,8 @@ private:
              const Value& v, const Local& before, Flow& st) {
         const bool owned = before.state == State::Owned || before.state == State::Maybe;
         if (owned) {
+            if (!isMoveOnly(ctx_.exprType(*as.target)))
+                consumed(root, std::string(target.name), as.span.begin, st);
             send(root, root, std::string(target.name), as.span.begin, st);
             endOwned(root, /*ends=*/false, "", as.span.begin, st);
         }
@@ -2379,6 +2495,8 @@ private:
     std::vector<Frozen> frozen_;
     std::vector<Dead> dead_;
     const ast::Expr* invoked_ = nullptr;  // the function value that a call is invoking
+    // A literal, and the type of the location it is given to: see `noteInlineArray`.
+    std::unordered_map<const ast::Expr*, const sema::TypeRef*> inlineArrays_;
 };
 
 // What one body is: the statements of a block, or one expression.
@@ -2437,6 +2555,9 @@ std::unordered_set<Root> assignedIn(const Body& body, sema::SemaContext& ctx,
 // What the pass needs to know of a body before it walks it.
 struct Survey {
     bool namesOwnedField = false;  // without one the body has no field path
+    // Without a transfer or an overwrite of a local that can own a value, the body has
+    // no consume that a borrow of a whole binding could be live across (`consumed`).
+    bool consumesBinding = false;
     // The parameters the body names, and the variables of the body around a lambda.
     // Every path into the body has them.
     std::vector<const sema::Symbol*> named;
@@ -2445,7 +2566,24 @@ struct Survey {
 Survey survey(const Body& body, const ast::LambdaExpr* lambda, sema::SemaContext& ctx) {
     Survey out;
     std::unordered_set<const sema::Symbol*> seen;
+    const auto ownedLocal = [&](const ast::Expr* e) {
+        const ast::Expr* const at = peel(e);
+        if (!dynamic_cast<const ast::IdentifierExpr*>(at)) return false;
+        const sema::Symbol* const s = ctx.exprSymbol(*at);
+        if (!dynamic_cast<const sema::LocalSymbol*>(s) &&
+            !dynamic_cast<const sema::ParameterSymbol*>(s))
+            return false;
+        const sema::TypeRef* const t = ctx.exprType(*at);
+        return t && t->kind != sema::TypeRef::Kind::Unit &&
+               (t->kind != sema::TypeRef::Kind::Primitive ||
+                t->primitive == sema::PrimitiveType::Object);
+    };
     auto onExpr = [&](const ast::Expr& e) {
+        if (const auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
+            out.consumesBinding =
+                out.consumesBinding || (u->op == "move" && ownedLocal(u->operand.get()));
+        out.consumesBinding = out.consumesBinding ||
+                              dynamic_cast<const ast::MarkedTransferExpr*>(&e) != nullptr;
         const bool isName = dynamic_cast<const ast::IdentifierExpr*>(&e) != nullptr;
         if (!isName && !dynamic_cast<const ast::MemberAccessExpr*>(&e) &&
             !dynamic_cast<const ast::NullCondMemberExpr*>(&e) &&
@@ -2469,14 +2607,26 @@ Survey survey(const Body& body, const ast::LambdaExpr* lambda, sema::SemaContext
              s->decl->span.begin.offset >= lambda->span.end.offset);
         if ((param || outer) && seen.insert(s).second) out.named.push_back(s);
     };
-    auto noStmt = [](const ast::Stmt&) {};
-    body.walk(onExpr, noStmt);
+    // A marked initializer or right-hand side, an overwrite of a local, and a store of
+    // a named local where the place may take it without a marker (K3.1).
+    auto onStmt = [&](const ast::Stmt& s) {
+        if (const auto* d = dynamic_cast<const ast::LocalDecl*>(&s)) {
+            out.consumesBinding = out.consumesBinding || d->initializerHasOwnedMarker;
+        } else if (const auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+            out.consumesBinding =
+                out.consumesBinding || as->valueHasOwnedMarker ||
+                ownedLocal(as->target.get()) ||
+                (!dynamic_cast<const ast::IdentifierExpr*>(peel(as->target.get())) &&
+                 ownedLocal(as->value.get()));
+        }
+    };
+    body.walk(onExpr, onStmt);
     return out;
 }
 
 void check(const Body& body, sema::SemaContext& ctx, const FieldPathQueries& queries) {
     const Survey whole = survey(body, nullptr, ctx);
-    if (!whole.namesOwnedField) return;
+    if (!whole.namesOwnedField && !whole.consumesBinding) return;
     std::vector<const ast::LambdaExpr*> lambdas, again;
     const std::unordered_set<Root> captured =
         assignedIn(body, ctx, /*everywhere=*/false, lambdas);
@@ -2491,7 +2641,7 @@ void check(const Body& body, sema::SemaContext& ctx, const FieldPathQueries& que
         if (!l->isBlockBody) continue;
         const Body inner{&l->stmts, nullptr};
         const Survey own = survey(inner, l, ctx);
-        if (own.namesOwnedField)
+        if (own.namesOwnedField || own.consumesBinding)
             FieldPaths(ctx, queries, /*allowParamRoots=*/true, l)
                 .run(inner.statements, nullptr, assigned, own.named);
     }
