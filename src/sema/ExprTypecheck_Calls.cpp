@@ -4650,6 +4650,9 @@ bool ExprTC::procedureLambdaInapplicableAt(const ast::Expr* arg,
     if (!lam || lam->isAsync || !paramTy ||
         paramTy->kind != TypeRef::Kind::Function)
         return false;
+    // One that returns a collection literal yields a value, whatever return type
+    // another candidate's row left on it (§14.5 phase 2).
+    if (lambdaReturnsCollectionLiteral(*lam)) return false;
     const TypeRef* lt = ctx_.exprType(*lam);
     if (!lt || lt->kind != TypeRef::Kind::Function || !lt->funcReturn ||
         lt->funcReturn->kind != TypeRef::Kind::Unit)
@@ -7496,6 +7499,191 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
     return G::NotApplicable;
 }
 
+ExprTC::LiteralLambdaRow ExprTC::rowOf(const TypeRef& slot) {
+    LiteralLambdaRow row;
+    for (const auto& fp : slot.funcParams) row.params.push_back(fp.type);
+    row.ret = slot.funcReturn;
+    row.retOwned = slot.funcReturnOwned;
+    return row;
+}
+
+bool ExprTC::sameRow(const LiteralLambdaRow& a, const LiteralLambdaRow& b) {
+    const auto same = [](const TypeRef* x, const TypeRef* y) {
+        return x == y || (x && y && x->nullable == y->nullable &&
+                          sameTypeBySpelling(x, y));
+    };
+    return a.retOwned == b.retOwned && a.params.size() == b.params.size() &&
+           same(a.ret, b.ret) &&
+           std::equal(a.params.begin(), a.params.end(), b.params.begin(), same);
+}
+
+void ExprTC::forgetReturnedLiteralTypes(const ast::LambdaExpr& lam) {
+    std::function<void(const ast::Expr*)> forget = [&](const ast::Expr* e) {
+        if (auto* inner = dynamic_cast<const ast::LambdaExpr*>(e))
+            forgetReturnedLiteralTypes(*inner);
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+        if (!cl) return;
+        ctx_.setExprType(cl, nullptr);
+        for (const auto& key : cl->keys) forget(key.get());
+        for (const auto& element : cl->elements) forget(element.get());
+    };
+    forEachLambdaReturnValue(lam, forget);
+}
+
+// Does `test` hold for each element and key of `cl`, a nested literal's too?
+static bool everyElement(const ast::CollectionLiteralExpr& cl,
+                         const std::function<bool(const ast::Expr*)>& test) {
+    const auto all = [&](const auto& list) {
+        return std::all_of(list.begin(), list.end(), [&](const auto& e) {
+            auto* nested =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(e.get());
+            return nested ? everyElement(*nested, test) : test(e.get());
+        });
+    };
+    return all(cl.keys) && all(cl.elements);
+}
+
+void ExprTC::visitLiteralLambda(const ast::LambdaExpr& lam, bool first) {
+    LiteralLambdaRow row;
+    row.params = pendingLambdaParamTypes_;
+    row.ret = pendingLambdaTargetReturn_;
+    row.retOwned = pendingLambdaTargetReturnOwned_;
+    forgetReturnedLiteralTypes(lam);
+    const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+    const std::size_t errors = ctx_.diagnostics().errorCount();
+    visitExpr(lam);
+    row.failed = ctx_.diagnostics().errorCount() > errors;
+    // Another value it returns "implicitly converts to" the slot or the
+    // candidate is not applicable; the §27.3 check waits for the selected one.
+    // A literal that the visit gave no type (a block body's at an `owned` slot)
+    // has unchecked elements.
+    if (row.ret && !lam.isAsync)
+        forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+            const TypeRef* t = ctx_.exprType(*value);
+            // A nullable value may have been narrowed where it stands (§7.4).
+            const auto hasType = [&](const ast::Expr* e) {
+                const TypeRef* own = e ? ctx_.exprType(*e) : nullptr;
+                return own && !own->nullable &&
+                       own->kind != TypeRef::Kind::Function;
+            };
+            auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+            if (cl ? t || !everyElement(*cl, hasType) : !hasType(value)) return;
+            row.failed = row.failed ||
+                         gradeArgumentCell(value, t, row.ret, /*isRefOut=*/false,
+                                           /*isGenericCandidate=*/false) ==
+                             CellGrade::NotApplicable;
+        });
+    row.type = ctx_.exprType(lam);
+    row.clean = row.type && ctx_.diagnostics().diagnostics().size() == mark;
+    LiteralLambdaRows& rows = literalLambdaRows_[&lam];
+    if (first) rows.judged.clear();
+    rows.typedAt = rows.judged.size();
+    rows.judged.push_back(std::move(row));
+}
+
+bool ExprTC::literalLambdaFitsSlot(const ast::LambdaExpr& lam,
+                                   const TypeRef* slot) {
+    if (!slot || slot->kind != TypeRef::Kind::Function || !slot->funcReturn ||
+        lam.params.size() != slot->funcParams.size() ||
+        !writtenLambdaParamsFit(lam, *slot))
+        return false;
+    const TypeRef* ret = slot->funcReturn;
+    // §30.6: the slot of an `async` lambda is a task, and "a valued body does not
+    // conform to `Task`".
+    if (lam.isAsync) {
+        if (!isTaskFamilyRef(ret) || ret->genericArgs.size() != 1) return false;
+        ret = ret->genericArgs[0];
+    }
+    bool fits = true;
+    forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+        if (!cl) return;
+        const bool isEmpty = !cl->isDict && cl->elements.empty();
+        fits = fits && (isEmpty ? isCollectionLiteralEmptyAdmissibleTarget(ret)
+                                : isCollectionLiteralAdmissibleTarget(
+                                      ret, cl->isDict));
+        if (fits && ret->kind == TypeRef::Kind::InlineArray &&
+            ret->arraySizeValue >= 0)
+            fits = ret->arraySizeValue ==
+                   static_cast<long long>(cl->elements.size());
+    });
+    return fits;
+}
+
+ExprTC::CellGrade ExprTC::gradeReturnedLiterals(const ast::LambdaExpr& lam,
+                                                const TypeRef* ret) {
+    // An element whose type no target has given: the grade reads that type.
+    const auto hasOwnType = [&](const ast::Expr* e) {
+        // A nullable one may be narrowed (§7.4) where it stands alone.
+        const TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+        if (!t || t->nullable || t->kind == TypeRef::Kind::Function) return false;
+        if (dynamic_cast<const ast::IntLiteralExpr*>(e))
+            return t->kind == TypeRef::Kind::Primitive &&
+                   t->primitive == PrimitiveType::Int;
+        if (auto* ne = dynamic_cast<const ast::NewExpr*>(e))
+            return ne->type != nullptr;
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+            auto* ms = call->callee ? dynamic_cast<const MethodSymbol*>(
+                                          ctx_.exprSymbol(*call->callee))
+                                    : nullptr;
+            return ms && ms->genericParams.empty();
+        }
+        return dynamic_cast<const ast::IdentifierExpr*>(e) ||
+               dynamic_cast<const ast::StringLiteralExpr*>(e);
+    };
+    CellGrade grade = CellGrade::Exact;
+    forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+        grade = std::min(grade, cl && everyElement(*cl, hasOwnType)
+                                    ? gradeCollectionLiteralCell(*cl, ret)
+                                    : CellGrade::Unknown);
+    });
+    return grade;
+}
+
+bool ExprTC::literalLambdaApplies(const ast::LambdaExpr& lam,
+                                  const TypeRef* slot, bool openReturn) {
+    if (openReturn || !literalLambdaFitsSlot(lam, slot)) return false;
+    const LiteralLambdaRow row = rowOf(*slot);
+    LiteralLambdaRows& rows = literalLambdaRows_[&lam];
+    for (const LiteralLambdaRow& judged : rows.judged)
+        if (sameRow(judged, row)) return !judged.failed;
+    // Nothing in the body but the literal reads the return slot, so a row that
+    // differs from the typed one in the return slot alone is graded from the
+    // element types, "as this section grades an argument".
+    if (!lam.isAsync && !rows.judged.empty()) {
+        LiteralLambdaRow typed = rows.judged[rows.typedAt];
+        typed.ret = row.ret;
+        if (!typed.failed && sameRow(typed, row))
+            switch (gradeReturnedLiterals(lam, row.ret)) {
+                case CellGrade::Exact:
+                case CellGrade::Convert: return true;
+                case CellGrade::NotApplicable: return false;
+                case CellGrade::Unknown: break;
+            }
+    }
+    const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+    (void)retypeOverloadLambda(lam, slot);
+    ctx_.diagnostics().rollbackTo(mark);
+    return !rows.judged[rows.typedAt].failed;
+}
+
+void ExprTC::typeLambdaAtSelectedRow(const ast::LambdaExpr& lam,
+                                     const TypeRef* slot) {
+    const auto it = literalLambdaRows_.find(&lam);
+    if (it != literalLambdaRows_.end() && !it->second.judged.empty()) {
+        const LiteralLambdaRows rows = std::move(it->second);
+        literalLambdaRows_.erase(it);
+        const LiteralLambdaRow& typed = rows.judged[rows.typedAt];
+        if (!lam.isAsync && typed.clean && sameRow(typed, rowOf(*slot))) {
+            ctx_.setExprType(&lam, typed.type);
+            return;
+        }
+    }
+    (void)retypeOverloadLambda(lam, slot);
+    literalLambdaRows_.erase(&lam);
+}
+
 // The element type a collection literal takes at the user type `slot`. §15.4.1:
 // "The element type is the conformance's `T` — read from the declaration, not
 // inferred". A class is a target by its own conformance at `TSelf` = itself
@@ -9555,8 +9743,19 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // way: the two otherwise disagree about which candidates are
             // applicable, and the disagreement is what kept a candidate
             // whose inference FAILS in the candidate set.
+            //
+            // So does one that returns a collection literal (§14.5 phase 2): the
+            // type it has here is the slot of the candidate it was typed at, and
+            // at any other formal than a function type it has none to bind.
+            const auto* literalLam =
+                dynamic_cast<const ast::LambdaExpr*>(arg.value.get());
+            if (literalLam && !lambdaReturnsCollectionLiteral(*literalLam))
+                literalLam = nullptr;
+            if (const TypeRef* formal = ctx_.resolvedType(*md->params[j].type);
+                literalLam && formal && formal->kind != TypeRef::Kind::Function)
+                continue;
             const bool nullBodyLambda =
-                lambdaBodyIsBareNull(arg.value.get(), argTy);
+                literalLam || lambdaBodyIsBareNull(arg.value.get(), argTy);
             // fix #6593 (a) (§22.6 *The argument's static type*, §14.5 phase
             // 1, v0.361): the candidate is inferred from the argument's
             // static type — a §7.4-narrowed read binds its non-nullable type,
@@ -9819,6 +10018,20 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     }
                 if (!bound) continue;
                 const TypeRef* pt = candFormal(c, j);
+                // §22.6: a collection-literal body "has no inferred return type",
+                // so no slot binds from it and every applicable one converts.
+                if (lambdaReturnsCollectionLiteral(*lam)) {
+                    bool open = false;
+                    if (pt && pt->kind == TypeRef::Kind::Function) {
+                        open = stillFree(pt->funcReturn);
+                        for (const auto& fp : pt->funcParams)
+                            open = open || stillFree(fp.type);
+                    }
+                    lambdaGrades[c][ai] = literalLambdaApplies(*lam, pt, open)
+                                              ? LambdaCellGrade::Convert
+                                              : LambdaCellGrade::NotApplicable;
+                    continue;
+                }
                 if (!pt || pt->kind != TypeRef::Kind::Function) continue;
                 // §14.5 phase 2: "if every parameter position of the lambda
                 // is then closed" — a parameter slot still naming one of the
@@ -9831,6 +10044,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 for (const auto& fp : pt->funcParams)
                     if (stillFree(fp.type)) openSlot = true;
                 if (openSlot) continue;
+                // §27.3: a written parameter type is judged as §27.1.1 has it.
+                if (pt->funcParams.size() == lam->params.size() &&
+                    !writtenLambdaParamsFit(*lam, *pt)) {
+                    lambdaGrades[c][ai] = LambdaCellGrade::NotApplicable;
+                    continue;
+                }
                 // The return slot's free type parameters are BOUND by the
                 // lambda's inferred return type (phase 2), so the slot is
                 // left open for this typing: the §27.3 target check must
@@ -18023,6 +18242,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // against the formal AS SUBSTITUTED AT THAT BOUND.
     const TypeRef* chosenBound = nullptr;
     if (auto* ms0 = dynamic_cast<MethodSymbol*>(calleeSym)) {
+        const std::size_t errsBeforeResolution = ctx_.diagnostics().errorCount();
         MethodSymbol* chosen = resolveMethodOverload(ms0, ce, &chosenBound);
         // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
         // the call's lambda-literal argument was typed by the pre-resolution
@@ -18051,9 +18271,18 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                   ce.args[ai].value.get())
                             : nullptr;
                     if (lam && slot && slot->kind == TypeRef::Kind::Function) {
-                        retypeOverloadLambda(*lam, slot);
+                        typeLambdaAtSelectedRow(*lam, slot);
                         continue;
                     }
+                    // The call is refused (an ambiguity), and a candidate took
+                    // the lambda: what another one made of it is no report.
+                    if (const auto rows = literalLambdaRows_.find(lam);
+                        rows != literalLambdaRows_.end() &&
+                        ctx_.diagnostics().errorCount() > errsBeforeResolution &&
+                        std::any_of(rows->second.judged.begin(),
+                                    rows->second.judged.end(),
+                                    [](const auto& row) { return !row.failed; }))
+                        continue;
                     for (const auto& d : info.lambdaDiags[k])
                         ctx_.diagnostics().report(d.severity, d.location,
                                                   d.message);
@@ -35147,19 +35376,28 @@ namespace {
 // a concrete receiver, a bare type-parameter receiver with a class or
 // interface bound, an inherited member — so the residual case is the one
 // this defers.
+//
+// `builtinsDecide`: a name that the resolver bound to a built-in type without a
+// declaration (`Task`, `IDisposable`) is no type parameter. The `ref`/`out`
+// check defers there too, since `typeRefEqual` compares no such names.
 bool mentionsUndeclaredTypeParam(
-    const TypeRef* t, const std::unordered_set<std::string_view>& scopeNames) {
+    const TypeRef* t, const std::unordered_set<std::string_view>& scopeNames,
+    bool builtinsDecide = false) {
     if (!t) return false;
     if (t->kind == TypeRef::Kind::Named && !t->declaration &&
-        t->genericArgs.empty() && !t->isAliasQualifiedBuiltin()) {
+        t->genericArgs.empty() && !t->isAliasQualifiedBuiltin() &&
+        !(builtinsDecide && t->isResolvedNonTypeParam())) {
         if (!scopeNames.count(t->headName())) return true;
     }
+    const auto mentions = [&](const TypeRef* part) {
+        return mentionsUndeclaredTypeParam(part, scopeNames, builtinsDecide);
+    };
     for (auto* ga : t->genericArgs)
-        if (mentionsUndeclaredTypeParam(ga, scopeNames)) return true;
-    if (mentionsUndeclaredTypeParam(t->arrayElement, scopeNames)) return true;
+        if (mentions(ga)) return true;
+    if (mentions(t->arrayElement)) return true;
     for (const auto& fp : t->funcParams)
-        if (mentionsUndeclaredTypeParam(fp.type, scopeNames)) return true;
-    return mentionsUndeclaredTypeParam(t->funcReturn, scopeNames);
+        if (mentions(fp.type)) return true;
+    return mentions(t->funcReturn);
 }
 
 }  // namespace
@@ -37684,6 +37922,55 @@ void ExprTC::checkRankedArguments(const std::vector<ast::CallArgument>& args,
             ctx_.diagnostics().report(d.severity, d.location, d.message);
 }
 
+std::size_t ExprTC::extensionBlockCandidates(const MethodSymbol& ms,
+                                             const ast::CallExpr& ce,
+                                             bool& ranked) {
+    ranked = false;
+    const ast::ExtensionDecl* xd = ms.extensionDecl;
+    if (!xd) return 0;
+    const TypeRef* xt =
+        xd->targetType ? ctx_.resolvedType(*xd->targetType) : nullptr;
+    ranked = xd->genericConstraints.empty() && xt && xt->genericArgs.empty() &&
+             (xt->kind == TypeRef::Kind::Primitive ||
+              (xt->kind == TypeRef::Kind::Named && xt->declaration));
+    const ExtensionSymbol* block = nullptr;
+    const auto owns = [&](const ExtensionSymbol* e) {
+        return e && std::find(e->members.begin(), e->members.end(),
+                              static_cast<const Symbol*>(&ms)) !=
+                        e->members.end();
+    };
+    if (ctx_.module())
+        for (Symbol* child : ctx_.module()->children)
+            if (auto* e = dynamic_cast<ExtensionSymbol*>(child))
+                if (owns(e)) { block = e; break; }
+    if (!block)
+        for (ExtensionSymbol* e : importedExtensions_)
+            if (owns(e)) { block = e; break; }
+    if (!block) return 0;
+    std::size_t n = 0;
+    for (Symbol* m : block->members) {
+        auto* o = dynamic_cast<MethodSymbol*>(m);
+        if (!o || o->name != ms.name || o->isOperator) continue;
+        if (!o->genericParams.empty()) ranked = false;
+        if (bindArgsToParams(sema::FormalsView::of(*o), ce.args, ce.span.begin,
+                             std::string{}, /*emit=*/false)
+                .ok)
+            ++n;
+    }
+    return n;
+}
+
+void ExprTC::releaseConstructorLambdaDiags(const ast::NewExpr& ne) {
+    for (const ast::CallArgument& a : ne.args) {
+        auto it = constructorLambdaDiags_.find(
+            dynamic_cast<const ast::LambdaExpr*>(a.value.get()));
+        if (it == constructorLambdaDiags_.end()) continue;
+        for (const Diagnostic& d : it->second)
+            ctx_.diagnostics().report(d.severity, d.location, d.message);
+        constructorLambdaDiags_.erase(it);
+    }
+}
+
 ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
     const std::vector<const ast::Expr*>& args,
     const std::vector<std::vector<const TypeRef*>>& paramTypes) {
@@ -37691,9 +37978,7 @@ ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
     std::vector<std::pair<std::size_t, const ast::LambdaExpr*>> open;
     for (std::size_t i = 0; i < args.size(); ++i)
         if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(args[i]))
-            if (std::any_of(lam->params.begin(), lam->params.end(),
-                            [](const auto& p) { return !p.type; }))
-                open.emplace_back(i, lam);
+            if (lambdaTakesCandidateRow(*lam)) open.emplace_back(i, lam);
     if (open.empty()) return out;
     const auto typeAt = [this, paramTypes](std::size_t c, std::size_t i,
                                            const ast::LambdaExpr& lam) {
@@ -37713,6 +37998,13 @@ ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
         }
         for (const auto& [i, lam] : open) {
             TypeRef* const recorded = ctx_.exprType(*lam);
+            if (lambdaReturnsCollectionLiteral(*lam)) {
+                out.grades[c][i] = literalLambdaApplies(*lam, paramTypes[c][i])
+                                       ? LambdaCellGrade::Convert
+                                       : LambdaCellGrade::NotApplicable;
+                ctx_.setExprType(const_cast<ast::LambdaExpr*>(lam), recorded);
+                continue;
+            }
             const std::size_t mark = ctx_.diagnostics().diagnostics().size();
             const std::size_t errors = ctx_.diagnostics().errorCount();
             const bool typed = typeAt(c, i, *lam);
@@ -37726,8 +38018,16 @@ ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
             ctx_.setExprType(const_cast<ast::LambdaExpr*>(lam), recorded);
         }
     }
-    out.retypeAt = [open, typeAt](std::size_t c) {
-        for (const auto& [i, lam] : open) (void)typeAt(c, i, *lam);
+    out.retypeAt = [this, open, paramTypes](std::size_t c) {
+        // The selected constructor's row is the call's row, and speaks for it.
+        for (const auto& [i, lam] : open) {
+            const TypeRef* slot = paramTypes[c][i];
+            if (!slot || slot->kind != TypeRef::Kind::Function ||
+                slot->funcParams.size() != lam->params.size())
+                continue;
+            typeLambdaAtSelectedRow(*lam, slot);
+            constructorLambdaDiags_.erase(lam);
+        }
     };
     return out;
 }
@@ -47363,6 +47663,14 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         }
         dropInlineOutColumns(ne.args, paramTypes, argTypes, argExprs,
                              refOutCol);
+        // A literal-returning lambda is judged at each constructor's own row.
+        ConstructorLambdaGrades lambdas;
+        if (std::any_of(argExprs.begin(), argExprs.end(),
+                        [&](const ast::Expr* a) {
+                            auto* lam = dynamic_cast<const ast::LambdaExpr*>(a);
+                            return lam && lambdaReturnsCollectionLiteral(*lam);
+                        }))
+            lambdas = gradeConstructorLambdas(argExprs, paramTypes);
         OverloadResult newRes = resolveOverload(
                         paramTypes, argTypes, fillsDefault, candNames,
                         ne.span.begin,
@@ -47377,7 +47685,8 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // a `ref`/`out` column keeps the declared type (§22.6,
                         // §22.3), and an inline `out` has no column: both are
                         // read off the columns built above.
-                        refOutCol);
+                        refOutCol, /*neutralLambdaCols=*/false,
+                        lambdas.grades.empty() ? nullptr : &lambdas.grades);
         // fix #4780 (§22.6 stage 7, v0.307): resolveOverload returns
         // Ambiguous when it finds multiple applicable candidates with
         // identical conversions. The caller must not fall through silently.
@@ -47387,6 +47696,22 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         }
         if (newRes.outcome == OverloadOutcome::Resolved &&
             newRes.winnerIndex < declSyms.size()) {
+            // §22.6 *Lambda-literal arguments* (v0.388): "The lambda's parameters
+            // take the candidate's (substituted) parameter types", and a returned
+            // collection literal the candidate's return slot. The argument visit
+            // typed the lambda at the first constructor of this arity; the
+            // selected one's row replaces that typing and its diagnostics.
+            for (std::size_t i = 0; i < argExprs.size(); ++i) {
+                const auto* lam =
+                    dynamic_cast<const ast::LambdaExpr*>(argExprs[i]);
+                if (!lam || !lambdaTakesCandidateRow(*lam)) continue;
+                const TypeRef* slot = paramTypes[newRes.winnerIndex][i];
+                if (!slot || slot->kind != TypeRef::Kind::Function ||
+                    slot->funcParams.size() != lam->params.size())
+                    continue;
+                typeLambdaAtSelectedRow(*lam, slot);
+                constructorLambdaDiags_.erase(lam);
+            }
             checkDeferredLambdasAgainst(newRes.winnerIndex);
             ctx_.setResolvedNewCtor(&ne.args, declSyms[newRes.winnerIndex]);
             typeInlineOutArguments(ne, t, *declSyms[newRes.winnerIndex],

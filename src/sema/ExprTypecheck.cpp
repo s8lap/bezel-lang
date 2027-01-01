@@ -7947,6 +7947,21 @@ static bool reportMintLendReturnSlot(SemaContext& ctx, SourceLocation loc,
 // The per-slot relation is `functionSlotConvertible` above — the SAME
 // implementation the assignment path (`checkAssignable`) uses — so the §20
 // join and the assignment cannot drift apart.
+bool ExprTC::writtenLambdaParamsFit(const ast::LambdaExpr& lam,
+                                    const TypeRef& slot) {
+    for (std::size_t i = 0; i < lam.params.size(); ++i) {
+        const ast::Param& p = lam.params[i];
+        if (!p.type) continue;
+        if (p.modifier != slot.funcParams[i].modifier) return false;
+        const TypeRef* written = ctx_.resolvedType(*p.type);
+        const TypeRef* target = slot.funcParams[i].type;
+        if (written && target && written->kind != TypeRef::Kind::Error &&
+            !functionSlotConvertible(target, written, isSubtype, p.modifier))
+            return false;
+    }
+    return true;
+}
+
 static bool functionTypesConvertible(
         const TypeRef* from, const TypeRef* to,
         bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*)) {

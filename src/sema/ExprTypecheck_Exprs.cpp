@@ -6704,6 +6704,12 @@ void ExprTC::visitLiteralValues(const ast::CollectionLiteralExpr& cl,
 }
 
 void ExprTC::visitExpr(const ast::Expr& e) {
+    // A lambda body typed again for another candidate (§22.6): the "no member"
+    // checks ask whether the access has a type, which must be this row's.
+    if (lambdaRetypeDepth_ > 0 &&
+        (dynamic_cast<const ast::MemberAccessExpr*>(&e) ||
+         dynamic_cast<const ast::CallExpr*>(&e)))
+        ctx_.setExprType(&e, nullptr);
     // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7 / §9.6, v0.350): the
     // §26.5 rule-1 COMMITMENT for the `?.` spelling.
     //
@@ -8390,6 +8396,17 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         literalUnderUnaryMinus_ = false;
     }
     visitChildren(e);
+    // A constructor's lambda arguments: see `constructorLambdaDiags_`.
+    struct ConstructorLambdaDiagRelease {
+        ExprTC& tc;
+        const ast::NewExpr* ne;
+        ~ConstructorLambdaDiagRelease() {
+            if (ne) tc.releaseConstructorLambdaDiags(*ne);
+        }
+    } constructorLambdaDiagRelease{
+        *this, constructorLambdaDiags_.empty()
+                   ? nullptr
+                   : dynamic_cast<const ast::NewExpr*>(&e)};
     literalUnderUnaryMinus_ = savedNegLit;
     // §22.16: `old(old(E))` is a compile error — the contextual keyword
     // `old` does not nest, by the "every old operand is captured by copy"
@@ -18303,7 +18320,12 @@ const TypeRef* ExprTC::retypeOverloadLambda(const ast::LambdaExpr& lam,
     // deferred to the call site, which runs it against the chosen
     // candidate's formal.
     pendingLambdaTargetAmbiguous_ = !writtenTarget;
-    visitExpr(lam);
+    ++lambdaRetypeDepth_;
+    if (!writtenTarget && lambdaReturnsCollectionLiteral(lam))
+        visitLiteralLambda(lam, /*first=*/false);
+    else
+        visitExpr(lam);
+    --lambdaRetypeDepth_;
     pendingLambdaParamTypes_ = savedParams;
     pendingLambdaTargetReturn_ = savedRet;
     pendingLambdaTargetReturnOwned_ = savedOwned;
@@ -19141,6 +19163,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     calleeArityUnique2 = true;
             }
         }
+        // The same-name members of one extension block are "an ordinary §22.6
+        // overload set" (`resolveMethodOverload`, §26.5), ranked after this visit.
+        std::size_t extensionCandidateCount2 = 0;
+        bool extensionRanked2 = false;
+        if (auto* xms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2);
+            xms2 && xms2->extensionDecl && !isSoleNamedCandidate(xms2))
+            extensionCandidateCount2 =
+                extensionBlockCandidates(*xms2, *ce, extensionRanked2);
         if (auto* ms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2)) {
             calleeMs2 = ms2;
             calleeMd2 = dynamic_cast<const ast::MethodDecl*>(ms2->decl);
@@ -20666,7 +20696,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // lambda is re-typed against the WINNER's row once the resolution has
         // picked one — the winner's row is the call's row.
         std::vector<std::size_t> overloadLambdaArgs2;
-        if (overloadCandidateCount2 >= 2) {
+        if (overloadCandidateCount2 >= 2 ||
+            (extensionRanked2 && extensionCandidateCount2 >= 2)) {
             for (std::size_t i = 0; i < ce->args.size(); ++i) {
                 const auto& ea = ce->args[i];
                 if (!ea.value) continue;
@@ -20675,8 +20706,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // The RAW formal type — `formalFnParamType2` would run the
                 // §14.5 inference (and can report), and the question here is
                 // only whether the formal is function-typed at all.
+                // One that returns a collection literal has no type at any other
+                // formal either (§14.5 phase 2), whichever member is read here.
                 TypeRef* pt = formalOutParamType2(formalIndexOf2(i));
-                if (!pt || pt->kind != TypeRef::Kind::Function) continue;
+                if ((!pt || pt->kind != TypeRef::Kind::Function) &&
+                    !lambdaReturnsCollectionLiteral(
+                        *static_cast<const ast::LambdaExpr*>(ea.value.get())))
+                    continue;
                 // An ANNOTATED lambda parameter is SELF-DETERMINED (§14.5
                 // phase 1), so the lambda's type is the same whatever
                 // candidate's row it is typed against: there is no
@@ -20684,10 +20720,16 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // keeps its pre-existing path.
                 const auto* lam =
                     dynamic_cast<const ast::LambdaExpr*>(ea.value.get());
-                bool unannotated = false;
-                for (const auto& lp : lam->params)
-                    if (!lp.type) unannotated = true;
-                if (!unannotated) continue;
+                // A collection-literal body "has no self-determined return
+                // type" (§14.5 phase 2, v0.388): it is typed against each
+                // candidate's return slot, so that lambda has a row of its
+                // own per candidate too (§22.6).
+                if (!lambdaTakesCandidateRow(*lam)) continue;
+                // An extension block's members are registered for such a
+                // lambda only: the other calls keep their path.
+                if (overloadCandidateCount2 < 2 &&
+                    !lambdaReturnsCollectionLiteral(*lam))
+                    continue;
                 overloadLambdaArgs2.push_back(i);
             }
             if (!overloadLambdaArgs2.empty()) {
@@ -22031,7 +22073,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     noteLiteralArgTarget(
                         a.value.get(),
                         formalOutParamType2(formalIndexOf2(pos2)));
-                visitExpr(*a.value);
+                if (auto* lam2 =
+                        dynamic_cast<const ast::LambdaExpr*>(a.value.get());
+                    overloadLambdaArg2 && lam2 &&
+                    lambdaReturnsCollectionLiteral(*lam2))
+                    visitLiteralLambda(*lam2, /*first=*/true);
+                else
+                    visitExpr(*a.value);
                 if (argScope2)
                     for (const auto& h : hiddenOutNames2)
                         argScope2->names[h.first] = h.second;
@@ -23057,7 +23105,27 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             if (!ctorOverloaded && a.name.empty())
                 noteLiteralArgTarget(a.value.get(),
                                      formalCtorOutParamType(posn));
-            if (a.value) visitExpr(*a.value);
+            // Several constructors: the row typed here is the first one's of this
+            // arity, so its diagnostics wait for the selected one's (§22.6).
+            const auto* rowLambdaNew =
+                ctorOverloaded && a.value
+                    ? dynamic_cast<const ast::LambdaExpr*>(a.value.get())
+                    : nullptr;
+            if (rowLambdaNew && !lambdaTakesCandidateRow(*rowLambdaNew))
+                rowLambdaNew = nullptr;
+            const std::size_t rowDiagMarkNew =
+                ctx_.diagnostics().diagnostics().size();
+            if (rowLambdaNew && lambdaReturnsCollectionLiteral(*rowLambdaNew))
+                visitLiteralLambda(*rowLambdaNew, /*first=*/true);
+            else if (a.value)
+                visitExpr(*a.value);
+            if (rowLambdaNew) {
+                const auto& ds = ctx_.diagnostics().diagnostics();
+                constructorLambdaDiags_[rowLambdaNew].assign(
+                    ds.begin() + static_cast<std::ptrdiff_t>(rowDiagMarkNew),
+                    ds.end());
+                ctx_.diagnostics().rollbackTo(rowDiagMarkNew);
+            }
             pendingLambdaArgContext_ = savedArgCtxNew;
             // fix #3772: restore the lambda-typing threading state so it
             // does not leak into the next constructor argument (parallel

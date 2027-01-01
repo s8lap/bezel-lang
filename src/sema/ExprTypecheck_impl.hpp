@@ -1879,6 +1879,18 @@ private:
     // cannot be read. // per §22.4, §37.4, #11323
     void noteOutArgumentWrites(const ast::Expr& e);
 
+    // "A lambda whose body — its expression body, or a `return` operand — is a
+    // collection literal has no self-determined return type" (§14.5 phase 2,
+    // v0.388): the literal takes its type from the return slot it is typed at.
+    bool lambdaReturnsCollectionLiteral(const ast::LambdaExpr& lam) const {
+        bool found = false;
+        forEachLambdaReturnValue(lam, [&](const ast::Expr* value) {
+            found = found ||
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+        });
+        return found;
+    }
+
     // fix #1820 (§28.3): walk a lambda body and call `fn` for every value-
     // carrying return statement and the expression body (if present). The
     // walker descends through do/end, if/elif/else, while, for,
@@ -7063,6 +7075,9 @@ private:
         const std::vector<int>& paramToArg,
         const std::function<const TypeRef*(std::size_t)>& formalTypeAt);
 
+    // > 0 while `retypeOverloadLambda` visits a body that was typed before.
+    int lambdaRetypeDepth_ = 0;
+
     // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
     // *Interaction with overloading*, v0.363): a call whose LAMBDA-LITERAL
     // argument the pre-resolution visit typed against ONE member of an
@@ -7089,6 +7104,73 @@ private:
     };
     std::unordered_map<const ast::CallExpr*, OverloadLambdaCall>
         overloadLambdaCalls_;
+    // The same for a constructor's lambda argument, which is typed at the first
+    // constructor of the call's arity before the resolution: the diagnostics of
+    // that typing, until the selected constructor's row replaces them
+    // (`gradeConstructorLambdas`) or the construction is left (`visitExpr`).
+    std::unordered_map<const ast::LambdaExpr*, std::vector<Diagnostic>>
+        constructorLambdaDiags_;
+    // Does a lambda argument take a row of its own from each candidate (§22.6
+    // *Lambda-literal arguments*)? One with an unannotated parameter does, and so
+    // does one that returns a collection literal, which "has no self-determined
+    // return type" (§14.5 phase 2).
+    bool lambdaTakesCandidateRow(const ast::LambdaExpr& lam) const {
+        return std::any_of(lam.params.begin(), lam.params.end(),
+                           [](const auto& p) { return !p.type; }) ||
+               lambdaReturnsCollectionLiteral(lam);
+    }
+    // A row such a literal-returning lambda was typed at, and what came of it.
+    struct LiteralLambdaRow {
+        std::vector<TypeRef*> params;
+        const TypeRef* ret = nullptr;
+        bool retOwned = false;
+        TypeRef* type = nullptr;  // the lambda's own, as typed there
+        bool failed = false;  // the body does not type at this row
+        bool clean = false;   // no diagnostic at all
+    };
+    struct LiteralLambdaRows {
+        std::vector<LiteralLambdaRow> judged;
+        std::size_t typedAt = 0;  // the row the body is typed at now
+    };
+    // The rows of a literal-returning lambda of the call being resolved. A body
+    // is typed once per distinct row: the lambdas of nested calls would otherwise
+    // be typed again for every candidate of every call around them.
+    std::unordered_map<const ast::LambdaExpr*, LiteralLambdaRows>
+        literalLambdaRows_;
+    static LiteralLambdaRow rowOf(const TypeRef& slot);
+    static bool sameRow(const LiteralLambdaRow& a, const LiteralLambdaRow& b);
+    // The literals `lam` returns, nested ones too, keep no type of a row typed
+    // before: a literal has the type of its target alone (§15.4).
+    void forgetReturnedLiteralTypes(const ast::LambdaExpr& lam);
+    // Types `lam` at the row the pending target names and records the outcome.
+    // `first`: the argument visit of its call, before the resolution.
+    void visitLiteralLambda(const ast::LambdaExpr& lam, bool first);
+    // Is a candidate applicable at the literal-returning lambda `lam`, its
+    // parameter type `slot`? §22.6 *Lambda-literal arguments*: "when its
+    // substituted return slot is closed and admits the literal (§15.4), and the
+    // position ranks converting, never exact".
+    bool literalLambdaApplies(const ast::LambdaExpr& lam, const TypeRef* slot,
+                              bool openReturn = false);
+    // What its type alone decides of that: the parameters and the literal's form.
+    bool literalLambdaFitsSlot(const ast::LambdaExpr& lam, const TypeRef* slot);
+    // The written parameter types of `lam` against a slot of the same parameter
+    // count. // per §27.1.1, §27.3
+    bool writtenLambdaParamsFit(const ast::LambdaExpr& lam, const TypeRef& slot);
+    // The literals it returns at the closed return slot `ret`, graded from the
+    // types their elements have whatever the slot; `Unknown` where an element
+    // takes a type from it.
+    CellGrade gradeReturnedLiterals(const ast::LambdaExpr& lam,
+                                    const TypeRef* ret);
+    // The selected candidate's row, which speaks for the call.
+    void typeLambdaAtSelectedRow(const ast::LambdaExpr& lam, const TypeRef* slot);
+    // The same-name members of `ms`'s extension block that bind this call's
+    // arguments. `ranked`: the §22.6 ranking reads their rows; a generic block
+    // or member is only filtered (`resolveMethodOverload`).
+    std::size_t extensionBlockCandidates(const MethodSymbol& ms,
+                                         const ast::CallExpr& ce, bool& ranked);
+    // What a constructor's lambda arguments keep of the diagnostics of their
+    // first typing, when no selected row has replaced them.
+    void releaseConstructorLambdaDiags(const ast::NewExpr& ne);
     // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
     // re-type a lambda-literal argument against a CANDIDATE's substituted
     // formal (§22.6: "The lambda's parameters take the candidate's
