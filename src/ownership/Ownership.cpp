@@ -19,6 +19,7 @@
 #include "common/PatternAResultCollection.hpp"  // fix #4338: isPatternAResultCollectionHead
 #include "flow/CFG.hpp"
 #include "ownership/GetterConfinement.hpp"  // fix #8767: the getter confinement proof
+#include "ownership/FieldPaths.hpp"
 #include "ownership/FieldWriteUse.hpp"  // fix #7976: the §28.7 dominated-use check
 #include "ownership/OwnershipState.hpp"
 #include "ownership/StmtWalker.hpp"  // fix #3565: forEachNestedStmt — the
@@ -6204,7 +6205,8 @@ inheritedBareTypeParamSourcePositions(const ast::MethodDecl& md,
 
 bool MethodOwnership::forEachBareReturnSource(
         const ast::CallExpr& call, const ast::MethodDecl& method,
-        const std::function<void(const ast::Expr*, bool isReceiver)>& fn) {
+        const std::function<void(const ast::Expr*, bool isReceiver)>& fn,
+        bool handedOutOnly) {
     const ast::MethodDecl* signature =
         callDeclaredReturnIsBareTypeParam(call, method)
             ? &method
@@ -6230,6 +6232,9 @@ bool MethodOwnership::forEachBareReturnSource(
         if (p.modifier.find("owned") != std::string_view::npos ||
             p.modifier.find("out") != std::string_view::npos || !p.type ||
             !bareReturnTypeMentionsParam(*p.type, returned))
+            continue;
+        if (handedOutOnly && p.type->kind == ast::TypeKind::Function &&
+            !functionTypeHandsOut(*p.type, returned))
             continue;
         const ast::CallArgument& arg = call.args[i];
         fn(!arg.isDiscard ? arg.value.get() : nullptr, /*isReceiver=*/false);
@@ -24399,6 +24404,37 @@ static void analyzeInitializerLambdas(const ast::Expr& init, sema::SemaContext& 
     });
 }
 
+// The generic context of a method body: its own type parameters and `where`
+// constraints, and those of the type or extension block around it. Shared by
+// the main pass (`checkMemberFlow`) and the field-path pass's type questions
+// (`checkMemberFieldPaths`, #7434). `out` points into itself: fill it in place.
+static void describeGenericScope(GenericReturnContext& out,
+                                 const ast::MethodDecl& md,
+                                 const ast::TypeDecl* enclosingType,
+                                 const ast::ExtensionDecl* enclosingExtension) {
+    out.methodParams = &md.genericParams;
+    out.methodConstraints = &md.genericConstraints;
+    if (enclosingType) {
+        out.enclosingParams = &enclosingType->genericParams;
+        out.enclosingConstraints = &enclosingType->genericConstraints;
+    } else if (enclosingExtension) {
+        // §28.3 v0.235 (#1666, #2381): an ExtensionDecl carries no
+        // `genericParams` vector (the block-level type parameters ride the
+        // target type's generic argument list, e.g. the `T` in
+        // `extension IEnumerable<T>`), so collect them here as synthetic
+        // `GenericParam`s and point `enclosingParams` at the owned vector.
+        // This lets `computeBareReturnContext` recognize a bare-`T` return
+        // naming the extension-block-level parameter — the v0.235 ruling's
+        // must-reject shape (an extension method on `IEnumerable<T>` whose
+        // body returns the iteration variable). The block-level `where`
+        // constraints live on the ExtensionDecl directly. // per §28.3 v0.235
+        out.extensionEnclosingParams =
+            extensionTypeParams(*enclosingExtension);
+        out.enclosingParams = &out.extensionEnclosingParams;
+        out.enclosingConstraints = &enclosingExtension->genericConstraints;
+    }
+}
+
 static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                             const ast::TypeDecl* enclosingType,
                             const ast::ExtensionDecl* enclosingExtension) {
@@ -24448,28 +24484,8 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // level is recognized positionally and the `where T: value` exclusion is
         // seen. Threaded into run(). // per §28.3
         GenericReturnContext genericCtx;
-        genericCtx.methodParams = &md->genericParams;
-        genericCtx.methodConstraints = &md->genericConstraints;
-        if (enclosingType) {
-            genericCtx.enclosingParams = &enclosingType->genericParams;
-            genericCtx.enclosingConstraints = &enclosingType->genericConstraints;
-        } else if (enclosingExtension) {
-            // §28.3 v0.235 (#1666, #2381): an ExtensionDecl carries no
-            // `genericParams` vector (the block-level type parameters ride the
-            // target type's generic argument list, e.g. the `T` in
-            // `extension IEnumerable<T>`), so collect them here as synthetic
-            // `GenericParam`s and point `enclosingParams` at the owned vector.
-            // This lets `computeBareReturnContext` recognize a bare-`T` return
-            // naming the extension-block-level parameter — the v0.235 ruling's
-            // must-reject shape (an extension method on `IEnumerable<T>` whose
-            // body returns the iteration variable). The block-level `where`
-            // constraints live on the ExtensionDecl directly. // per §28.3 v0.235
-            genericCtx.extensionEnclosingParams =
-                extensionTypeParams(*enclosingExtension);
-            genericCtx.enclosingParams = &genericCtx.extensionEnclosingParams;
-            genericCtx.enclosingConstraints =
-                &enclosingExtension->genericConstraints;
-        }
+        describeGenericScope(genericCtx, *md, enclosingType,
+                             enclosingExtension);
         // §28.3 (v0.194 S10; #1885): does this INSTANCE method implement/override
         // a bare-T-returning generic declaration? If so, its return classification
         // is inherited and checkInstanceBorrowReturn must admit a parameter-sourced
@@ -25072,6 +25088,48 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
     }
 }
 
+// §39.2 *Field paths* and §39.3 *Use after a certain end* (v0.387, #7434) read
+// each body of the member after the main pass has reported: a block body, and
+// the expression of an expression-bodied method, operator or accessor. An
+// operator's operands and an `Equals(T)` parameter may bind the caller's
+// storage (§7.4 *Stable locals*), so a parameter is no stable root there. The
+// type and argument questions are the main pass's own (`fieldPathQueries`),
+// asked under the generic context that pass has for the same body.
+static void checkMemberFieldPaths(const ast::Member& m, sema::SemaContext& ctx,
+                                  const ast::TypeDecl* enclosingType,
+                                  const ast::ExtensionDecl* enclosingExtension) {
+    MethodOwnership mo(ctx, enclosingType);
+    GenericReturnContext generic;
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(&m)) {
+        describeGenericScope(generic, *md, enclosingType, enclosingExtension);
+        const FieldPathQueries q =
+            mo.fieldPathQueries(&generic, /*allowParamRoots=*/md->name != "Equals");
+        if (md->bodyKind == ast::MethodBodyKind::Block)
+            checkFieldPaths(md->stmts, ctx, q);
+        else if (md->bodyKind == ast::MethodBodyKind::Expression && md->exprBody)
+            checkFieldPathsOfExpression(*md->exprBody, ctx, q);
+    } else if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(&m)) {
+        checkFieldPaths(cd->body, ctx, mo.fieldPathQueries(nullptr, true));
+    } else if (auto* dd = dynamic_cast<const ast::DestructorDecl*>(&m)) {
+        checkFieldPaths(dd->body, ctx, mo.fieldPathQueries(nullptr, true));
+    } else if (auto* od = dynamic_cast<const ast::OperatorDecl*>(&m)) {
+        const FieldPathQueries q = mo.fieldPathQueries(nullptr, false);
+        if (od->bodyKind == ast::MethodBodyKind::Block)
+            checkFieldPaths(od->stmts, ctx, q);
+        else if (od->bodyKind == ast::MethodBodyKind::Expression && od->exprBody)
+            checkFieldPathsOfExpression(*od->exprBody, ctx, q);
+    } else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(&m)) {
+        const FieldPathQueries q = mo.fieldPathQueries(nullptr, true);
+        for (const auto& acc : pd->accessors) {
+            if (acc.bodyKind == ast::PropertyAccessorBodyKind::Block)
+                checkFieldPaths(acc.stmts, ctx, q);
+            else if (acc.bodyKind == ast::PropertyAccessorBodyKind::Expression &&
+                     acc.exprBody)
+                checkFieldPathsOfExpression(*acc.exprBody, ctx, q);
+        }
+    }
+}
+
 // issue #7693 (see #6233, #7541; §15.3, v0.350): the flow checks, then the
 // structural scan that gives the argument-position field-read checks every
 // expression position of the member (conditions, guards, throw operands,
@@ -25083,6 +25141,7 @@ void checkMember(const ast::Member& m, sema::SemaContext& ctx,
                  const ast::TypeDecl* enclosingType,
                  const ast::ExtensionDecl* enclosingExtension) {
     checkMemberFlow(m, ctx, enclosingType, enclosingExtension);
+    checkMemberFieldPaths(m, ctx, enclosingType, enclosingExtension);
     MethodOwnership mo(ctx, enclosingType);
     // §37.3 (v0.376): the this-rooted disposal rule needs the member's own
     // body facts — whether it is a `DisposeAsync` OVERRIDE (the one body in

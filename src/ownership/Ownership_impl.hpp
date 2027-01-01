@@ -21,6 +21,7 @@
 
 #include "ast/Node.hpp"
 #include "flow/CFG.hpp"
+#include "ownership/FieldPaths.hpp"
 #include "ownership/OwnershipState.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
@@ -926,6 +927,14 @@ public:
         genericScopeEnclosingParams_ = enclosingParams;
         genericScopeEnclosingConstraints_ = enclosingConstraints;
     }
+    // #7434 (§39.2 *Field paths*, v0.387): the questions the field-path pass
+    // asks this one (FieldPaths.hpp), answered by the predicates this pass
+    // itself reads: `usingPinTypeHoldsBorrow` for §3.6's holds-borrows, and the
+    // owned-sink classifiers (`isImplicitOwned`, `resolveCtorParams`) for an
+    // argument position. `generic` is the body's generic context as `run`
+    // gets it for a method, or null; it must outlive the answer.
+    FieldPathQueries fieldPathQueries(const GenericReturnContext* generic,
+                                      bool allowParamRoots);
     // fix #9293 fix-forward 2 (§9.4, §3.6 rule 2, §28.14, v0.361): the
     // end-of-pass join of the §28.14 admission's per-instantiation
     // obligations (GenericReceiverCaptureObligation::scopedAdmission). A
@@ -4730,7 +4739,14 @@ private:
         std::set<const ast::LambdaExpr*>& visited,
         SourceLocation invokeLoc = {}, bool passed = false);
     // §39.3: the same for a closure passed to a call-bounded parameter, which the
-    // callee may invoke before it returns.
+    // callee may invoke before it returns. `passesClosuresForTheCall` and
+    // `bindsCallBoundedFormal` are its two conditions, which the field-path pass
+    // asks as well.
+    bool passesClosuresForTheCall(const ast::Expr& call, const ast::Expr* callee,
+                                  bool enumerated);
+    bool bindsCallBoundedFormal(const ast::Expr& call, const ast::Expr* callee,
+                                const std::vector<ast::CallArgument>& args,
+                                std::size_t arg);
     void checkPassedClosuresOverDisposedCaptures(
         const ast::Expr& call, const ast::Expr* callee,
         const std::vector<ast::CallArgument>& args, bool enumerated = false);
@@ -4948,9 +4964,13 @@ private:
     // §36.5 row 5: calls `fn` with the receiver and with each argument whose
     // parameter mentions the returned type parameter, null for one that is not
     // named. False when the call's declared return is not a bare type parameter.
+    // With `handedOutOnly`, a function-typed parameter that only takes the
+    // returned parameter (`predicate: (T) -> bool`) is left out, as §36.6's
+    // caller-side clause 2 leaves it out.
     bool forEachBareReturnSource(
         const ast::CallExpr& call, const ast::MethodDecl& method,
-        const std::function<void(const ast::Expr*, bool isReceiver)>& fn);
+        const std::function<void(const ast::Expr*, bool isReceiver)>& fn,
+        bool handedOutOnly = false);
     BareBorrowCallInfo analyzeBareBorrowCall(const ast::CallExpr& ce);
     // §28.3 (v0.194, #1801 S10): the generic declaration (interface/base-class
     // method) that `implMd` implements or overrides whose declared return type is

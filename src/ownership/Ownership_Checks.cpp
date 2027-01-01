@@ -29,6 +29,7 @@
 #include "sema/LinqStdlibOverloads.hpp"
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
+#include "sema/WithFamily.hpp"  // isBuiltinClassName (#7434)
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/Sendability.hpp"  // isDeclarationlessBuiltinClassType
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
@@ -3238,6 +3239,232 @@ bool MethodOwnership::isImplicitOwned(const std::vector<ast::CallArgument>& args
             return false;
     }
     return true;
+}
+
+// #7434 (§39.2 *Field paths*, v0.387): see the declaration. An argument takes
+// ownership where the formal it binds does: `isImplicitOwned` for a call, the
+// bound modifier of the constructor for `new`. A move-only formal reads plain
+// there (§15.3), and the caller asks about a move-only value itself.
+//
+// One predicate decides whether a value has a source at all, and it answers "is it
+// PROVEN that this type carries a borrow". §39.1 (v0.388) names the types whose
+// location "can carry a borrow — a class or interface type, a function type, or a
+// borrow-bearing record, choice or inline array (§3.6 ...)"; §3.6: "only a record, an
+// inline array ... or a choice can hold borrows", through "at least one
+// borrow-carrying field, slot or payload". A move-only value is read here as well: a
+// read that does not move it lends its storage in place (§15.3). Everything else
+// answers false, so nothing is given a source by default: a primitive, `string`, an
+// enum, a record or choice of such values, a record of the library that holds copies
+// (`DateTime`, `ExceptionInfo`, `DictionaryEntry<string, int>`), a bare type parameter
+// (its type argument decides: §39.2 as #11645 ruled it), and a type without a
+// declaration that no registry lists as a class or an interface.
+static bool isListedBuiltinClassOrInterface(std::string_view name) {
+    return sema::isBuiltinClassName(name) || common::isBuiltinInterfaceHead(name) ||
+           common::isBuiltinDisposalFamilyHead(name) ||
+           sema::isBuiltinOpenBaseClassName(name) ||
+           !common::builtinTypeHomeModuleOf(name).empty();
+}
+
+static bool typeProvenToCarryBorrow(const sema::TypeRef* t, sema::SemaContext& ctx) {
+    if (!t) return false;
+    switch (t->kind) {
+        case sema::TypeRef::Kind::Function:
+            return true;
+        case sema::TypeRef::Kind::InlineArray:
+            // `[N]T` holds what a slot holds; `[N owned]T` owns its slots' objects.
+            return typeProvenToCarryBorrow(t->arrayElement, ctx);
+        case sema::TypeRef::Kind::Primitive:
+            return t->primitive == sema::PrimitiveType::Object;  // a class (§8.1)
+        case sema::TypeRef::Kind::Named:
+            break;
+        default:
+            return false;
+    }
+    if (t->isResolvedTypeParam() || common::isRuntimeManagedValue(t)) return false;
+    const bool declared = t->declaration && sema::isUserDeclaredTypeSym(t->declaration);
+    if (!declared && !sema::isStdlibValueType(t)) {
+        // A type of the library that is no record of it: a class or an interface where
+        // a registry says so. The name is read as `sema::stdlibValueType` reads it.
+        std::string_view name = t->headName();
+        if (t->declaration)
+            name = t->declaration->name;
+        else if (t->aliasResolvedHead.empty() && t->astNode && t->astNode->name &&
+                 !t->astNode->name->parts.empty())
+            name = t->astNode->name->parts.back();
+        return sema::isLendingReferenceType(t) && isListedBuiltinClassOrInterface(name);
+    }
+    // A declared class or interface; a record, of the program or of the library, with
+    // a borrow-carrying component at this instantiation; a borrow-bearing choice
+    // (§9.7's field predicate, which substitutes the type arguments); an owning choice.
+    const char* kind = nullptr;
+    return common::recordFieldIsBorrowCarrying(t, ctx, /*env=*/nullptr) ||
+           common::isMoveOnlyValueType(t, ctx, kind);
+}
+
+// Does `r with(…)` keep a borrow that `r` carries? "The set of the source expression
+// is left out only where the new values replace every field that can carry a borrow"
+// (§9.5, v0.388), each field read at the record's instantiation with the predicate
+// above. A source that is no declared record is not read here: the copy keeps what
+// the pass found the source to hold.
+static bool withKeepsProvenBorrow(const ast::WithExpr& with, sema::SemaContext& ctx) {
+    const sema::TypeRef* type = with.source ? ctx.exprType(*with.source) : nullptr;
+    if (!type || type->kind != sema::TypeRef::Kind::Named || !type->declaration)
+        return true;
+    common::RecordSubstEnv env;
+    common::seedRecordSubstEnv(*type->declaration, *type, /*incoming=*/nullptr, env);
+    bool keeps = false;
+    sema::recordStorageMembers(
+        type->declaration, ctx, [&](const sema::RecordStorageMember& m) {
+            const bool assigned =
+                std::any_of(with.assigns.begin(), with.assigns.end(),
+                            [&](const auto& a) { return a.name == m.name; });
+            const common::RecordSubstEnv::Entry at =
+                common::resolveRecordFieldSubst(m.type, &env);
+            keeps = !assigned &&
+                    (typeProvenToCarryBorrow(at.ty, ctx) ||
+                     common::recordFieldIsBorrowCarrying(m.type, ctx, &env));
+            return !keeps;
+        });
+    return keeps;
+}
+
+FieldPathQueries MethodOwnership::fieldPathQueries(
+        const GenericReturnContext* generic, bool allowParamRoots) {
+    genericCtx_ = generic;
+    FieldPathQueries q;
+    q.allowParamRoots = allowParamRoots;
+    q.holdsBorrow = [this](const sema::TypeRef* t) {
+        return typeProvenToCarryBorrow(t, ctx_);
+    };
+    q.takesOwnership = [this](const ast::Expr& call, std::size_t pos) -> int {
+        if (const auto* ne = dynamic_cast<const ast::NewExpr*>(&call)) {
+            const CalleeFormals formals = resolveCtorParams(*ne, ctx_);
+            if (!formals.valid() || pos >= ne->args.size()) return -1;
+            return boundModifier(ne->args, pos, formals) == "owned" ? 1 : 0;
+        }
+        const ast::Expr* callee = nullptr;
+        const std::vector<ast::CallArgument>* args = nullptr;
+        if (const auto* ce = dynamic_cast<const ast::CallExpr*>(&call)) {
+            callee = ce->callee.get();
+            args = &ce->args;
+        } else if (const auto* nc =
+                       dynamic_cast<const ast::NullCondCallExpr*>(&call)) {
+            callee = nc->callee.get();
+            args = &nc->args;
+        }
+        if (!callee || pos >= args->size()) return -1;
+        if (isImplicitOwned(*args, pos, callee)) return 1;
+        return calleeOrChainFormals(callee, *args).valid() ? 0 : -1;
+    };
+    const auto calleeOf = [](const ast::Expr& call)
+        -> std::pair<const ast::Expr*, const std::vector<ast::CallArgument>*> {
+        if (const auto* ce = dynamic_cast<const ast::CallExpr*>(&call))
+            return {ce->callee.get(), &ce->args};
+        if (const auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&call))
+            return {nc->callee.get(), &nc->args};
+        return {nullptr, nullptr};
+    };
+    q.resultSources = [this, calleeOf](const ast::Expr& call) {
+        FieldPathQueries::ResultSources out;
+        const auto [callee, args] = calleeOf(call);
+        if (!callee) return out;
+        out.arguments.assign(args->size(), false);
+        const auto* const method =
+            dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*callee));
+        if (!method) {
+            // A function value: its own sources and every argument that its type
+            // does not take (rows 4 and 5, the function-value cells).
+            const sema::TypeRef* const type = functionValueCalleeType(callee, ctx_);
+            if (!type) return out;
+            out.known = out.receiver = true;
+            for (std::size_t i = 0; i < args->size(); ++i)
+                out.arguments[i] =
+                    i >= type->funcParams.size() ||
+                    type->funcParams[i].modifier.find("owned") == std::string_view::npos;
+            return out;
+        }
+        // Row 5: the receiver and the parameters whose declared type mentions the
+        // returned parameter, read at the declaration that the callee implements. A
+        // function-typed one counts where it can hand a `T` out (§36.6 clause 2).
+        // The walk reads a call written with `.`; behind `?.` the result is read as
+        // that of any instance callee, below.
+        const auto* const plain = dynamic_cast<const ast::CallExpr*>(&call);
+        const ast::MethodDecl* const decl =
+            plain ? common::calleeMethodDecl(*plain, ctx_) : nullptr;
+        if (decl &&
+            forEachBareReturnSource(*plain, *decl,
+                                    [&](const ast::Expr* operand, bool isReceiver) {
+                                        if (isReceiver) out.receiver = true;
+                                        for (std::size_t i = 0; i < args->size(); ++i)
+                                            if (operand && !isReceiver &&
+                                                (*args)[i].value.get() == operand)
+                                                out.arguments[i] = true;
+                                    },
+                                    /*handedOutOnly=*/true)) {
+            out.known = true;
+            return out;
+        }
+        // Rows 4, 7 and 8: the receiver of an instance or extension callee, and
+        // each plain argument of a static one.
+        if (std::find(method->modifiers.begin(), method->modifiers.end(), "static") ==
+            method->modifiers.end()) {
+            out.known = out.receiver = true;
+            return out;
+        }
+        const CalleeFormals formals = calleeOrChainFormals(callee, *args);
+        if (!formals.valid()) return out;
+        out.known = true;
+        for (std::size_t i = 0; i < args->size(); ++i) {
+            const std::size_t at = boundParamIndex(*args, i, formals);
+            out.arguments[i] = at < formals.size() && formals.modifier(at).empty() &&
+                               (*args)[i].modifier.empty();
+        }
+        return out;
+    };
+    q.withKeeps = [this](const ast::Expr& with) {
+        const auto* const we = dynamic_cast<const ast::WithExpr*>(&with);
+        return !we || withKeepsProvenBorrow(*we, ctx_);
+    };
+    q.mintsFrame = [this, calleeOf](const ast::Expr& call) {
+        const auto [callee, args] = calleeOf(call);
+        if (!callee ||
+            dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*callee)))
+            return false;
+        const sema::TypeRef* const type = functionValueCalleeType(callee, ctx_);
+        const sema::TypeRef* const result = type ? type->funcReturn : nullptr;
+        return result && result->kind == sema::TypeRef::Kind::Named &&
+               !result->declaration && !result->isResolvedTypeParam() &&
+               (common::isTaskFamilyHead(result->headName()) ||
+                common::isIterableInterfaceHead(result->headName()));
+    };
+    q.givesOwned = [this, calleeOf](const ast::Expr& call, std::size_t pos) {
+        if (const auto* ne = dynamic_cast<const ast::NewExpr*>(&call)) {
+            const CalleeFormals formals = resolveCtorParams(*ne, ctx_);
+            return formals.valid() && pos < ne->args.size() &&
+                   outOwnedRecipient(ne->args, pos, formals, /*callee=*/nullptr);
+        }
+        const auto [callee, args] = calleeOf(call);
+        if (!callee || pos >= args->size()) return false;
+        if (outOwnedRecipient(*args, pos, calleeOrChainFormals(callee, *args), callee))
+            return true;
+        return functionValueSlotModifier(callee, *args, pos, ctx_) == "out owned";
+    };
+    q.holdsItsArguments = [this](const ast::Expr& made) {
+        const auto* const ne = dynamic_cast<const ast::NewExpr*>(&made);
+        const sema::TypeRef* const type =
+            ne && ne->type ? ctx_.resolvedType(*ne->type) : nullptr;
+        return type && type->declaration &&
+               type->declaration->kind == ast::TypeDeclKind::Record &&
+               type->declaration->hasPositionalFields &&
+               !resolveCtorParams(*ne, ctx_).valid();
+    };
+    q.callBounded = [this, calleeOf](const ast::Expr& call, std::size_t pos) {
+        const auto [callee, args] = calleeOf(call);
+        return callee && pos < args->size() &&
+               passesClosuresForTheCall(call, callee, /*enumerated=*/false) &&
+               bindsCallBoundedFormal(call, callee, *args, pos);
+    };
+    return q;
 }
 
 // fix #8031 (§28.3 K8, v0.353): the `case`-expression K8 full-expression-
@@ -7686,6 +7913,55 @@ static const ast::Expr* builtinReceiver(const ast::Expr* callee,
     return nullptr;
 }
 
+// Whether the call is one whose closure arguments §39.3 reads: not one that mints a
+// deferred-activation frame, unless that frame is being enumerated, nor a choice case.
+bool MethodOwnership::passesClosuresForTheCall(const ast::Expr& call,
+                                               const ast::Expr* callee,
+                                               bool enumerated) {
+    if (!enumerated && isDeferredActivationCallResult(call)) return false;
+    // A choice case stores its payload, as a record its component (§35.4).
+    return !(callee &&
+             dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee)));
+}
+
+// Whether argument `arg` of the call binds a call-bounded formal (§40.1): a plain
+// function-typed one of a method or of a function value, and the callback of a
+// built-in member that runs it before it returns.
+bool MethodOwnership::bindsCallBoundedFormal(
+    const ast::Expr& call, const ast::Expr* callee,
+    const std::vector<ast::CallArgument>& args, std::size_t arg) {
+    const auto* construction = dynamic_cast<const ast::NewExpr*>(&call);
+    const CalleeFormals formals = construction
+                                      ? resolveCtorParams(*construction, ctx_)
+                                      : calleeOrChainFormals(callee, args);
+    if (formals.valid()) {
+        // A primary constructor keeps its function-typed argument in a field.
+        const std::size_t formal = boundParamIndex(args, arg, formals);
+        if (formals.primaryCtor || formal >= formals.size() ||
+            !formals.modifier(formal).empty())
+            return false;
+        const sema::TypeRef* type =
+            formals.declType(formal) ? ctx_.resolvedType(*formals.declType(formal))
+                                     : formals.resolvedType(formal);
+        return type && type->kind == sema::TypeRef::Kind::Function;
+    }
+    const sema::TypeRef* const calleeType = callee ? ctx_.exprType(*callee) : nullptr;
+    if (calleeType && calleeType->kind == sema::TypeRef::Kind::Function)
+        return arg < calleeType->funcParams.size() &&
+               calleeType->funcParams[arg].modifier.empty() &&
+               calleeType->funcParams[arg].type &&
+               calleeType->funcParams[arg].type->kind == sema::TypeRef::Kind::Function;
+    if (!builtinReceiver(callee, ctx_)) return false;
+    const auto* const access = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    const auto* const nullCond = dynamic_cast<const ast::NullCondMemberExpr*>(callee);
+    const std::string_view name =
+        access ? access->member : nullCond ? nullCond->member : std::string_view();
+    // A comparer or a factory (stdlib §3, §4), and a query that runs before it
+    // returns, `xs.Any(f)` (stdlib §5).
+    return name == "Sort" || name == "Sorted" || (name == "GetOrAdd" && arg == 1) ||
+           sema::stdlibLinqCallbackLookup(name, args.size(), arg);
+}
+
 // §39.3: "Passing such a closure — a local that holds it, or a lambda literal
 // written as the argument — after the kill, with no such reassignment between them,
 // is a use of the variable too, where the parameter is call-bounded (§40.1) and the
@@ -7694,43 +7970,9 @@ static const ast::Expr* builtinReceiver(const ast::Expr* callee,
 void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     const ast::Expr& call, const ast::Expr* callee,
     const std::vector<ast::CallArgument>& args, bool enumerated) {
-    if (!enumerated && isDeferredActivationCallResult(call)) return;
-    // A choice case stores its payload, as a record its component (§35.4).
-    if (callee && dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee)))
-        return;
-    const auto* construction = dynamic_cast<const ast::NewExpr*>(&call);
-    const CalleeFormals formals = construction
-                                      ? resolveCtorParams(*construction, ctx_)
-                                      : calleeOrChainFormals(callee, args);
-    const sema::TypeRef* const calleeType = callee ? ctx_.exprType(*callee) : nullptr;
-    const ast::Expr* const receiver = builtinReceiver(callee, ctx_);
-    const auto* const access = dynamic_cast<const ast::MemberAccessExpr*>(callee);
-    const auto* const nullCond = dynamic_cast<const ast::NullCondMemberExpr*>(callee);
-    const std::string_view name =
-        access ? access->member : nullCond ? nullCond->member : std::string_view();
+    if (!passesClosuresForTheCall(call, callee, enumerated)) return;
     const auto isCallBounded = [&](std::size_t arg) {
-        if (formals.valid()) {
-            // A primary constructor keeps its function-typed argument in a field.
-            const std::size_t formal = boundParamIndex(args, arg, formals);
-            if (formals.primaryCtor || formal >= formals.size() ||
-                !formals.modifier(formal).empty())
-                return false;
-            const sema::TypeRef* type =
-                formals.declType(formal) ? ctx_.resolvedType(*formals.declType(formal))
-                                         : formals.resolvedType(formal);
-            return type && type->kind == sema::TypeRef::Kind::Function;
-        }
-        if (calleeType && calleeType->kind == sema::TypeRef::Kind::Function)
-            return arg < calleeType->funcParams.size() &&
-                   calleeType->funcParams[arg].modifier.empty() &&
-                   calleeType->funcParams[arg].type &&
-                   calleeType->funcParams[arg].type->kind ==
-                       sema::TypeRef::Kind::Function;
-        if (!receiver) return false;
-        // A comparer or a factory (stdlib §3, §4), and a query that runs before it
-        // returns, `xs.Any(f)` (stdlib §5).
-        return name == "Sort" || name == "Sorted" || (name == "GetOrAdd" && arg == 1) ||
-               sema::stdlibLinqCallbackLookup(name, args.size(), arg);
+        return bindsCallBoundedFormal(call, callee, args, arg);
     };
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (!args[i].value) continue;

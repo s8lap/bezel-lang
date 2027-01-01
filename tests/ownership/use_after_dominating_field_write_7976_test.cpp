@@ -455,8 +455,9 @@ BEZEL_TEST(ownership_use_after_dominating_field_write_7976,
 
 // The residual list — "a window with an invalidating operation in it, a
 // borrow held through another holder — an alias of the local …, a path of
-// more than one field segment … stay under the runtime-checked posture".
-// Each member below holds one residual shape and must COMPILE; none is
+// more than one field segment … stay under the runtime-checked posture …,
+// except where the next rule reaches them" (§39.3).
+// The next rule does not reach these two, so each must COMPILE; none is
 // called, because executing one is the fault §28.2 backstops at run time.
 BEZEL_TEST(ownership_use_after_dominating_field_write_7976,
            residual_shapes_stay_admitted_spec_28_7) {
@@ -465,6 +466,18 @@ BEZEL_TEST(ownership_use_after_dominating_field_write_7976,
                     "  public static method R1(h: H)\n"
                     "    var a := h.B; C.Nop(); h.B := new Box(); a.V := 3;\n"
                     "  end R1;\n"
+                    // a borrow a call returned is not a direct read
+                    "  public static method R4(h: H)\n"
+                    "    var a := h.GetB(); h.B := new Box(); a.V := 3;\n"
+                    "  end R4;\n",
+                    "      total := total + 1;\n"),
+               "end 3\n");
+}
+
+// The next rule, *Use after a certain end* (#7434), refuses the other three.
+BEZEL_TEST(ownership_use_after_dominating_field_write_7976,
+           residual_shapes_with_a_certain_end_are_refused_spec_39_3) {
+    auto r = runAot(prog("",
                     // a borrow held through an alias of the local
                     "  public static method R2(h: H)\n"
                     "    var a := h.B; var c := a; h.B := new Box(); c.V := 3;\n"
@@ -473,16 +486,14 @@ BEZEL_TEST(ownership_use_after_dominating_field_write_7976,
                     "  public static method R3(o: Outer)\n"
                     "    var a := o.Inner.B; o.Inner.B := new Box(); a.V := 3;\n"
                     "  end R3;\n"
-                    // a borrow a call returned is not a direct read
-                    "  public static method R4(h: H)\n"
-                    "    var a := h.GetB(); h.B := new Box(); a.V := 3;\n"
-                    "  end R4;\n"
                     // two different writes on two branches: neither dominates
                     "  public static method R5(h: H, c: bool)\n"
                     "    var a := h.B;\n"
                     "    if c then h.B := new Box(); else h.B := new Box(); end if;\n"
                     "    a.V := 3;\n"
                     "  end R5;\n",
-                    "      total := total + 1;\n"),
-               "end 3\n");
+                    "      total := total + 1;\n"));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, kRule));
+    BEZEL_EXPECT_EQ(diagnosticMessageCount(r, "§39.3 *Use after a certain end*"), 3);
 }

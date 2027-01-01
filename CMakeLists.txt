@@ -513,6 +513,7 @@ add_library(bezel_core STATIC
     src/ownership/Ownership_Checks.cpp
     src/ownership/Ownership_Extension.cpp
     src/ownership/Ownership_CapturedSets.cpp
+    src/ownership/Ownership_FieldPaths.cpp
     src/ownership/Ownership_FieldWriteUse.cpp
     src/ownership/Ownership_LaterUse.cpp
     src/ownership/Ownership_GetterConfinement.cpp
