@@ -5361,6 +5361,17 @@ static void bz_lazy_adopt_results(bz_lazy_t* parent, bz_lazy_t* child) {
                                     c->results->begin(), c->results->end());
             c->results->clear();
         }
+        // #11073: and the strings that a copied source of the chain holds
+        // (bz_lazy_from_owned_strings): a set operation ends its second source
+        // as soon as it has copied the slots.
+        if (c->own_arr && c->arr && c->arr_str_keys) {
+            if (!parent->results) parent->results = new std::vector<void*>();
+            const int64_t n = bz_array_len(c->arr);
+            for (int64_t i = 0; i < n; ++i)
+                if (char* slot = (char*)bz_array_ptr_at(c->arr, i, c->esz))
+                    parent->results->push_back(*(void**)slot);
+            c->arr_str_keys = 0;
+        }
         if (c->down) bz_lazy_adopt_results(parent, c->down);
         if (c->inner && c->kind == BZ_LAZY_SELECTMANY)
             bz_lazy_adopt_results(parent, c->inner);

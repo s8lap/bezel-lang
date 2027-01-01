@@ -239,3 +239,47 @@ end Main;
 )BZ",
                  "1000\n");
 }
+
+// A set operation ends its second source when it has copied the slots, and
+// `SelectMany` ends each inner sequence when it is exhausted. The query holds
+// the strings of both until it ends itself.
+BEZEL_TEST(EnumerableStringsSpec_37_8, source_that_ends_before_the_query) {
+    expectOutput(R"BZ(module M;
+import System;
+import System.Collections.Generic;
+public class Program
+  static method Strings(n: int): owned Array<string>
+    var a := new Array<string>();
+    a.Add("a" + n.ToString()); a.Add("b" + n.ToString()); a.Add("lit");
+    return a;
+  end Strings;
+  static method Each(n: int): IEnumerable<string>
+    yield return "a" + n.ToString();
+    yield return "c" + n.ToString();
+  end Each;
+  static method Once(i: int): string
+    using var xs := Strings(i);
+    var r := "";
+    for var x in xs.Union(Each(i)) do r := r + x + ","; end;
+    for var x in xs.Except(Each(i)) do r := r + x + ","; end;
+    for var x in xs.Intersect(Each(i)) do r := r + x + ","; end;
+    for var x in xs.Union(Each(i).Concat(Each(i + 1))) do r := r + x + ","; end;
+    using var all := xs.Union(Each(i)).ToArray();
+    for var x in all do r := r + x + ","; end;
+    for var x in xs.SelectMany(lambda(q) => Each(i)).OrderBy(lambda(q) => q) do
+      r := r + x + ",";
+    end;
+    return r;
+  end Once;
+  public static method Main(): int
+    for var k in 0..<50 do
+      var r := Once(k);
+      if k = 1 then Console.WriteLine(r); end;
+    end;
+    return 0;
+  end Main;
+end Program;
+)BZ",
+                 "a1,b1,lit,c1,b1,lit,a1,a1,b1,lit,c1,a2,c2,a1,b1,lit,c1,"
+                 "a1,a1,a1,c1,c1,c1,\n");
+}
