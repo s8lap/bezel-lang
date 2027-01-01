@@ -1111,14 +1111,15 @@ private:
             v.text = text;
             return v;
         }
-        // A member of a built-in type, which gives the object or something inside it
-        // (§39.2 *Field paths* clause 2); a method group; a type; a constant.
+        // A method reference, which holds its receiver as a lambda holds what it
+        // captures (§39.2 *Field paths* clause 4, #11396); a member of a built-in type,
+        // which gives the object or something inside it (clause 2); a type; a constant.
         const auto* const ma = dynamic_cast<const ast::MemberAccessExpr*>(&e);
         if (!ma || !ma->target) return {};
         const Value of = eval(ma->target.get(), st);
-        if (dynamic_cast<const sema::MethodSymbol*>(s)) return {};
         Value v;
-        v.sources = insideOf(allOf(of, st));
+        v.sources = allOf(of, st);
+        if (!dynamic_cast<const sema::MethodSymbol*>(s)) v.sources = insideOf(v.sources);
         v.text = of.text;
         return v;
     }
@@ -1427,8 +1428,8 @@ private:
     }
 
     // What `e` gives. A value whose type holds no borrow has no source, whatever it was
-    // computed from (§3.6); a function value keeps what its producer found, the captures
-    // of a lambda.
+    // computed from (§3.6); a function value keeps what its producer found: the captures
+    // of a lambda, the receiver of a method reference.
     Value eval(const ast::Expr* e, Flow& st) {
         if (!e || !st.reachable) return {};
         Value v = evaluate(e, st);
