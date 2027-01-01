@@ -1167,6 +1167,13 @@ private:
             }
             if (Sym root = storeRoot(*arg.value)) locations.push_back({root, i, false});
         }
+        // The call runs the closure once its arguments are evaluated: "A local
+        // closure that captures `x` carries `x`, so `f(move x)` is rejected"
+        // (§39.2, v0.388).
+        if (const auto* fn = dynamic_cast<const ast::IdentifierExpr*>(callee)) {
+            Sym s = ctx_.exprSymbol(*fn);
+            if (s && tracked(s)) checkUse(s, fn);
+        }
         if (locations.empty() || !st_.live) return;
         // "A `ref` or plain `out` location outlives the call" (§39.1, v0.388):
         // "the sources the receiver and every plain (non-`owned`, non-`scoped`)

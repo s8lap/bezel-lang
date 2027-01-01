@@ -336,6 +336,30 @@ BEZEL_TEST(captured_binding_sources, value_built_from_a_captured_binding_spec_39
         std::string());
 }
 
+// §39.2 (v0.388), #11641: "A local closure that captures `x` carries `x`, so
+// `f(move x)` is rejected": the call runs the closure after the argument has
+// taken `x`. A closure that captures a borrow of `x` carries `x` as well
+// (§39.1 provenance clause 1: "a captured borrowed local or parameter contributes
+// that binding's source"; a record, "the sources of the borrows it carries").
+BEZEL_TEST(captured_binding_sources, closure_called_with_its_capture_moved_spec_39_2) {
+    const auto calls = [](const std::string& body) {
+        return program("", "    " + body + "\n    return n;");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefusedChecked(
+            {{"capture of a borrow",
+              calls("var b := x; var f := lambda(k: int): int => k + b.N; "
+                    "var n := f(Eat(move x));")},
+             {"capture of a record that borrows",
+              calls("v := new View(x, 1); var f := lambda(k: int): int => k + v.Item.N; "
+                    "var n := f(Eat(move x));")},
+             {"capture of a binding that a lambda stores to",
+              calls("var b := y; var s := lambda() => do b := x; end; s(); "
+                    "var f := lambda(k: int): int => k + b.N; var n := f(Eat(move x));")}},
+            kFreeze),
+        std::string());
+}
+
 // A lambda body is a body: a consume in it is frozen by what a captured local of
 // the body, or a closure formed in it, holds.
 BEZEL_TEST(captured_binding_sources, consume_inside_a_lambda_body_spec_39_2) {
