@@ -11495,28 +11495,65 @@ sema::Symbol* MethodOwnership::capturedParameterBorrow(sema::Symbol* sym) {
 void MethodOwnership::forEachSinkCapture(
     const ast::Expr& value,
     const std::function<void(const ast::IdentifierExpr&, sema::Symbol*)>& fn) {
-    forEachValueArm(value, [&](const ast::Expr& arm) {
-        const ast::Expr* function = peelTopCastBang(&arm);
-        if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(function)) {
-            std::vector<const ast::IdentifierExpr*> ids;
-            deepCaptureWalk_ = true;
-            collectLambdaIdentifiers(*lambda, ids);
-            deepCaptureWalk_ = false;
-            for (const ast::IdentifierExpr* id : ids)
-                if (sema::Symbol* sym = ctx_.exprSymbol(*id)) fn(*id, sym);
-            return;
-        }
-        if (const ast::IdentifierExpr* receiver =
-                methodReferenceCaptureId(*function)) {
-            if (sema::Symbol* sym = ctx_.exprSymbol(*receiver))
-                fn(*receiver, sym);
-            return;
-        }
-        // A function-typed local carries what its lambdas capture (clause 6).
-        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(function))
+    forEachCarriedFunction(value, [&](const ast::Expr& function,
+                                      const ast::IdentifierExpr* holder) {
+        const auto capture = [&](const ast::IdentifierExpr& id) {
+            sema::Symbol* sym = ctx_.exprSymbol(id);
+            if (sym && !lambdaInDeclares(function, *sym))
+                fn(holder ? *holder : id, sym);
+        };
+        if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(&function)) {
+            for (const ast::IdentifierExpr* id : namesInLambda(*lambda)) capture(*id);
+        } else if (const ast::IdentifierExpr* receiver =
+                       methodReferenceCaptureId(function)) {
+            capture(*receiver);
+        } else if (const auto* id =
+                       dynamic_cast<const ast::IdentifierExpr*>(&function)) {
             for (sema::Symbol* source : captureSourcesOf(ctx_.exprSymbol(*id)))
-                fn(*id, source);
+                fn(holder ? *holder : *id, source);
+        }
     });
+}
+
+std::vector<const ast::IdentifierExpr*> MethodOwnership::namesInLambda(
+    const ast::LambdaExpr& lambda) const {
+    std::vector<const ast::IdentifierExpr*> names;
+    const bool deep = std::exchange(deepCaptureWalk_, true);
+    collectLambdaIdentifiers(lambda, names);
+    deepCaptureWalk_ = deep;
+    return names;
+}
+
+void MethodOwnership::forEachCarriedFunction(
+    const ast::Expr& value,
+    const std::function<void(const ast::Expr&, const ast::IdentifierExpr*)>& fn) {
+    std::set<const sema::Symbol*> captured;
+    const std::function<void(const ast::Expr&, const ast::IdentifierExpr*)> visit =
+        [&](const ast::Expr& from, const ast::IdentifierExpr* holder) {
+            forEachFunctionValue(from, [&](const ast::Expr& function,
+                                           const ast::Expr& written) {
+                const ast::IdentifierExpr* name = holder;
+                if (!name && &written != &function)
+                    name = dynamic_cast<const ast::IdentifierExpr*>(&written);
+                fn(function, name);
+                // An invocation yields the invoked value's set (clause 4).
+                if (const auto* call = dynamic_cast<const ast::CallExpr*>(&function);
+                    call && isFunctionValueCall(*call) && isFunctionValue(*call))
+                    visit(*call->callee, name);
+                // A captured function value brings "its own set, transitively"
+                // (clause 1).
+                const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(&function);
+                if (!lambda) return;
+                for (const ast::IdentifierExpr* id : namesInLambda(*lambda)) {
+                    sema::Symbol* sym = ctx_.exprSymbol(*id);
+                    if (isFunctionTypedLocal(sym) &&
+                        !lambdaInDeclares(function, *sym) &&
+                        captured.insert(sym).second)
+                        visit(*id, name ? name : id);
+                }
+            });
+        };
+    visit(value, nullptr);
 }
 
 std::string MethodOwnership::parameterCaptureText(const ast::IdentifierExpr& id,
@@ -12781,7 +12818,12 @@ const ast::IdentifierExpr* MethodOwnership::findBorrowedPatternBindingCapture(
 }
 
 void MethodOwnership::reportReceiverCaptureAtSink(
-    const ast::IdentifierExpr& id, const std::string& what) {
+    const ast::IdentifierExpr& id, const ast::IdentifierExpr* holder,
+    const std::string& what) {
+    const SourceLocation at = (holder ? *holder : id).span.begin;
+    const std::string captures =
+        holder ? " is held by `" + std::string(holder->name) + "` and captures "
+               : std::string(" captures ");
     // The sink rule's own words, shared by both legs below.
     static const char* const kSinkTail =
         ", so the closure's source set is non-empty, and a function value "
@@ -12795,8 +12837,8 @@ void MethodOwnership::reportReceiverCaptureAtSink(
     // captured binding is a borrowed `case` pattern binding, not the
     // receiver.
     if (isBorrowedPatternBinding(ctx_.exprSymbol(id))) {
-        report(Severity::Error, id.span.begin,
-               std::string("closure ") + what + " captures `" +
+        report(Severity::Error, at,
+               std::string("closure ") + what + captures + "`" +
                std::string(id.name) +
                "` — a pattern binding that the match does not transfer is a "
                "borrow whose source is the scrutinee's source (§19.3, "
@@ -12819,8 +12861,8 @@ void MethodOwnership::reportReceiverCaptureAtSink(
         (kind == "interface" || kind == "enum") ? "an " : "a ";
     const bool valueKind = receiverType_->kind != ast::TypeDeclKind::Class &&
                            receiverType_->kind != ast::TypeDeclKind::Interface;
-    report(Severity::Error, id.span.begin,
-           std::string("closure ") + what + " captures " +
+    report(Severity::Error, at,
+           std::string("closure ") + what + captures +
            (explicitThis ? std::string("`") + std::string(id.name) + "`"
                          : std::string("the receiver (`") +
                                std::string(id.name) + "` reads `this`)") +
@@ -12909,9 +12951,20 @@ void setActiveGenericReceiverCaptureObligations(
 
 bool MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
                                                  const std::string& what) {
+    bool refused = false;
+    forEachCarriedFunction(e, [&](const ast::Expr& function,
+                                  const ast::IdentifierExpr* holder) {
+        refused = refused || checkReceiverCaptureOf(function, holder, what);
+    });
+    return refused;
+}
+
+bool MethodOwnership::checkReceiverCaptureOf(const ast::Expr& e,
+                                             const ast::IdentifierExpr* holder,
+                                             const std::string& what) {
     if (receiverType_ && receiverCarriesBorrowForSink()) {
         if (const ast::IdentifierExpr* cap = findReceiverCapture(e)) {
-            reportReceiverCaptureAtSink(*cap, what);
+            reportReceiverCaptureAtSink(*cap, holder, what);
             return true;
         }
     }
@@ -12922,7 +12975,7 @@ bool MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
     // binding matched out of a field, a parameter or a local. Judged in every
     // body, a static one included.
     if (const ast::IdentifierExpr* pb = findBorrowedPatternBindingCapture(e)) {
-        reportReceiverCaptureAtSink(*pb, what);
+        reportReceiverCaptureAtSink(*pb, holder, what);
         return true;
     }
     if (!receiverType_ || receiverCarriesBorrowForSink()) return false;
@@ -13692,6 +13745,19 @@ void MethodOwnership::checkReceiverCaptureCollectionStore(
         });
         if (reported) return;
     }
+}
+
+bool MethodOwnership::isFunctionValue(const ast::Expr& value) const {
+    bool function = false;
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        const ast::Expr* peeled = peelTopCastBang(&arm);
+        const sema::TypeRef* type = ctx_.exprType(*peeled);
+        function = function ||
+                   (type && type->kind == sema::TypeRef::Kind::Function) ||
+                   dynamic_cast<const ast::LambdaExpr*>(peeled) ||
+                   methodReferenceCaptureId(*peeled);
+    });
+    return function;
 }
 
 bool MethodOwnership::reportParameterCaptureInCollection(
@@ -14772,7 +14838,7 @@ void MethodOwnership::checkIndirectEscapeOnReturn(const ast::Expr& e) {
     // today changes wording.
     if (sym && isFunctionTypedLocal(sym) &&
         (!states_.count(sym) || !states_[sym].source)) {
-        if (sema::Symbol* carried = captureSourceOf(sym)) {
+        if (sema::Symbol* carried = captureSourceAt(*id)) {
             report(
                 Severity::Error, id->span.begin,
                 std::string("returned `") + std::string(id->name) +
@@ -14952,6 +15018,29 @@ sema::Symbol* MethodOwnership::ownedLocalBorrowSource(const ast::Expr& rhs,
     // resolves through `states_`, which holds the `owned` parameters, and has
     // its own `ParameterSymbol` arm), so this is one rule's two channels being
     // made to agree, not a new rule. // per §28.3, §28.8, §28.9, v0.286
+    //
+    // A name of a function-typed binding stands for the values it may hold (§39.1,
+    // *Provenance* clause 6).
+    if (const auto* name =
+            dynamic_cast<const ast::IdentifierExpr*>(functionOperand(rhs));
+        name && functionValuesOf(*name)) {
+        sema::Symbol* held = nullptr;
+        forEachCarriedFunction(*name, [&](const ast::Expr& function,
+                                          const ast::IdentifierExpr*) {
+            const auto* own = dynamic_cast<const ast::IdentifierExpr*>(&function);
+            if (!(own && functionValuesOf(*own)))
+                held = shorterLivedSource(held,
+                                          ownedLocalBorrowSource(function, kinds));
+        });
+        return held;
+    }
+    // A lambda's captures count wherever its body names them (#6653).
+    if (!deepCaptureWalk_ && isFunctionValue(rhs)) {
+        deepCaptureWalk_ = true;
+        sema::Symbol* const held = ownedLocalBorrowSource(rhs, kinds);
+        deepCaptureWalk_ = false;
+        return held;
+    }
     sema::Symbol* src = borrowSourceForExpr(rhs);
     if (src) {
         if (dynamic_cast<sema::LocalSymbol*>(src)) return src;
@@ -27445,6 +27534,17 @@ sema::Symbol* MethodOwnership::captureSourceOf(const sema::Symbol* sym) {
     return nullptr;
 }
 
+sema::Symbol* MethodOwnership::captureSourceAt(const ast::IdentifierExpr& name) {
+    sema::Symbol* const any = captureSourceOf(ctx_.exprSymbol(name));
+    if (!any || !functionValuesOf(name)) return any;
+    sema::Symbol* held = nullptr;
+    forEachSinkCapture(name, [&](const ast::IdentifierExpr&, sema::Symbol* s) {
+        if (held) return;
+        held = isEscapeBoundLocal(s) ? s : capturedAliasEscapeBoundSource(s);
+    });
+    return held;
+}
+
 sema::Symbol* MethodOwnership::capturedAliasEscapeBoundSource(
     const sema::Symbol* sym) const {
     if (!sym || !dynamic_cast<const sema::LocalSymbol*>(sym)) return nullptr;
@@ -34900,7 +35000,7 @@ const ast::IdentifierExpr* MethodOwnership::fnValueSourceCapture(
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&value)) {
         sema::Symbol* sym = ctx_.exprSymbol(*id);
         if (!sym) return nullptr;
-        if (sema::Symbol* carried = captureSourceOf(sym)) {
+        if (sema::Symbol* carried = captureSourceAt(*id)) {
             why = std::string("it carries a borrow of `") +
                   std::string(carried->name) + "`";
             return id;
@@ -43969,14 +44069,7 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
         // callee cannot vouch for captures it cannot see. The diagnostic
         // names the spec-stated fix.
         {
-            sema::ParameterSymbol* cb = nullptr;
-            if (sym && callBoundedParams_.count(sym))
-                cb = dynamic_cast<sema::ParameterSymbol*>(sym);
-            if (!cb && sym) {
-                auto ait = callBoundedAlias_.find(sym);
-                if (ait != callBoundedAlias_.end()) cb = ait->second;
-            }
-            if (cb) {
+            if (const sema::ParameterSymbol* cb = callBoundedSourceOf(*id)) {
                 reportCallBoundedScopedForward(arg.span.begin, cb->name);
                 return;
             }
@@ -45724,47 +45817,67 @@ sema::ParameterSymbol* MethodOwnership::callBoundedSourceOf(
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
         sema::Symbol* sym = ctx_.exprSymbol(*id);
         if (!sym) return nullptr;
-        if (callBoundedParams_.count(sym))
-            return dynamic_cast<sema::ParameterSymbol*>(sym);
-        auto it = callBoundedAlias_.find(sym);
-        return it != callBoundedAlias_.end() ? it->second : nullptr;
+        const auto carried = [&](sema::Symbol* binding) -> sema::ParameterSymbol* {
+            if (callBoundedParams_.count(binding))
+                return dynamic_cast<sema::ParameterSymbol*>(binding);
+            auto it = callBoundedAlias_.find(binding);
+            return it != callBoundedAlias_.end() ? it->second : nullptr;
+        };
+        if (!functionValuesOf(*id)) return carried(sym);
+        // What reaches this read (§39.1, *Provenance* clause 6).
+        sema::ParameterSymbol* held = nullptr;
+        forEachFunctionValue(*id, [&](const ast::Expr& function, const ast::Expr&) {
+            if (held) return;
+            held = dynamic_cast<const ast::IdentifierExpr*>(&function)
+                       ? carried(ctx_.exprSymbol(function))
+                       : callBoundedSourceOf(function);
+        });
+        return held;
     }
+    if (const ast::Expr* function = functionOperand(e); function != &e)
+        return callBoundedSourceOf(*function);
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         // A closure CARRIES the callback when it captures the parameter or a
         // carrier local — the §28.14 "judged by these same rules, applied
         // transitively" clause.
         std::vector<const ast::IdentifierExpr*> ids;
         scopedCollectCaptures(*lam, ids);
+        const bool outermost = callBoundedFollowed_.empty();
+        sema::ParameterSymbol* held = nullptr;
         for (const ast::IdentifierExpr* cid : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*cid);
-            if (!sym) continue;
-            if (callBoundedParams_.count(sym))
-                return dynamic_cast<sema::ParameterSymbol*>(sym);
-            auto it = callBoundedAlias_.find(sym);
-            if (it != callBoundedAlias_.end()) return it->second;
+            const auto it = callBoundedAlias_.find(sym);
+            const auto ever = functionValuesEver_.find(sym);
+            const bool parameter = callBoundedParams_.count(sym) != 0;
+            if ((!parameter && it == callBoundedAlias_.end() &&
+                 ever == functionValuesEver_.end()) ||
+                lambdaInDeclares(*lam, *sym))
+                continue;
+            if (parameter)
+                held = dynamic_cast<sema::ParameterSymbol*>(sym);
+            else if (it != callBoundedAlias_.end())
+                held = it->second;
+            if (held) break;
+            // A later assignment counts too: it is captured (clause 1).
+            if (!callBoundedFollowed_.insert(sym).second) continue;
+            for (const ast::Expr* each : ever->second)
+                if (each && !held) held = callBoundedSourceOf(*each);
+            if (held) break;
         }
-        return nullptr;
+        if (outermost) callBoundedFollowed_.clear();
+        return held;
     }
-    if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
-        if (cd->thenValue)
-            if (sema::ParameterSymbol* s = callBoundedSourceOf(*cd->thenValue))
-                return s;
-        return cd->elseValue ? callBoundedSourceOf(*cd->elseValue) : nullptr;
-    }
-    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
-        // fix #9675 (§19.2, §28.14, v0.360): an expression-position `case`
-        // follows the if-expression's arm-meet rule, so a `case` whose arm
-        // result is the callback (or a closure capturing it) CARRIES it
-        // exactly as the `if` spelling does — and its return / store is the
-        // same §28.14 sink. A block-body arm is not structurally inspectable
-        // here (admitting direction, as in callBoundedMixedMergeSource).
-        for (const auto& arm : cx->arms)
-            if (arm.bodyKind == ast::CaseArmBodyKind::Expression &&
-                arm.exprBody)
-                if (sema::ParameterSymbol* s = callBoundedSourceOf(*arm.exprBody))
-                    return s;
-        return nullptr;
-    }
+    // A conditional, a `case`, a `??` and a binding atom carry what their arms do
+    // (#9675). A block-body arm is not inspected (admitting direction, as in
+    // callBoundedMixedMergeSource).
+    sema::ParameterSymbol* ofArm = nullptr;
+    bool arms = false;
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        if (&arm == &e) return;
+        arms = true;
+        if (!ofArm) ofArm = callBoundedSourceOf(arm);
+    });
+    if (arms) return ofArm;
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         // A local collection literal holding the callback is a local binding;
         // the CARRIER classification makes its later escape the sink.
@@ -45882,7 +45995,8 @@ sema::ParameterSymbol* MethodOwnership::callBoundedMixedMergeSourceOf(
     const ast::Expr& e) {
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
         sema::Symbol* sym = ctx_.exprSymbol(*id);
-        if (!sym) return nullptr;
+        // `callBoundedSourceOf` follows each value that a traced name may hold.
+        if (!sym || functionValuesOf(*id)) return nullptr;
         auto it = callBoundedMergeAlias_.find(sym);
         return it != callBoundedMergeAlias_.end() ? it->second : nullptr;
     }
@@ -46141,6 +46255,7 @@ void MethodOwnership::checkAccessorCallBounded(
     for (sema::Symbol* sym : *paramSyms) methodParamSet_.insert(sym);
     returnType_ = returnType;
     callBoundedReportsScopedForward_ = true;
+    if (stmts) traceFunctionValues(*stmts);
     if (stmts) callBoundedScan(*stmts);
     if (exprBody) {
         // A getter's `=> E` IS its returned value, so a call-bounded source

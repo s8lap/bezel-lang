@@ -36,6 +36,13 @@ struct RecordedTypeInstantiation;  // sema/TypeInstantiationSites.hpp (#6767)
 
 namespace bezel::ownership {
 
+// The values that a function-typed binding may hold, in source order; the null
+// one is what the caller passed for a parameter.
+struct FunctionValueOrder {
+    bool operator()(const ast::Expr* a, const ast::Expr* b) const;
+};
+using FunctionValues = std::set<const ast::Expr*, FunctionValueOrder>;
+
 // fix #6767 (§9.4, §3.6 rule 2, v0.359): one member of a GENERIC record whose
 // body forms a closure over `this` at a §28.3 sink (returned, or stored in a
 // field, property, indexer or collection, or written through an `out`/`ref`
@@ -2452,6 +2459,8 @@ private:
     // convenience for the capture walks, which report one borrow at a time.
     // per §28.3, v0.338
     sema::Symbol* captureSourceOf(const sema::Symbol* sym);
+    // The same for what reaches the read `name` (clause 6).
+    sema::Symbol* captureSourceAt(const ast::IdentifierExpr& name);
     // fix #8837 (§28.3 *Provenance* clause 1, K3.13, v0.359): the live
     // escape-bound source a captured BORROWED local contributes. `var b := t;`
     // is a borrow (K3.13), and clause 1 counts "a captured borrowed local or
@@ -4249,6 +4258,23 @@ private:
     };
     std::map<std::uint32_t, ConsumeSite> consumeSites_;
     void checkCapturedSetFreeze(const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // What a function-typed local or parameter may hold (§39.1, *Provenance*
+    // clause 6): at one read, and over every assignment in any body, which is what
+    // a captured one holds at each read. Filled before the dataflow.
+    std::unordered_map<const ast::IdentifierExpr*, FunctionValues> functionValuesAt_;
+    std::unordered_map<const sema::Symbol*, FunctionValues> functionValuesEver_;
+    void traceFunctionValues(const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    // Null where no walk has met the name.
+    const FunctionValues* functionValuesOf(const ast::IdentifierExpr& name) const;
+    bool isFunctionValue(const ast::Expr& value) const;
+    // `value` without casts, `!` and `move`, none of which changes its set.
+    const ast::Expr* functionOperand(const ast::Expr& value) const;
+    // Visit the function values that `value` may yield, through its arms and the
+    // names that hold one, each with the expression that stands for it in `value`.
+    // A name that is visited itself is a parameter's own value or untraced.
+    void forEachFunctionValue(
+        const ast::Expr& value,
+        const std::function<void(const ast::Expr&, const ast::Expr&)>& fn) const;
     friend class CapturedSets;
 
     // A returned value is only a *borrow* of its local root when it has
@@ -7069,6 +7095,16 @@ private:
     void forEachSinkCapture(
         const ast::Expr& value,
         const std::function<void(const ast::IdentifierExpr&, sema::Symbol*)>& fn);
+    // Visit the function values whose sets `value` carries: those it may yield, the
+    // ones that an invocation of a function value yields, and the captured ones.
+    // The second argument is the function-typed name at the sink that holds the
+    // visited value, null for one written there.
+    void forEachCarriedFunction(
+        const ast::Expr& value,
+        const std::function<void(const ast::Expr&, const ast::IdentifierExpr*)>& fn);
+    // Every name that the body of `lambda` mentions.
+    std::vector<const ast::IdentifierExpr*> namesInLambda(
+        const ast::LambdaExpr& lambda) const;
     static std::string parameterCaptureText(const ast::IdentifierExpr& id,
                                             const sema::Symbol* captured,
                                             const sema::Symbol* parameter);
@@ -7159,6 +7195,10 @@ private:
     // true when it reported.
     bool checkReceiverCaptureAtSink(const ast::Expr& e,
                                     const std::string& what);
+    // The same for one function value, which `holder` names at the sink.
+    bool checkReceiverCaptureOf(const ast::Expr& e,
+                                const ast::IdentifierExpr* holder,
+                                const std::string& what);
     // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360): true
     // when `sym` is a `case` pattern binding that is a BORROW — every binding
     // the construct does not transfer into (isOwningMatchTransferredArmBinding
@@ -7246,6 +7286,7 @@ private:
     // Reports the sink-rule rejection for a receiver capture at `site`
     // (`what` names the position, e.g. "returned from the method").
     void reportReceiverCaptureAtSink(const ast::IdentifierExpr& id,
+                                     const ast::IdentifierExpr* holder,
                                      const std::string& what);
     // The collection channel: `.Add`/`.Insert`/… on any builtin collection.
     void checkReceiverCaptureCollectionStore(const ast::CallExpr& call);
@@ -10161,6 +10202,9 @@ private:
     // same conservative discipline as `callBoundedAlias_`).
     std::unordered_map<sema::Symbol*, sema::ParameterSymbol*>
         callBoundedMergeAlias_;
+    // The captured function-typed bindings that the running `callBoundedSourceOf`
+    // has followed.
+    std::unordered_set<const sema::Symbol*> callBoundedFollowed_;
     // Locals whose initializer is ROOTED at a parameter / field / `this` /
     // call result — a collection reached through one is reachable beyond the
     // call. (Only consulted for collection receivers.)

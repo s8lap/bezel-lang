@@ -654,6 +654,7 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // the result of a function value carries (clause 4), and of the dataflow. See
     // the pass's own comment for the termination argument.
     collectCaptureSourceFixpoint(body);
+    traceFunctionValues(body);
     // §28.3 (v0.180) consume-site freeze: precompute per-local read-use offsets
     // and loop-body extents so the transfer functions can query borrow liveness
     // at each consume site (`move` / `owned`-arg / drop-on-overwrite). Runs once,

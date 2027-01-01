@@ -134,6 +134,13 @@
 // (§39.3's use after disposal, not the freeze: only the consume sites that
 // `checkConsumeFreeze` is asked about are read).
 
+// THE VALUES OF A FUNCTION-TYPED BINDING. The same walk, run before the main pass
+// (`traceFunctionValues`), records which values each read of a function-typed local
+// or parameter may see: "at each read, the union of the sets ... over every
+// assignment that reaches the read — a captured local or parameter over every
+// assignment to it in any body" (§39.1 provenance clause 6). It follows no set and
+// reports nothing; `forEachFunctionValue` hands the values to the sink checks.
+
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -152,6 +159,13 @@
 
 namespace bezel::ownership {
 
+bool FunctionValueOrder::operator()(const ast::Expr* a, const ast::Expr* b) const {
+    const auto at = [](const ast::Expr* e) {
+        return e ? std::int64_t{e->span.begin.offset} : -1;
+    };
+    return std::pair(at(a), a) < std::pair(at(b), b);
+}
+
 class CapturedSets {
 public:
     explicit CapturedSets(MethodOwnership& mo) : mo_(mo), ctx_(mo.ctx_) {}
@@ -162,6 +176,17 @@ public:
         scan(body);
         if (lambdas_.empty()) return;
         st_ = State{};
+        walkBlock(body);
+    }
+
+    void traceFunctionValues(const StmtList& body) {
+        tracing_ = true;
+        scan(body);
+        if (functionBindings_.empty()) return;
+        st_ = State{};
+        for (Sym s : functionBindings_)
+            if (dynamic_cast<const sema::ParameterSymbol*>(s) && !declLambdaOf(s))
+                startParameter(s);
         walkBlock(body);
     }
 
@@ -191,8 +216,11 @@ private:
         bool live = true;
         std::map<Sym, Atoms> held;
         std::map<Sym, std::set<std::uint32_t>> dead;
+        // What an uncaptured function-typed binding may hold (tracing only).
+        std::map<Sym, FunctionValues> values;
         bool operator==(const State& o) const {
-            return live == o.live && held == o.held && dead == o.dead;
+            return live == o.live && held == o.held && dead == o.dead &&
+                   values == o.values;
         }
     };
 
@@ -228,6 +256,8 @@ private:
     Summary* walkSummary_ = nullptr;
     std::map<Sym, Atoms> ever_;  // a lambda walk: all a captured local of it held
     bool silent_ = false;
+    bool tracing_ = false;
+    std::set<Sym> functionBindings_;  // those that the body names (tracing only)
     std::vector<Loop> loops_;
     std::vector<State> throwAccs_;
     std::vector<Sym> pins_;
@@ -297,12 +327,16 @@ private:
         auto onStmt = [](const ast::Stmt&) {};
         for (const auto& s : body)
             if (s) walkStmtDeep(*s, onExpr, onStmt);
-        if (lambdas_.empty()) return;
+        if (lambdas_.empty() && !tracing_) return;
         std::unordered_map<const ast::LambdaExpr*, const ast::LambdaExpr*> parent;
         for (const ast::LambdaExpr* lam : lambdas_) parent[lam] = parentOf(lam);
         for (const ast::IdentifierExpr* id : names) {
             Sym s = ctx_.exprSymbol(*id);
             if (!s || !tracked(s)) continue;
+            if (tracing_) {
+                if (!isFunctionBinding(s)) continue;
+                functionBindings_.insert(s);
+            }
             if (const sema::TypeRef* t = ctx_.exprType(*id)) {
                 const auto [known, fresh] = readType_.emplace(s, t);
                 if (!fresh && known->second &&
@@ -338,12 +372,41 @@ private:
             into.held[s].insert(atoms.begin(), atoms.end());
         for (const auto& [s, sites] : from.dead)
             into.dead[s].insert(sites.begin(), sites.end());
+        for (const auto& [s, values] : from.values)
+            into.values[s].insert(values.begin(), values.end());
     }
 
     static State deadState() {
         State s;
         s.live = false;
         return s;
+    }
+
+    // ===================== function values ===============================
+
+    bool isFunctionBinding(Sym s) const {
+        return mo_.isFunctionTypedLocal(const_cast<sema::Symbol*>(s)) ||
+               isFunction(typeOf(s));
+    }
+
+    // A parameter holds what the caller passes: the null value.
+    void startParameter(Sym s) { give(s, nullptr, true); }
+
+    // `s` is given `value`; an empty one (`none`) is capture-free, as what an `out`
+    // location receives and what is read out of a holder are (§39.1).
+    void give(Sym s, const ast::Expr* value, bool replaces, bool none = false) {
+        if (!tracing_ || !isFunctionBinding(s)) return;
+        if (!none) mo_.functionValuesEver_[s].insert(value);
+        if (isCaptured(s) || !localHere(s)) return;
+        FunctionValues& held = st_.values[s];
+        if (replaces) held.clear();
+        if (!none) held.insert(value);
+    }
+
+    void traceRead(const ast::IdentifierExpr& id, Sym s) {
+        if (const auto held = st_.values.find(s); held != st_.values.end())
+            mo_.functionValuesAt_[&id].insert(held->second.begin(),
+                                              held->second.end());
     }
 
     bool localHere(Sym s) { return declLambdaOf(s) == walkLambda_; }
@@ -522,6 +585,7 @@ private:
     // `target` is the type of the place that the value is given to, where the
     // text names one: a collection literal has the type of its target (§36.4).
     Atoms valueAtoms(const ast::Expr& e, const sema::TypeRef* target = nullptr) {
+        if (tracing_) return {};
         const sema::TypeRef* type = typeAt(e, target);
         return carries(type) ? sourceAtoms(e, type) : Atoms{};
     }
@@ -551,6 +615,7 @@ private:
     // no question asked of the type of `e0` itself (a base that a member is read
     // from need not carry a borrow: an owning choice, an owning inline array).
     Atoms sourceAtoms(const ast::Expr& e0, const sema::TypeRef* target = nullptr) {
+        if (tracing_) return {};
         Atoms out;
         const ast::Expr* e = MethodOwnership::peelTopCastBang(&e0);
         if (!e) return out;
@@ -840,8 +905,10 @@ private:
 
     // ===================== stores ========================================
 
-    void store(Sym target, const Atoms& given, bool replaces) {
+    void store(Sym target, const Atoms& given, bool replaces,
+               const ast::Expr* value = nullptr) {
         if (!target || !tracked(target) || !st_.live) return;
+        give(target, value, replaces, !value);
         const Atoms none;
         const Atoms& atoms = bindingCarries(target) ? given : none;
         if (!localHere(target)) {
@@ -875,8 +942,10 @@ private:
     // set of (a payload bound out by a pattern, an element of what a `for`
     // walks). "A function value read from any holder carries the empty set"
     // (§39.1 *Function-typed holders*, v0.388).
-    void declare(Sym target, const Atoms& given, bool fromHolder = false) {
+    void declare(Sym target, const Atoms& given, bool fromHolder = false,
+                 const ast::Expr* value = nullptr) {
         if (!target || !tracked(target) || !st_.live) return;
+        give(target, value, true, !value || fromHolder);
         if (!localHere(target)) return;
         const Atoms none;
         const Atoms& atoms =
@@ -953,6 +1022,9 @@ private:
         loops_.clear();
         throwAccs_.clear();
         pins_.clear();
+        if (const auto* params = tracing_ ? ctx_.lambdaParams(&lam) : nullptr)
+            for (Sym p : *params)
+                if (p) startParameter(p);
         if (lam.isBlockBody)
             walkBlock(lam.stmts);
         else if (lam.exprBody)
@@ -1019,6 +1091,7 @@ private:
     void readIdent(const ast::IdentifierExpr& id) {
         Sym s = ctx_.exprSymbol(id);
         if (!s || !tracked(s)) return;
+        if (tracing_) return traceRead(id, s);
         checkUse(s, &id);
         consumeAt(id.span.begin.offset, s);
     }
@@ -1241,7 +1314,8 @@ private:
     }
 
     // `part`: the pattern binds a payload or a component of the matched value.
-    void bindPattern(const ast::Pattern& p, const Atoms& atoms, bool part = false) {
+    void bindPattern(const ast::Pattern& p, const Atoms& atoms, bool part = false,
+                     const ast::Expr* matched = nullptr) {
         const auto bind = [&](const ast::Node* anchor, const ast::Pattern* pattern,
                               bool fromHolder) {
             std::vector<Sym> syms;
@@ -1251,7 +1325,7 @@ private:
                 for (Sym s : d->second)
                     if (std::find(syms.begin(), syms.end(), s) == syms.end())
                         syms.push_back(s);
-            for (Sym s : syms) declare(s, atoms, fromHolder);
+            for (Sym s : syms) declare(s, atoms, fromHolder, matched);
         };
         if (const auto* bp = dynamic_cast<const ast::BindingPattern*>(&p)) {
             bind(bp, bp, part);
@@ -1263,7 +1337,7 @@ private:
             }
         } else if (const auto* alt = dynamic_cast<const ast::AltPattern*>(&p)) {
             for (const auto& member : alt->members)
-                if (member) bindPattern(*member, atoms, part);
+                if (member) bindPattern(*member, atoms, part, matched);
         }
     }
 
@@ -1279,7 +1353,7 @@ private:
         State after = deadState();
         for (const ast::CaseArm& arm : arms) {
             st_ = base;
-            if (arm.pattern) bindPattern(*arm.pattern, matched);
+            if (arm.pattern) bindPattern(*arm.pattern, matched, false, scrutinee);
             if (arm.guard) eval(*arm.guard, false);
             if (arm.bodyKind == ast::CaseArmBodyKind::Expression) {
                 if (arm.exprBody) eval(*arm.exprBody, bound);
@@ -1417,7 +1491,7 @@ private:
             }
             if (const auto d = declSyms_.find(ld); d != declSyms_.end())
                 for (Sym sym : d->second) {
-                    declare(sym, atoms);
+                    declare(sym, atoms, false, ld->initializer.get());
                     if (ld->isUsing && !isFunction(typeOf(sym)) &&
                         pinsBorrow(ld->initializer.get()))
                         pins_.push_back(sym);
@@ -1431,7 +1505,7 @@ private:
                 if (st_.live) atoms = valueAtoms(*lc->value);
             }
             if (const auto d = declSyms_.find(lc); d != declSyms_.end())
-                for (Sym sym : d->second) declare(sym, atoms);
+                for (Sym sym : d->second) declare(sym, atoms, false, lc->value.get());
             return;
         }
         if (const auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
@@ -1557,7 +1631,7 @@ private:
             // The displaced value ends here (§38.3), and the binding lives again.
             consumeAt(tid->span.begin.offset, target);
             if (whole && localHere(target)) st_.dead.erase(target);
-            store(target, atoms, whole);
+            store(target, atoms, whole, as.value.get());
             return;
         }
         Sym root = storeRoot(*as.target);
@@ -1602,6 +1676,54 @@ private:
         if (st_.live) walkBlock(ts.finallyBody);
     }
 };
+
+void MethodOwnership::traceFunctionValues(
+    const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    CapturedSets(*this).traceFunctionValues(body);
+}
+
+const ast::Expr* MethodOwnership::functionOperand(const ast::Expr& value) const {
+    const ast::Expr* function = peelTopCastBang(&value);
+    if (!isFunctionValue(*function)) return &value;  // unboxed by the cast
+    const auto* moved = dynamic_cast<const ast::UnaryExpr*>(function);
+    return moved && moved->op == "move" && moved->operand
+               ? functionOperand(*moved->operand)
+               : function;
+}
+
+void MethodOwnership::forEachFunctionValue(
+    const ast::Expr& value,
+    const std::function<void(const ast::Expr&, const ast::Expr&)>& fn) const {
+    std::set<const ast::Expr*> seen;
+    const std::function<void(const ast::Expr&, const ast::Expr*)> visit =
+        [&](const ast::Expr& v, const ast::Expr* written) {
+            forEachValueArm(v, [&](const ast::Expr& arm) {
+                const ast::Expr* function = functionOperand(arm);
+                if (!seen.insert(function).second) return;
+                const ast::Expr& at = written ? *written : *function;
+                const auto* name =
+                    dynamic_cast<const ast::IdentifierExpr*>(function);
+                const FunctionValues* held = name ? functionValuesOf(*name) : nullptr;
+                if (!held) return fn(*function, at);
+                for (const ast::Expr* each : *held) {
+                    if (each)
+                        visit(*each, &at);
+                    else
+                        fn(*function, at);  // what the caller passed
+                }
+            });
+        };
+    visit(value, nullptr);
+}
+
+const FunctionValues* MethodOwnership::functionValuesOf(
+    const ast::IdentifierExpr& name) const {
+    if (const auto read = functionValuesAt_.find(&name);
+        read != functionValuesAt_.end())
+        return &read->second;
+    const auto ever = functionValuesEver_.find(ctx_.exprSymbol(name));
+    return ever == functionValuesEver_.end() ? nullptr : &ever->second;
+}
 
 void MethodOwnership::checkCapturedSetFreeze(
     const std::vector<std::unique_ptr<ast::Stmt>>& body) {
